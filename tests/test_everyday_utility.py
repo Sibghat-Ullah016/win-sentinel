@@ -14,7 +14,7 @@ import pytest
 
 from src.analyzer import analyze_snapshot
 from src.main import main
-from src.models import CheckResult, Metric, MetricStatus, ModuleStatus
+from src.models import Metric, MetricStatus
 
 FakeVirtualMemory = namedtuple("FakeVirtualMemory", ["total", "available", "percent", "used", "free"])
 FakeMemInfo = namedtuple("FakeMemInfo", ["rss", "vms"])
@@ -145,6 +145,52 @@ class TestWhySlowMode:
         assert rc == 0
         assert "explorer.exe" in capsys.readouterr().out
 
+    def test_why_slow_detects_high_system_cpu_when_elevated_processes_denied(self) -> None:
+        from collections import namedtuple
+        from src.why_slow import collect_why_slow, format_why_slow_report
+
+        FakeSwap = namedtuple("FakeSwap", ["total", "used", "free", "percent", "sin", "sout"])
+        FakeDiskIO = namedtuple("FakeDiskIO", ["read_count", "write_count", "read_bytes", "write_bytes"])
+
+        vm = FakeVirtualMemory(total=8 * GB, available=3 * GB, percent=62.5, used=5 * GB, free=3 * GB)
+        swap = FakeSwap(total=4 * GB, used=int(1.6 * GB), free=int(2.4 * GB), percent=40.0, sin=0, sout=0)
+        io1 = FakeDiskIO(100, 50, 100 * MB, 50 * MB)
+        io2 = FakeDiskIO(120, 60, 108 * MB, 54 * MB)  # +12 MB over 0.8s = 15.0 MB/s
+
+        procs = [
+            _FakeProc(10, "MsMpEng.exe", 250.0, 0.0, raise_on_cpu=psutil.AccessDenied(10)),
+            _FakeProc(20, "notepad.exe", 50.0, 16.0),  # 16 / 4 = 4.0% CPU
+        ]
+
+        with (
+            patch("src.why_slow.psutil.virtual_memory", return_value=vm),
+            patch("src.why_slow.psutil.swap_memory", return_value=swap),
+            patch("src.why_slow.psutil.disk_io_counters", side_effect=[io1, io2]),
+            patch("src.why_slow.psutil.cpu_percent", side_effect=[0.0, 88.0]),
+            patch("src.why_slow.psutil.process_iter", return_value=procs),
+            patch("src.why_slow.psutil.cpu_count", return_value=4),
+            patch("src.why_slow.psutil.sensors_battery", return_value=None),
+            patch("src.why_slow.time.sleep"),
+            patch("src.why_slow.run_powershell_json", return_value=([], None)) as mock_ps,
+        ):
+            data = collect_why_slow(sample_seconds=0.8)
+
+        assert mock_ps.call_args.kwargs.get("timeout") == 8
+        assert data["system_cpu_percent"] == 88.0
+        assert data["inaccessible_process_count"] == 1
+        assert data["pagefile_percent"] == 40.0
+        assert data["disk_io_mb_s"] == pytest.approx(15.0, abs=0.5)
+        # RAM reading for MsMpEng.exe must be preserved even though cpu_percent raised AccessDenied
+        ram_names = [item["name"] for item in data["top_ram"]]
+        assert "MsMpEng.exe" in ram_names
+        # Verdict must NEVER claim system looks responsive under 88% hidden elevated CPU load
+        assert "responsive" not in data["verdict"].lower()
+        assert "elevated" in data["verdict"].lower() or "system" in data["verdict"].lower()
+
+        report = format_why_slow_report(data)
+        assert "88.0%" in report or "88%" in report
+        assert "MsMpEng.exe" in report
+
 
 class TestFixSafeMode:
     def _baseline_with_safe_settings(self) -> dict:
@@ -197,9 +243,9 @@ class TestFixSafeMode:
         actions = plan_safe_fixes(baseline, current_values=current_drifted)
         assert {a.metric for a in actions} == SAFE_FIX_ALLOWLIST
 
-        # Missing baseline guides user to --init
+        # Missing baseline guides user to --init and returns non-zero exit code
         rc_missing = main(["--fix-safe", "--data-dir", str(tmp_path)])
-        assert rc_missing == 0
+        assert rc_missing == 1
         assert "--init" in capsys.readouterr().out
 
         # Matching baseline prints "All safe settings already match..."
@@ -249,7 +295,8 @@ class TestFixSafeMode:
             mock_apply2.assert_not_called()
 
         # 3. Non-admin guard skips admin-only Fast Startup cleanly while applying non-admin fixes & verifying
-        actions = plan_safe_fixes(baseline, current_values=current_drifted)
+        with patch("src.remediation._edge_policy_in_hkcu", return_value=True):
+            actions = plan_safe_fixes(baseline, current_values=current_drifted)
         with (
             patch("src.remediation._set_pcie_aspm_ac", return_value=(True, "")),
             patch("src.remediation._set_edge_background_mode", return_value=(True, "")),
@@ -268,6 +315,71 @@ class TestFixSafeMode:
         assert "admin" in by_metric["power.fast_startup.enabled"].status.lower()
         assert by_metric["power.pcie_aspm.ac"].status == "Restored"
         assert by_metric["startup.edge.background_mode"].status == "Restored"
+
+    def test_fix_safe_checks_schema_version_handles_edge_policy_warning_and_returns_nonzero_on_failure(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.remediation import apply_safe_fixes, plan_safe_fixes, run_fix_safe_cli
+
+        # 1. Schema version mismatch -> refuses to plan fixes and CLI returns exit code 1
+        bad_schema_baseline = self._baseline_with_safe_settings()
+        bad_schema_baseline["schema_version"] = 99
+        assert plan_safe_fixes(
+            bad_schema_baseline,
+            current_values={"power.pcie_aspm.ac": "maximum"},
+        ) == []
+        (tmp_path / "baseline.json").write_text(json.dumps(bad_schema_baseline), encoding="utf-8")
+        rc_bad_schema = run_fix_safe_cli(tmp_path, dry_run=True)
+        assert rc_bad_schema == 1
+        assert "schema" in capsys.readouterr().out.lower()
+
+        # 2. Edge Background Mode with NO existing policy key -> never silently creates HKCU policy key
+        baseline = self._baseline_with_safe_settings()
+        (tmp_path / "baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+        with (
+            patch("src.remediation._edge_policy_in_hklm", return_value=False),
+            patch("src.remediation._edge_policy_in_hkcu", return_value=False),
+        ):
+            actions = plan_safe_fixes(
+                baseline,
+                current_values={
+                    "power.fast_startup.enabled": False,
+                    "power.pcie_aspm.ac": "maximum",
+                    "startup.edge.background_mode": True,
+                },
+            )
+            edge_act = next(a for a in actions if a.metric == "startup.edge.background_mode")
+            assert edge_act.manual_only is True
+            assert "edge://settings/system" in edge_act.warning
+            assert "managed by your organization" in edge_act.warning.lower()
+
+            # apply_safe_fixes must NOT call _set_edge_background_mode, and must detect powercfg Access Denied
+            with (
+                patch("src.remediation._set_edge_background_mode") as mock_edge_set,
+                patch("src.remediation._set_pcie_aspm_ac", return_value=(False, "Access is denied.")),
+                patch("src.remediation.read_current_safe_settings", return_value={"power.pcie_aspm.ac": "maximum"}),
+            ):
+                outcomes = apply_safe_fixes(actions, is_admin=False)
+            mock_edge_set.assert_not_called()
+
+        by_metric = {o.metric: o for o in outcomes}
+        assert "edge://settings/system" in by_metric["startup.edge.background_mode"].detail
+        assert by_metric["power.pcie_aspm.ac"].status == "Skipped (requires Administrator)"
+
+        # 3. Attempted fix failure -> run_fix_safe_cli returns exit code 1
+        with (
+            patch(
+                "src.remediation.read_current_safe_settings",
+                return_value={
+                    "power.fast_startup.enabled": False,
+                    "power.pcie_aspm.ac": "maximum",
+                    "startup.edge.background_mode": False,
+                },
+            ),
+            patch("src.remediation._set_pcie_aspm_ac", return_value=(False, "powercfg failed unexpectedly")),
+        ):
+            rc_fail = run_fix_safe_cli(tmp_path, dry_run=False, input_fn=lambda _p: "y")
+        assert rc_fail == 1
 
 
 class TestCleanPreviewMode:
@@ -399,6 +511,124 @@ class TestCleanPreviewMode:
         assert fresh_file.exists()
         assert outside_secret.exists()
 
+    def test_clean_preview_reaches_depth_5_pip_npm_respects_env_overrides_and_prunes_empty_dirs(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.remediation import (
+            CacheTarget,
+            delete_disposable_caches,
+            get_disposable_cache_targets,
+            run_clean_preview_cli,
+            scan_disposable_caches,
+        )
+
+        custom_pip = tmp_path / "custom_pip_cache"
+        custom_npm = tmp_path / "custom_npm_cache"
+        env = {
+            "USERPROFILE": str(tmp_path / "UserHome"),
+            "LOCALAPPDATA": str(tmp_path / "UserHome" / "AppData" / "Local"),
+            "APPDATA": str(tmp_path / "UserHome" / "AppData" / "Roaming"),
+            "TEMP": str(tmp_path / "UserHome" / "AppData" / "Local" / "Temp"),
+            "PIP_CACHE_DIR": str(custom_pip),
+            "npm_config_cache": str(custom_npm),
+        }
+        targets = get_disposable_cache_targets(env=env)
+        by_key = {t.key: t for t in targets}
+        assert by_key["pip_cache"].paths == (custom_pip,)
+        assert by_key["npm_cache"].paths == (custom_npm,)
+
+        # Depth-5 nested cache files inside pip & npm caches MUST be reached and deleted
+        pip_deep_dir = custom_pip / "http-v2" / "a" / "b" / "c" / "d"
+        pip_deep_dir.mkdir(parents=True)
+        pip_file = pip_deep_dir / "pkg.whl"
+        pip_file.write_bytes(b"p" * 2048)
+
+        npm_deep_dir = custom_npm / "_cacache" / "content-v2" / "sha512" / "ab" / "cd"
+        npm_deep_dir.mkdir(parents=True)
+        npm_file = npm_deep_dir / "blob"
+        npm_file.write_bytes(b"n" * 1024)
+
+        scan_res = scan_disposable_caches([by_key["pip_cache"], by_key["npm_cache"]])
+        pip_res = next(r for r in scan_res if r.key == "pip_cache")
+        npm_res = next(r for r in scan_res if r.key == "npm_cache")
+        assert pip_file in pip_res.candidates
+        assert npm_file in npm_res.candidates
+        assert pip_res.hit_depth_cap is False
+        assert pip_res.hit_file_cap is False
+
+        # delete_disposable_caches must use os.lstat (never Path.stat) and prune empty subdirs bottom-up
+        with patch.object(Path, "stat", side_effect=AssertionError("must use os.lstat, not Path.stat")):
+            summary = delete_disposable_caches(scan_res)
+
+        assert summary.deleted_files == 2
+        assert not pip_file.exists()
+        assert not npm_file.exists()
+        # All emptied nested subdirs pruned, while cache roots themselves remain intact
+        assert not (custom_pip / "http-v2").exists()
+        assert custom_pip.exists()
+        assert not (custom_npm / "_cacache").exists()
+        assert custom_npm.exists()
+
+        # Verify MAX_SCAN_FILES cap breaks BOTH loops, sets hit_file_cap, and prints truncation note
+        cap_root = tmp_path / "cap_cache"
+        for idx in range(4):
+            d = cap_root / f"dir_{idx}"
+            d.mkdir(parents=True)
+            (d / f"f_{idx}.bin").write_bytes(b"x" * 100)
+
+        cap_target = [CacheTarget(key="pip_cache", label="pip Cache", paths=(cap_root,))]
+        with patch("src.remediation.MAX_SCAN_FILES", 2):
+            capped_res = scan_disposable_caches(cap_target)
+        assert len(capped_res[0].candidates) == 2
+        assert capped_res[0].hit_file_cap is True
+
+        with patch("src.remediation.scan_disposable_caches", return_value=capped_res):
+            rc = run_clean_preview_cli(dry_run=True)
+        assert rc == 0
+        out = capsys.readouterr().out.lower()
+        assert "capped" in out or "truncated" in out
+
+    def test_clean_preview_does_not_false_skip_temp_subfolder_named_downloads(
+        self, tmp_path: Path
+    ) -> None:
+        from src.remediation import CacheTarget, delete_disposable_caches, scan_disposable_caches
+
+        user_home = tmp_path / "Users" / "alice"
+        temp_root = user_home / "AppData" / "Local" / "Temp"
+        nested_downloads = temp_root / "downloads"
+        nested_downloads.mkdir(parents=True)
+        temp_file = nested_downloads / "installer.tmp"
+        temp_file.write_bytes(b"t" * 1024)
+        old_mtime = time.time() - 3600
+        os.utime(temp_file, (old_mtime, old_mtime))
+
+        real_downloads = user_home / "Downloads"
+        real_downloads.mkdir(parents=True)
+        personal_file = real_downloads / "keep_me.pdf"
+        personal_file.write_bytes(b"k" * 1024)
+        os.utime(personal_file, (old_mtime, old_mtime))
+
+        with patch.dict("os.environ", {"USERPROFILE": str(user_home)}, clear=False):
+            results = scan_disposable_caches(
+                [
+                    CacheTarget(key="temp", label="User Temp", paths=(temp_root,), min_age_seconds=600),
+                    CacheTarget(key="bad_personal", label="Forbidden", paths=(real_downloads,)),
+                ],
+                now_ts=time.time(),
+            )
+            temp_res = results[0]
+            bad_res = results[1]
+            assert temp_file in temp_res.candidates
+            assert temp_res.skipped_forbidden == 0
+            assert bad_res.candidates == []
+            assert bad_res.skipped_forbidden == 1
+            assert bad_res.skipped_reparse == 0
+
+            summary = delete_disposable_caches([temp_res])
+            assert summary.deleted_files == 1
+            assert not temp_file.exists()
+            assert personal_file.exists()
+
 
 class TestPreflightMode:
     def test_preflight_safe_to_update_with_non_admin_efi_and_desktop_no_battery(
@@ -429,18 +659,116 @@ class TestPreflightMode:
         ):
             report = run_preflight()
 
-        assert report.verdict == "SAFE TO UPDATE"
+        assert report.verdict == "PROCEED WITH CAUTION"
         efi_row = next(r for r in report.checks if "EFI" in r.name)
         assert efi_row.status == "ADMIN"
         text = format_preflight_report(report)
         assert "[PASS]" in text
         assert "[ADMIN]" in text
-        assert "SAFE TO UPDATE" in text
+        assert "PROCEED WITH CAUTION" in text
+        assert "**" not in text
 
         with patch("src.main.run_preflight", return_value=report):
             rc = main(["--preflight"])
         assert rc == 0
-        assert "SAFE TO UPDATE" in capsys.readouterr().out
+        assert "PROCEED WITH CAUTION" in capsys.readouterr().out
+
+    def test_preflight_never_passes_on_registry_permission_denied_and_returns_caution_or_exit_1(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.preflight import format_preflight_report, run_preflight
+
+        base_patches = [
+            patch("src.preflight.psutil.disk_usage", return_value=FakeDiskUsage(256 * GB, 180 * GB, 76 * GB, 70.3)),
+            patch(
+                "src.preflight._collect_efi_free_mb",
+                return_value=(Metric("storage.efi_partition.free_mb", 120.0, "MB", MetricStatus.HEALTHY, "win32"), None),
+            ),
+            patch("src.preflight.psutil.sensors_battery", return_value=None),
+            patch(
+                "src.preflight._collect_defender",
+                return_value=(
+                    [Metric("security.defender.realtime_protection", True, "bool", MetricStatus.HEALTHY, "cim")],
+                    [],
+                    [],
+                ),
+            ),
+        ]
+
+        # 1. Pending reboot registry PERMISSION_DENIED -> [ADMIN] + PROCEED WITH CAUTION (never PASS)
+        with (
+            base_patches[0],
+            base_patches[1],
+            base_patches[2],
+            base_patches[3],
+            patch(
+                "src.preflight._check_reg_key_exists",
+                return_value=(None, MetricStatus.PERMISSION_DENIED, "Access denied"),
+            ),
+            patch("src.preflight._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            rep_denied = run_preflight()
+
+        reboot_row = next(c for c in rep_denied.checks if c.key == "pending_reboot")
+        assert reboot_row.status == "ADMIN"
+        assert rep_denied.verdict == "PROCEED WITH CAUTION"
+        assert "**" not in format_preflight_report(rep_denied)
+
+        # 2. Pending reboot registry UNAVAILABLE -> [WARN] + PROCEED WITH CAUTION
+        with (
+            base_patches[0],
+            base_patches[1],
+            base_patches[2],
+            base_patches[3],
+            patch(
+                "src.preflight._check_reg_key_exists",
+                return_value=(None, MetricStatus.UNAVAILABLE, "registry error"),
+            ),
+            patch("src.preflight._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            rep_unavail = run_preflight()
+
+        assert next(c for c in rep_unavail.checks if c.key == "pending_reboot").status == "WARN"
+        assert rep_unavail.verdict == "PROCEED WITH CAUTION"
+
+        # 3. Benign PendingFileRename-only (CBS=False, WU=False, PFR=True) -> [PASS] + SAFE TO UPDATE
+        with (
+            base_patches[0],
+            base_patches[1],
+            base_patches[2],
+            base_patches[3],
+            patch("src.preflight._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.preflight._check_pending_file_rename", return_value=(True, MetricStatus.HEALTHY, "2 entries")),
+        ):
+            rep_pfr = run_preflight()
+
+        pfr_row = next(c for c in rep_pfr.checks if c.key == "pending_reboot")
+        assert pfr_row.status == "PASS"
+        assert "pendingfilerename" in pfr_row.detail.lower()
+        assert rep_pfr.verdict == "SAFE TO UPDATE"
+
+        with patch("src.main.run_preflight", return_value=rep_pfr):
+            assert main(["--preflight"]) == 0
+        capsys.readouterr()
+
+        # 4. Any [FAIL] -> FIX THIS FIRST and CLI exits with code 1
+        with (
+            patch("src.preflight.psutil.disk_usage", return_value=FakeDiskUsage(256 * GB, 245 * GB, 11 * GB, 95.7)),
+            base_patches[1],
+            base_patches[2],
+            base_patches[3],
+            patch("src.preflight._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.preflight._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            rep_fail = run_preflight()
+
+        assert rep_fail.verdict == "FIX THIS FIRST"
+        with patch("src.main.run_preflight", return_value=rep_fail):
+            rc_fail = main(["--preflight"])
+        assert rc_fail == 1
+        out_fail = capsys.readouterr().out
+        assert "FIX THIS FIRST" in out_fail
+        assert "**" not in out_fail
 
     def test_preflight_fix_this_first_on_low_disk_low_battery_or_defender_off(self) -> None:
         from src.preflight import run_preflight

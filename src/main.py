@@ -492,7 +492,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "reclaimable_bytes": r.reclaimable_bytes,
                         "skipped_recent": r.skipped_recent,
                         "skipped_reparse": r.skipped_reparse,
+                        "skipped_forbidden": r.skipped_forbidden,
                         "skipped_access_denied": r.skipped_access_denied,
+                        "hit_depth_cap": r.hit_depth_cap,
+                        "hit_file_cap": r.hit_file_cap,
                     }
                     for r in scan_results
                 ],
@@ -515,7 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             print(format_preflight_report(preflight_report))
-        return 0
+        return 1 if preflight_report.verdict == "FIX THIS FIRST" else 0
 
     if args.portable_audit:
         results = run_collectors()

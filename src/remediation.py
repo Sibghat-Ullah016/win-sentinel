@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import os
 import re
 import stat
@@ -16,7 +15,9 @@ from src.collector_runner import run_command_text
 from src.collectors.memory_startup import _collect_edge_settings
 from src.collectors.power_stability import _ASPM_LABELS, _HEX_INDEX_RE, _read_fast_startup
 from src.config import MAX_SCAN_DEPTH, MAX_SCAN_FILES, _safe_local_dir
+from src.models import SCHEMA_VERSION
 from src.storage import load_baseline
+from src.utils import index_snapshot_metrics, is_running_as_admin
 
 SAFE_FIX_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -45,6 +46,13 @@ _FORBIDDEN_PERSONAL_DIR_NAMES: frozenset[str] = frozenset(
 )
 
 
+_EDGE_MANUAL_POLICY_WARNING: str = (
+    "No Microsoft Edge policy key exists. Creating HKCU\\SOFTWARE\\Policies\\Microsoft\\Edge "
+    "would cause Edge to show 'Managed by your organization'. Change Background Mode manually "
+    "at edge://settings/system (or delete that policy key to undo if set via policy)."
+)
+
+
 @dataclass(frozen=True)
 class SafeFixAction:
     metric: str
@@ -52,31 +60,24 @@ class SafeFixAction:
     current_value: Any
     target_value: Any
     requires_admin: bool
+    warning: str = ""
+    manual_only: bool = False
 
 
 @dataclass(frozen=True)
 class SafeFixOutcome:
     metric: str
     label: str
-    status: str  # Restored | Failed | Skipped (requires Administrator)
+    status: str  # Restored | Failed | Skipped (requires Administrator) | Manual Step Required
     detail: str = ""
 
 
 def _is_admin() -> bool:
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
+    return is_running_as_admin()
 
 
 def _index_baseline_metrics(baseline: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    indexed: dict[str, dict[str, Any]] = {}
-    for collector in baseline.get("collectors", []):
-        for metric in collector.get("metrics", []):
-            name = metric.get("name")
-            if isinstance(name, str):
-                indexed[name] = metric
-    return indexed
+    return index_snapshot_metrics(baseline)
 
 
 def _read_current_pcie_aspm_ac() -> str | None:
@@ -120,11 +121,39 @@ def _edge_policy_in_hklm() -> bool:
         return False
 
 
+def _edge_policy_in_hkcu() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _EDGE_POLICY_SUBKEY, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, "BackgroundModeEnabled")
+            return True
+    except OSError:
+        return False
+
+
+def _is_access_denied_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "access is denied",
+            "access denied",
+            "permission denied",
+            "do not have permission",
+            "requires elevation",
+            "administrator",
+            "winerror 5",
+        )
+    )
+
+
 def plan_safe_fixes(
     baseline: dict[str, Any],
     current_values: Mapping[str, Any] | None = None,
 ) -> list[SafeFixAction]:
     """Plan reversible restorations for drifted settings strictly within SAFE_FIX_ALLOWLIST."""
+    if not isinstance(baseline, dict) or baseline.get("schema_version") != SCHEMA_VERSION:
+        return []
+
     base_metrics = _index_baseline_metrics(baseline)
     live = dict(read_current_safe_settings() if current_values is None else current_values)
     actions: list[SafeFixAction] = []
@@ -134,7 +163,8 @@ def plan_safe_fixes(
         "power.pcie_aspm.ac",
         "startup.edge.background_mode",
     ):
-        assert metric_name in SAFE_FIX_ALLOWLIST
+        if metric_name not in SAFE_FIX_ALLOWLIST:
+            continue
         base_m = base_metrics.get(metric_name)
         if not isinstance(base_m, dict):
             continue
@@ -148,8 +178,14 @@ def plan_safe_fixes(
             continue
 
         label, req_admin = _SAFE_FIX_LABELS[metric_name]
-        if metric_name == "startup.edge.background_mode" and _edge_policy_in_hklm():
-            req_admin = True
+        warning = ""
+        manual_only = False
+        if metric_name == "startup.edge.background_mode":
+            if _edge_policy_in_hklm():
+                req_admin = True
+            elif not _edge_policy_in_hkcu():
+                manual_only = True
+                warning = _EDGE_MANUAL_POLICY_WARNING
         actions.append(
             SafeFixAction(
                 metric=metric_name,
@@ -157,6 +193,8 @@ def plan_safe_fixes(
                 current_value=curr_val,
                 target_value=target_val,
                 requires_admin=req_admin,
+                warning=warning,
+                manual_only=manual_only,
             )
         )
 
@@ -197,8 +235,16 @@ def _set_pcie_aspm_ac(mode: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _set_edge_background_mode(enabled: bool) -> tuple[bool, str]:
-    hive = winreg.HKEY_LOCAL_MACHINE if _edge_policy_in_hklm() else winreg.HKEY_CURRENT_USER
+def _set_edge_background_mode(
+    enabled: bool,
+    *,
+    allow_create_policy: bool = False,
+) -> tuple[bool, str]:
+    in_hklm = _edge_policy_in_hklm()
+    in_hkcu = _edge_policy_in_hkcu()
+    if not in_hklm and not in_hkcu and not allow_create_policy:
+        return False, _EDGE_MANUAL_POLICY_WARNING
+    hive = winreg.HKEY_LOCAL_MACHINE if in_hklm else winreg.HKEY_CURRENT_USER
     try:
         with winreg.CreateKeyEx(hive, _EDGE_POLICY_SUBKEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "BackgroundModeEnabled", 0, winreg.REG_DWORD, 1 if enabled else 0)
@@ -211,6 +257,7 @@ def apply_safe_fixes(
     actions: Sequence[SafeFixAction],
     *,
     is_admin: bool | None = None,
+    allow_edge_policy_creation: bool = False,
 ) -> list[SafeFixOutcome]:
     """Apply allowlisted safe fixes with elevation guard and post-write verification."""
     elevated = _is_admin() if is_admin is None else is_admin
@@ -221,6 +268,16 @@ def apply_safe_fixes(
         if action.metric not in SAFE_FIX_ALLOWLIST:
             outcomes.append(
                 SafeFixOutcome(action.metric, action.label, "Failed", "Blocked: metric not in safe allowlist")
+            )
+            continue
+        if action.metric == "startup.edge.background_mode" and action.manual_only and not allow_edge_policy_creation:
+            outcomes.append(
+                SafeFixOutcome(
+                    action.metric,
+                    action.label,
+                    "Manual Step Required",
+                    action.warning or _EDGE_MANUAL_POLICY_WARNING,
+                )
             )
             continue
         if action.requires_admin and not elevated:
@@ -239,7 +296,10 @@ def apply_safe_fixes(
         elif action.metric == "power.pcie_aspm.ac":
             ok, err = _set_pcie_aspm_ac(str(action.target_value))
         elif action.metric == "startup.edge.background_mode":
-            ok, err = _set_edge_background_mode(bool(action.target_value))
+            ok, err = _set_edge_background_mode(
+                bool(action.target_value),
+                allow_create_policy=allow_edge_policy_creation,
+            )
         else:
             ok, err = False, "Unsupported allowlisted metric"
         attempted.append((action, ok, err))
@@ -248,7 +308,17 @@ def apply_safe_fixes(
         verified = read_current_safe_settings()
         for action, ok, err in attempted:
             if not ok:
-                outcomes.append(SafeFixOutcome(action.metric, action.label, "Failed", err))
+                if action.metric == "power.pcie_aspm.ac" and _is_access_denied_error(err):
+                    outcomes.append(
+                        SafeFixOutcome(
+                            action.metric,
+                            action.label,
+                            "Skipped (requires Administrator)",
+                            f"powercfg requires elevated privileges to modify PCIe ASPM ({err})",
+                        )
+                    )
+                else:
+                    outcomes.append(SafeFixOutcome(action.metric, action.label, "Failed", err))
             elif verified.get(action.metric) == action.target_value:
                 outcomes.append(
                     SafeFixOutcome(action.metric, action.label, "Restored", f"Verified={action.target_value!r}")
@@ -287,7 +357,15 @@ def run_fix_safe_cli(
             f"No valid baseline.json found in {data_dir}{detail}. "
             "Run `python -m src.main --init` first to establish your baseline."
         )
-        return 0
+        return 1
+
+    base_schema = baseline.get("schema_version")
+    if base_schema != SCHEMA_VERSION:
+        print(
+            f"Baseline schema_version ({base_schema}) does not match current ({SCHEMA_VERSION}). "
+            "Re-run `python -m src.main --init` before using --fix-safe."
+        )
+        return 1
 
     actions = plan_safe_fixes(baseline)
     if not actions:
@@ -296,8 +374,15 @@ def run_fix_safe_cli(
 
     print("Planned Safe Setting Restorations (100% Reversible):")
     for idx, act in enumerate(actions, start=1):
-        admin_tag = " [Requires Admin]" if act.requires_admin else ""
-        print(f"  {idx}. {act.label}{admin_tag}: {act.current_value!r} -> {act.target_value!r}")
+        tags: list[str] = []
+        if act.requires_admin:
+            tags.append("Requires Admin")
+        if act.manual_only:
+            tags.append("Manual Recommended")
+        tag_str = f" [{' | '.join(tags)}]" if tags else ""
+        print(f"  {idx}. {act.label}{tag_str}: {act.current_value!r} -> {act.target_value!r}")
+        if act.warning:
+            print(f"     Warning: {act.warning}")
 
     if dry_run:
         print("Dry-run mode: no settings were modified.")
@@ -311,7 +396,7 @@ def run_fix_safe_cli(
     for outcome in outcomes:
         suffix = f" ({outcome.detail})" if outcome.detail else ""
         print(f"  [{outcome.status}] {outcome.label}{suffix}")
-    return 0
+    return 1 if any(o.status == "Failed" for o in outcomes) else 0
 
 
 # ---------------------------------------------------------------------------
@@ -335,27 +420,69 @@ class CacheScanResult:
     reclaimable_bytes: int = 0
     skipped_recent: int = 0
     skipped_reparse: int = 0
+    skipped_forbidden: int = 0
     skipped_access_denied: int = 0
+    hit_depth_cap: bool = False
+    hit_file_cap: bool = False
 
 
 @dataclass
 class CleanSummary:
     deleted_files: int = 0
     reclaimed_bytes: int = 0
+    pruned_dirs: int = 0
     skipped_locked: int = 0
     skipped_reparse: int = 0
+    skipped_forbidden: int = 0
 
 
-def _is_forbidden_personal_path(path: Path) -> bool:
-    lowered_parts = {p.lower() for p in path.parts}
-    return bool(lowered_parts & _FORBIDDEN_PERSONAL_DIR_NAMES)
+def _forbidden_personal_roots(env: Mapping[str, str] | None = None) -> tuple[Path | None, tuple[Path, ...]]:
+    source_env = os.environ if env is None else env
+    user_profile = _safe_local_dir(source_env.get("USERPROFILE"))
+    roots: list[Path] = []
+    if user_profile is not None:
+        up_resolved = user_profile.resolve(strict=False)
+        for name in _FORBIDDEN_PERSONAL_DIR_NAMES:
+            roots.append(up_resolved / name)
+        for od_var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            od_path = _safe_local_dir(source_env.get(od_var))
+            if od_path is not None:
+                od_resolved = od_path.resolve(strict=False)
+                for name in ("desktop", "documents", "pictures", "music", "videos"):
+                    roots.append(od_resolved / name)
+        return up_resolved, tuple(roots)
+    return None, ()
 
 
-def _dedupe_safe_cache_paths(candidates: list[Path]) -> tuple[Path, ...]:
+def _is_forbidden_personal_path(path: Path, env: Mapping[str, str] | None = None) -> bool:
+    resolved = path.resolve(strict=False)
+    norm_resolved = Path(os.path.normcase(str(resolved)))
+    user_profile, personal_roots = _forbidden_personal_roots(env)
+    if user_profile is not None:
+        norm_profile = Path(os.path.normcase(str(user_profile)))
+        if norm_resolved == norm_profile:
+            return True
+        for forbidden_root in personal_roots:
+            norm_root = Path(os.path.normcase(str(forbidden_root)))
+            if norm_resolved == norm_root or norm_resolved.is_relative_to(norm_root):
+                return True
+        return False
+
+    # Fallback when USERPROFILE is unset: only match <drive>:\Users\<name>\<PersonalDir>
+    parts = [p.lower() for p in resolved.parts]
+    if len(parts) >= 4 and parts[1] == "users" and parts[3] in _FORBIDDEN_PERSONAL_DIR_NAMES:
+        return True
+    return False
+
+
+def _dedupe_safe_cache_paths(
+    candidates: list[Path],
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, ...]:
     seen: set[str] = set()
     unique: list[Path] = []
     for p in candidates:
-        if _is_forbidden_personal_path(p):
+        if _is_forbidden_personal_path(p, env=env):
             continue
         key = os.path.normcase(str(p))
         if key not in seen:
@@ -381,14 +508,21 @@ def get_disposable_cache_targets(
         temp_paths.append(local_app_data / "Temp")
 
     pip_paths: list[Path] = []
-    if local_app_data is not None:
-        pip_paths.append(local_app_data / "pip" / "cache")
+    pip_override = _safe_local_dir(source_env.get("PIP_CACHE_DIR"))
+    if pip_override is not None:
+        pip_paths.append(pip_override)
+    elif local_app_data is not None:
+        pip_paths.append(local_app_data / "pip" / "Cache")
 
     npm_paths: list[Path] = []
-    if local_app_data is not None:
-        npm_paths.append(local_app_data / "npm-cache")
-    if app_data is not None:
-        npm_paths.append(app_data / "npm-cache")
+    npm_override = _safe_local_dir(source_env.get("npm_config_cache"))
+    if npm_override is not None:
+        npm_paths.append(npm_override)
+    else:
+        if local_app_data is not None:
+            npm_paths.append(local_app_data / "npm-cache")
+        if app_data is not None:
+            npm_paths.append(app_data / "npm-cache")
 
     crash_paths: list[Path] = []
     if local_app_data is not None:
@@ -398,23 +532,23 @@ def get_disposable_cache_targets(
         CacheTarget(
             key="temp",
             label="User Temp (%TEMP%, >10 min old)",
-            paths=_dedupe_safe_cache_paths(temp_paths),
+            paths=_dedupe_safe_cache_paths(temp_paths, env=source_env),
             min_age_seconds=600,
         ),
         CacheTarget(
             key="pip_cache",
             label="pip Cache",
-            paths=_dedupe_safe_cache_paths(pip_paths),
+            paths=_dedupe_safe_cache_paths(pip_paths, env=source_env),
         ),
         CacheTarget(
             key="npm_cache",
             label="npm Cache",
-            paths=_dedupe_safe_cache_paths(npm_paths),
+            paths=_dedupe_safe_cache_paths(npm_paths, env=source_env),
         ),
         CacheTarget(
             key="crash_dumps",
             label="Windows Crash Dumps",
-            paths=_dedupe_safe_cache_paths(crash_paths),
+            paths=_dedupe_safe_cache_paths(crash_paths, env=source_env),
         ),
     ]
 
@@ -448,8 +582,13 @@ def scan_disposable_caches(
 
     for target in active_targets:
         res = CacheScanResult(key=target.key, label=target.label, roots=target.paths)
+        files_seen = 0
+        file_cap_reached = False
         for root in target.paths:
+            if file_cap_reached:
+                break
             if _is_forbidden_personal_path(root):
+                res.skipped_forbidden += 1
                 continue
             try:
                 root_st = os.lstat(root)
@@ -469,9 +608,8 @@ def scan_disposable_caches(
 
             root_resolved = root.resolve(strict=False)
             queue: deque[tuple[Path, int]] = deque([(root, 0)])
-            files_seen = 0
 
-            while queue:
+            while queue and not file_cap_reached:
                 curr_dir, depth = queue.popleft()
                 try:
                     with os.scandir(curr_dir) as entries:
@@ -493,14 +631,21 @@ def scan_disposable_caches(
                                 if entry.is_dir(follow_symlinks=False):
                                     if depth < MAX_SCAN_DEPTH:
                                         queue.append((entry_path, depth + 1))
+                                    else:
+                                        res.hit_depth_cap = True
                                     continue
 
                                 if entry.is_file(follow_symlinks=False):
                                     if files_seen >= MAX_SCAN_FILES:
+                                        res.hit_file_cap = True
+                                        file_cap_reached = True
                                         break
                                     files_seen += 1
 
                                     resolved = entry_path.resolve(strict=False)
+                                    if _is_forbidden_personal_path(resolved):
+                                        res.skipped_forbidden += 1
+                                        continue
                                     if not resolved.is_relative_to(root_resolved):
                                         res.skipped_reparse += 1
                                         continue
@@ -521,26 +666,85 @@ def scan_disposable_caches(
     return results
 
 
+def _prune_empty_subdirs(
+    candidate_dirs: set[Path],
+    resolved_roots: Sequence[Path],
+) -> int:
+    """Prune now-empty subdirectories bottom-up strictly inside allowlisted cache roots."""
+    norm_roots = [Path(os.path.normcase(str(r))) for r in resolved_roots]
+    # Expand all ancestor directories strictly inside any cache root
+    all_dirs: set[Path] = set()
+    for start_dir in candidate_dirs:
+        curr = start_dir
+        for _ in range(MAX_SCAN_DEPTH + 2):
+            resolved_curr = curr.resolve(strict=False)
+            norm_curr = Path(os.path.normcase(str(resolved_curr)))
+            if any(norm_curr == nr for nr in norm_roots):
+                break
+            if not any(norm_curr.is_relative_to(nr) for nr in norm_roots):
+                break
+            all_dirs.add(curr)
+            parent = curr.parent
+            if parent == curr:
+                break
+            curr = parent
+
+    pruned = 0
+    for directory in sorted(all_dirs, key=lambda p: len(p.parts), reverse=True):
+        if _is_forbidden_personal_path(directory) or _is_symlink_or_reparse_path(directory):
+            continue
+        resolved_dir = directory.resolve(strict=False)
+        norm_dir = Path(os.path.normcase(str(resolved_dir)))
+        if any(norm_dir == nr for nr in norm_roots):
+            continue
+        if not any(norm_dir.is_relative_to(nr) for nr in norm_roots):
+            continue
+        try:
+            st = os.lstat(directory)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or _is_reparse_stat(st):
+                continue
+            directory.rmdir()
+            pruned += 1
+        except OSError:
+            continue
+    return pruned
+
+
 def delete_disposable_caches(scan_results: Sequence[CacheScanResult]) -> CleanSummary:
-    """Safely delete scanned cache files, re-verifying symlink/containment invariants before every unlink."""
+    """Safely delete scanned cache files using os.lstat() and prune empty subdirs bottom-up."""
     summary = CleanSummary()
     for res in scan_results:
         resolved_roots = [r.resolve(strict=False) for r in res.roots]
+        touched_parents: set[Path] = set()
         for candidate in res.candidates:
-            if _is_forbidden_personal_path(candidate) or _is_symlink_or_reparse_path(candidate):
+            if _is_forbidden_personal_path(candidate):
+                summary.skipped_forbidden += 1
+                continue
+            if _is_symlink_or_reparse_path(candidate):
                 summary.skipped_reparse += 1
                 continue
             resolved = candidate.resolve(strict=False)
+            if _is_forbidden_personal_path(resolved):
+                summary.skipped_forbidden += 1
+                continue
             if not any(resolved.is_relative_to(root_res) for root_res in resolved_roots):
                 summary.skipped_reparse += 1
                 continue
             try:
-                size = candidate.stat().st_size
+                st = os.lstat(candidate)
+                if stat.S_ISLNK(st.st_mode) or _is_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+                    summary.skipped_reparse += 1
+                    continue
+                size = int(st.st_size)
                 candidate.unlink()
                 summary.deleted_files += 1
-                summary.reclaimed_bytes += int(size)
+                summary.reclaimed_bytes += size
+                touched_parents.add(candidate.parent)
             except (PermissionError, OSError):
                 summary.skipped_locked += 1
+
+        if touched_parents and resolved_roots:
+            summary.pruned_dirs += _prune_empty_subdirs(touched_parents, resolved_roots)
     return summary
 
 
@@ -566,8 +770,14 @@ def run_clean_preview_cli(
             notes.append(f"{r.skipped_recent} recent (<10m) kept")
         if r.skipped_reparse:
             notes.append(f"{r.skipped_reparse} symlink/junction skipped")
+        if r.skipped_forbidden:
+            notes.append(f"{r.skipped_forbidden} personal path blocked")
         if r.skipped_access_denied:
             notes.append(f"{r.skipped_access_denied} locked/denied skipped")
+        if r.hit_depth_cap:
+            notes.append(f"truncated at depth {MAX_SCAN_DEPTH}")
+        if r.hit_file_cap:
+            notes.append(f"capped at {MAX_SCAN_FILES:,} files")
         note_str = f" ({'; '.join(notes)})" if notes else ""
         print(f"  - {r.label}: {_format_size(r.reclaimable_bytes)} ({len(r.candidates)} files){note_str}")
     print(f"Total Reclaimable: {_format_size(total_bytes)} across {total_files} file(s)")
@@ -585,8 +795,10 @@ def run_clean_preview_cli(
         return 0
 
     summary = delete_disposable_caches(results)
+    pruned_note = f", pruned {summary.pruned_dirs} empty dir(s)" if summary.pruned_dirs else ""
+    forbidden_note = f", {summary.skipped_forbidden} forbidden" if summary.skipped_forbidden else ""
     print(
-        f"Deleted {summary.deleted_files} file(s), reclaimed {_format_size(summary.reclaimed_bytes)} "
-        f"(safely skipped {summary.skipped_locked} locked, {summary.skipped_reparse} symlink/reparse)."
+        f"Deleted {summary.deleted_files} file(s), reclaimed {_format_size(summary.reclaimed_bytes)}{pruned_note} "
+        f"(safely skipped {summary.skipped_locked} locked, {summary.skipped_reparse} symlink/reparse{forbidden_note})."
     )
     return 0
