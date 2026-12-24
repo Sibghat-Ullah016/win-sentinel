@@ -210,6 +210,106 @@ class TestMemoryStartupCollector:
         assert pf.status == MetricStatus.UNAVAILABLE
         assert "PdhAddEnglishCounterW" in pf.reason
 
+    def test_startup_approved_disabled_items_excluded_and_odd_byte_handled(self) -> None:
+        vm = FakeVirtualMemory(total=8 * GB, available=4 * GB, percent=50.0, used=4 * GB, free=4 * GB)
+        swap = FakeSwapMemory(total=4 * GB, used=3.5 * GB, free=0.5 * GB, percent=87.5, sin=0, sout=0)
+
+        def fake_disabled(_hive: int, subkey: str) -> set[str]:
+            if subkey.endswith(r"\Run"):
+                return {"spotify"}
+            return set()
+
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm),
+            patch("src.collectors.memory_startup.psutil.swap_memory", return_value=swap),
+            patch(
+                "src.collectors.memory_startup._read_run_key",
+                side_effect=[
+                    (
+                        [
+                            ("Spotify", r"C:\Users\demo\AppData\Roaming\Spotify\Spotify.exe"),
+                            ("Obsidian", r"C:\Users\demo\AppData\Local\Obsidian\Obsidian.exe"),
+                        ],
+                        MetricStatus.HEALTHY,
+                        "",
+                    ),
+                    ([], MetricStatus.HEALTHY, ""),
+                    ([], MetricStatus.HEALTHY, ""),
+                ],
+            ),
+            patch(
+                "src.collectors.memory_startup._read_startup_approved_disabled",
+                side_effect=fake_disabled,
+            ),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.memory_startup.run_powershell_json",
+                return_value=(
+                    [
+                        {
+                            "TaskName": "ThirdPartySync",
+                            "TaskPath": "\\",
+                            "Author": "Contoso",
+                            "State": "Ready",
+                            "Execute": r"C:\Program Files\Contoso\sync.exe",
+                        }
+                    ],
+                    None,
+                ),
+            ),
+            patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._collect_edge_settings", return_value=[]),
+            patch("src.collectors.memory_startup._read_onedrive_startup_approved", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            result = memory_startup.collect_memory_startup()
+
+        hkcu = next(m for m in result.metrics if m.name == "startup.hkcu_run.count")
+        ui_items = next(m for m in result.metrics if m.name == "startup.user_installed.items")
+        assert hkcu.value == 1  # Spotify disabled via StartupApproved excluded
+        assert "Spotify" not in str(ui_items.value)
+        assert "Obsidian" in str(ui_items.value)
+        assert "Task:ThirdPartySync" in str(ui_items.value)
+        # Elevated pagefile (87.5%) emits memory.pagefile_pressure alert
+        assert any(a.alert_id == "memory.pagefile_pressure" for a in result.alerts)
+
+        # Odd-byte StartupApproved check (e.g. 0x05) disables OneDrive
+        with (
+            patch("src.collectors.memory_startup.winreg.OpenKey") as mock_open,
+            patch("src.collectors.memory_startup.winreg.QueryValueEx", return_value=(b"\x05\x00\x00\x00", 3)),
+        ):
+            mock_open.return_value.__enter__.return_value = mock_open.return_value
+            od_val, od_st, _ = memory_startup._read_onedrive_startup_approved(
+                [("OneDrive", r"C:\OneDrive.exe")], MetricStatus.HEALTHY
+            )
+        assert od_val is False
+        assert od_st == MetricStatus.HEALTHY
+
+    def test_categorize_startup_avoids_substring_false_positives_and_ram_alert_uses_stability(self) -> None:
+        # Must NOT misclassify amd64, hp, acer, elan, teams, or Foo-Windows as OEM/Microsoft
+        assert memory_startup.categorize_startup_item("MyTool", r"C:\Program Files\MyTool\amd64\tool.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("PhpStorm", r"C:\Program Files\JetBrains\PhpStorm\bin\phpstorm64.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Tracer", r"C:\Program Files\Tracer\tracer.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Freelancer", r"C:\Program Files\Freelancer\app.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Foo-Windows", r"C:\Program Files\Foo\Foo-Windows.exe", "hkcu_run") == "user_installed"
+
+        # High RAM alert uses STABILITY category (not hardware HEALTH)
+        vm_hi = FakeVirtualMemory(total=8 * GB, available=0.4 * GB, percent=95.5, used=7.6 * GB, free=0.4 * GB)
+        swap_ok = FakeSwapMemory(total=4 * GB, used=1 * GB, free=3 * GB, percent=25.0, sin=0, sout=0)
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm_hi),
+            patch("src.collectors.memory_startup.psutil.swap_memory", return_value=swap_ok),
+            patch("src.collectors.memory_startup._read_run_key", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._read_startup_approved_disabled", return_value=set()),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup.run_powershell_json", return_value=([], None)),
+            patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._collect_edge_settings", return_value=[]),
+            patch("src.collectors.memory_startup._read_onedrive_startup_approved", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            res = memory_startup.collect_memory_startup()
+        ram_alert = next(a for a in res.alerts if a.alert_id == "memory.ram_pressure")
+        assert ram_alert.category == AlertCategory.STABILITY
+
 
 class TestHardwareSmartCollector:
     def test_missing_reliability_counters_never_reported_as_disk_failure(self) -> None:
@@ -1008,6 +1108,7 @@ class TestPowerStabilityCollector:
             "stability.unexpected_shutdowns.7d": 0,
             "stability.gpu_driver_resets.7d": 0,
             "stability.audio_failures.7d": 0,
+            "stability.storage_warnings.7d": 0,
         }
         ps_cmd = mock_ps.call_args.args[0]
         assert "Level=@(1,2,3)" in ps_cmd
@@ -1017,6 +1118,29 @@ class TestPowerStabilityCollector:
         assert "Where-Object" in ps_cmd
         assert "Level=$_.Level" in ps_cmd
         assert "Select-Object -First" in ps_cmd
+
+    def test_stability_per_category_cap_boot_type_and_zero_storage_metric(self) -> None:
+        payload = {
+            "Events": [
+                {"Provider": "Microsoft-Windows-Kernel-Power", "Id": 41, "Level": 1, "TimeUtc": "2026-12-23T08:00:00Z"},
+            ],
+            "LastBootType": 1,
+        }
+        with patch(
+            "src.collectors.power_stability.run_powershell_json",
+            return_value=(payload, None),
+        ) as mock_ps:
+            metrics, _alerts, errors = power_stability._collect_stability_events()
+
+        assert errors == []
+        by_name = {m.name: m for m in metrics}
+        assert by_name["stability.storage_warnings.7d"].value == 0
+        assert by_name["stability.storage_warnings.7d"].status == MetricStatus.HEALTHY
+        assert by_name["power.last_boot.type"].value == "hybrid_fast_startup"
+        assert by_name["power.last_boot.type"].status == MetricStatus.HEALTHY
+        # Must cap per-category rather than a single global -First 200 before separating categories
+        ps_cmd = mock_ps.call_args.args[0]
+        assert "Group-Object" in ps_cmd or "buckets" in ps_cmd.lower()
 
     def test_empty_system_event_log_returns_zero_counts_and_ok_status(self) -> None:
         with (
@@ -1143,6 +1267,81 @@ class TestOsServicingCollector:
         assert fail_alert.severity == AlertSeverity.WARNING
         assert "2026-12-23T18:00:00Z" in fail_alert.evidence
 
+    def test_wu_defender_definition_success_does_not_resolve_failed_cumulative_update(self) -> None:
+        wu_mixed = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-24T10:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T10:05:00Z",
+                "Title": "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.421.10.0)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing.run_powershell_json",
+                side_effect=[(wu_mixed, None), ([], None)],
+            ) as mock_ps,
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        # Defender definition success must NOT mark cumulative update KB5045594 resolved
+        wu_m = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu_m.status == MetricStatus.WARNING
+        assert any(a.alert_id == "servicing.windows_update_failures_7d" for a in res.alerts)
+        assert not any(a.alert_id == "servicing.windows_update_resolved" for a in res.alerts)
+        # CBS query must also include a bounded Select-Object -First cap
+        cbs_cmd = mock_ps.call_args_list[1].args[0]
+        assert "Select-Object -First" in cbs_cmd
+
+        # Same KB succeeding later DOES mark it resolved
+        wu_same_kb = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-24T10:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T12:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(wu_same_kb, None), ([], None)]),
+        ):
+            res_ok = os_servicing.collect_os_servicing()
+        wu_ok = next(m for m in res_ok.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu_ok.status == MetricStatus.HEALTHY
+        assert any(a.alert_id == "servicing.windows_update_resolved" for a in res_ok.alerts)
+
+    def test_pending_file_rename_alone_is_benign_advisory_not_warning(self) -> None:
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing._check_pending_file_rename",
+                return_value=(True, MetricStatus.HEALTHY, "15 queued rename entry/entries"),
+            ),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[([], None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        ind = next(m for m in res.metrics if m.name == "servicing.pending_reboot.indicator_count")
+        assert ind.value == 1
+        assert ind.status == MetricStatus.HEALTHY
+        assert not any(a.alert_id == "servicing.pending_reboot_indicators" for a in res.alerts)
+
 
 class TestSecurityTasksCollector:
     def test_defender_keeps_rtp_and_tamper_separate_and_preserves_unavailable(self) -> None:
@@ -1236,6 +1435,69 @@ class TestSecurityTasksCollector:
 
         with patch("src.collectors.security_tasks.os.stat", side_effect=PermissionError(13, "Access denied")):
             assert security_tasks._default_path_checker(real_exe) == "path_inaccessible"
+
+    def test_task_action_resolves_extensionless_absolute_executable_and_hashes_missing_dedup_key(
+        self, tmp_path: Path
+    ) -> None:
+        wscript = tmp_path / "System32" / "wscript.exe"
+        wscript.parent.mkdir(parents=True)
+        wscript.write_bytes(b"MZ")
+
+        extless_action = {
+            "CimClassName": "MSFT_TaskExecAction",
+            "Execute": str(tmp_path / "System32" / "wscript"),
+            "Arguments": "job.vbs",
+        }
+        cat, detail = security_tasks.classify_task_action(
+            extless_action,
+            env={"PATHEXT": ".COM;.EXE;.BAT;.CMD"},
+        )
+        assert cat == "executable_verified"
+        assert detail.lower().endswith("wscript.exe")
+
+        # Missing task dedup_key changes when a different missing task appears
+        tasks_a = [
+            {
+                "TaskName": "OrphanA",
+                "TaskPath": "\\",
+                "Actions": [{"CimClassName": "MSFT_TaskExecAction", "Execute": str(tmp_path / "gone_a.exe")}],
+            }
+        ]
+        tasks_b = [
+            *tasks_a,
+            {
+                "TaskName": "OrphanB",
+                "TaskPath": "\\",
+                "Actions": [{"CimClassName": "MSFT_TaskExecAction", "Execute": str(tmp_path / "gone_b.exe")}],
+            },
+        ]
+        with patch("src.collectors.security_tasks.run_powershell_json", return_value=(tasks_a, None)):
+            _, alerts_a, _ = security_tasks._collect_scheduled_tasks(env={})
+        with patch("src.collectors.security_tasks.run_powershell_json", return_value=(tasks_b, None)):
+            _, alerts_b, _ = security_tasks._collect_scheduled_tasks(env={})
+        assert alerts_a[0].dedup_key != alerts_b[0].dedup_key
+        assert alerts_a[0].dedup_key.startswith("security.task_executable_missing:")
+
+    def test_defender_rtp_disabled_with_active_third_party_av_downgrades_from_critical(self) -> None:
+        with (
+            patch(
+                "src.collectors.security_tasks.run_powershell_json",
+                return_value=(EVT_FIXTURES["defender_rtp_disabled_tamper_unknown"], None),
+            ),
+            patch(
+                "src.collectors.security_tasks._detect_third_party_antivirus",
+                return_value="Bitdefender Antivirus",
+            ),
+        ):
+            metrics, alerts, _errors = security_tasks._collect_defender()
+
+        rtp = next(m for m in metrics if m.name == "security.defender.realtime_protection")
+        assert rtp.value is False
+        assert rtp.status == MetricStatus.HEALTHY
+        assert "Bitdefender Antivirus" in rtp.reason
+        rtp_alert = next(a for a in alerts if a.alert_id == "security.defender_rtp_disabled")
+        assert rtp_alert.severity == AlertSeverity.INFO
+        assert rtp_alert.category == AlertCategory.CONFIG
 
 
 class TestSixCollectorOrchestration:

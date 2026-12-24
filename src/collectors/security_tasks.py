@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -118,7 +119,15 @@ def classify_task_action(
 
     candidate = Path(expanded)
     if candidate.is_absolute():
-        return checker(candidate), str(candidate)
+        direct_status = checker(candidate)
+        if direct_status == "executable_missing" and not candidate.suffix:
+            raw_pathext = source_env.get("PATHEXT") or ".EXE;.COM;.BAT;.CMD"
+            for ext in (e.strip() for e in raw_pathext.split(";") if e.strip()):
+                dot_ext = ext if ext.startswith(".") else f".{ext}"
+                with_ext = Path(f"{expanded}{dot_ext.lower()}")
+                if checker(with_ext) == "executable_verified":
+                    return "executable_verified", str(with_ext)
+        return direct_status, str(candidate)
 
     # Bare executable name (e.g. powershell.exe, cmd.exe): resolve via PATH without executing
     resolved = shutil.which(expanded, path=source_env.get("PATH") or source_env.get("Path"))
@@ -132,6 +141,30 @@ def classify_task_action(
             return "executable_verified", str(sys32_candidate)
 
     return "path_unresolved", f"Relative or bare command not resolved: {expanded}"
+
+
+def _detect_third_party_antivirus() -> str | None:
+    """Return active non-Defender antivirus product name from root\\SecurityCenter2 if available."""
+    cmd = (
+        "Get-CimInstance -Namespace root\\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop "
+        "| Select-Object displayName, productState | ConvertTo-Json -Compress"
+    )
+    products, err = run_powershell_json(cmd, expect_list=True)
+    if err is not None or not products:
+        return None
+    for prod in products:
+        if not isinstance(prod, dict):
+            continue
+        name = str(prod.get("displayName") or "").strip()
+        if not name or "windows defender" in name.lower() or "microsoft defender" in name.lower():
+            continue
+        state = prod.get("productState")
+        if isinstance(state, int) and not isinstance(state, bool):
+            # Bits 12..15 encode real-time scanner status: 0x10 (1) or 0x11 -> enabled
+            scanner_state = (state >> 12) & 0xF
+            if scanner_state in (1, 2):
+                return name
+    return None
 
 
 def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
@@ -178,8 +211,16 @@ def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
 
     # Real-Time Protection (strictly separate metric)
     if isinstance(rtp, bool):
-        rtp_status = MetricStatus.HEALTHY if rtp else MetricStatus.CRITICAL
-        rtp_reason = "" if rtp else "Windows Defender Real-Time Protection is disabled"
+        third_party_av = _detect_third_party_antivirus() if not rtp else None
+        if rtp:
+            rtp_status = MetricStatus.HEALTHY
+            rtp_reason = ""
+        elif third_party_av:
+            rtp_status = MetricStatus.HEALTHY
+            rtp_reason = f"Windows Defender RTP disabled; managed by active third-party AV ({third_party_av})"
+        else:
+            rtp_status = MetricStatus.CRITICAL
+            rtp_reason = "Windows Defender Real-Time Protection is disabled"
         metrics.append(
             Metric(
                 "security.defender.realtime_protection",
@@ -191,19 +232,34 @@ def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
             )
         )
         if not rtp:
-            alerts.append(
-                Alert(
-                    alert_id="security.defender_rtp_disabled",
-                    category=AlertCategory.HEALTH,
-                    severity=AlertSeverity.CRITICAL,
-                    summary="Windows Defender Real-Time Protection is disabled",
-                    evidence="cim:Get-MpComputerStatus RealTimeProtectionEnabled=False",
-                    confidence="high",
-                    fix_hint="Review Windows Security -> Virus & threat protection (ms-settings:windowsdefender) unless another active AV intentionally manages protection.",
-                    blast_radius=BlastRadius.NEEDS_ADMIN,
-                    dedup_key="security.defender_rtp_disabled",
+            if third_party_av:
+                alerts.append(
+                    Alert(
+                        alert_id="security.defender_rtp_disabled",
+                        category=AlertCategory.CONFIG,
+                        severity=AlertSeverity.INFO,
+                        summary=f"Windows Defender RTP is off (managed by {third_party_av})",
+                        evidence=f"cim:Get-MpComputerStatus RealTimeProtectionEnabled=False; SecurityCenter2 active AV={third_party_av}",
+                        confidence="high",
+                        fix_hint="Verify that your third-party antivirus is up to date and actively protecting your system.",
+                        blast_radius=BlastRadius.SAFE,
+                        dedup_key=f"security.defender_rtp_disabled:third_party:{third_party_av.lower()}",
+                    )
                 )
-            )
+            else:
+                alerts.append(
+                    Alert(
+                        alert_id="security.defender_rtp_disabled",
+                        category=AlertCategory.HEALTH,
+                        severity=AlertSeverity.CRITICAL,
+                        summary="Windows Defender Real-Time Protection is disabled",
+                        evidence="cim:Get-MpComputerStatus RealTimeProtectionEnabled=False",
+                        confidence="high",
+                        fix_hint="Review Windows Security -> Virus & threat protection (ms-settings:windowsdefender) unless another active AV intentionally manages protection.",
+                        blast_radius=BlastRadius.NEEDS_ADMIN,
+                        dedup_key="security.defender_rtp_disabled",
+                    )
+                )
     else:
         metrics.append(
             Metric(
@@ -342,6 +398,7 @@ def _collect_scheduled_tasks(
 
     if missing_count > 0:
         sample = "; ".join(missing_examples[:3])
+        digest = hashlib.sha256("\n".join(sorted(missing_examples)).encode("utf-8")).hexdigest()[:8]
         alerts.append(
             Alert(
                 alert_id="security.task_executable_missing",
@@ -352,7 +409,7 @@ def _collect_scheduled_tasks(
                 confidence="high",
                 fix_hint="Inspect listed tasks manually in Task Scheduler (taskschd.msc) before deciding whether to disable or remove them; never auto-delete.",
                 blast_radius=BlastRadius.MANUAL_REVIEW,
-                dedup_key="security.task_executable_missing",
+                dedup_key=f"security.task_executable_missing:{digest}",
             )
         )
 
