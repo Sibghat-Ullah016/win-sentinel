@@ -136,15 +136,18 @@ def _run_bounded_process(
     max_output_bytes: int,
 ) -> tuple[int | None, bytes, bytes, str | None]:
     """Execute a subprocess reading stdout in bounded chunks and terminating on overflow/timeout."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
     # Preserve compatibility when unit tests monkeypatch src.collector_runner.subprocess.run
     if subprocess.run is not _REAL_SUBPROCESS_RUN:
         try:
-            completed = subprocess.run(
+            completed = subprocess.run(  # noqa: S603 — hardened shell=False argument list
                 list(argv),
                 capture_output=True,
                 timeout=timeout,
                 check=False,
                 shell=False,
+                creationflags=creationflags,
             )
         except subprocess.TimeoutExpired:
             return None, b"", b"", f"timeout:{timeout}s"
@@ -160,11 +163,12 @@ def _run_bounded_process(
         return completed.returncode, stdout_bytes, stderr_bytes, None
 
     try:
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S603 — hardened shell=False argument list
             list(argv),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
+            creationflags=creationflags,
         )
     except FileNotFoundError:
         return None, b"", b"", f"command_not_found:{argv[0] if argv else ''}"
@@ -177,10 +181,12 @@ def _run_bounded_process(
     overflow_event = threading.Event()
 
     def _read_stdout() -> None:
-        assert proc.stdout is not None
+        stream = proc.stdout
+        if stream is None:
+            return
         try:
             while True:
-                chunk = proc.stdout.read(_READ_CHUNK_BYTES)
+                chunk = stream.read(_READ_CHUNK_BYTES)
                 if not chunk:
                     break
                 new_len = len(stdout_buf) + len(chunk)
@@ -197,10 +203,12 @@ def _run_bounded_process(
             pass
 
     def _read_stderr() -> None:
-        assert proc.stderr is not None
+        stream = proc.stderr
+        if stream is None:
+            return
         try:
             while True:
-                chunk = proc.stderr.read(_READ_CHUNK_BYTES)
+                chunk = stream.read(_READ_CHUNK_BYTES)
                 if not chunk:
                     break
                 if len(stderr_buf) < _MAX_STDERR_BUFFER_BYTES:

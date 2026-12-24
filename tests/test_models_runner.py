@@ -371,6 +371,66 @@ class TestCollectorRunner:
         assert err is not None
         assert err.startswith("output_exceeded_limit:")
 
+    def test_bounded_process_passes_create_no_window_on_windows(self) -> None:
+        import io
+        from unittest.mock import MagicMock
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = io.BytesIO(b"ok")
+        fake_proc.stderr = io.BytesIO(b"")
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+
+        with patch("src.collector_runner.subprocess.Popen", return_value=fake_proc) as mock_popen:
+            text, err = run_command_text(["powercfg", "/getactivescheme"])
+
+        assert err is None
+        assert text == "ok"
+        expected_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        assert mock_popen.call_args.kwargs.get("creationflags") == expected_flags
+
+
+class TestSharedUtilsAndConfig:
+    def test_config_scan_depth_and_report_retention_defaults(self) -> None:
+        from src.config import MAX_REPORT_FILES, MAX_SCAN_DEPTH
+
+        assert MAX_SCAN_DEPTH == 6
+        assert MAX_REPORT_FILES == 12
+
+    def test_utils_shared_helpers_index_parse_admin_and_reparse(self, tmp_path: Path) -> None:
+        from datetime import timezone
+        from src.utils import (
+            index_snapshot_metrics,
+            is_reparse_or_symlink,
+            is_running_as_admin,
+            parse_iso_utc,
+        )
+
+        snap = {
+            "collectors": [
+                {"metrics": [{"name": "a.b", "value": 1}, {"name": "c.d", "value": True}]},
+                {"metrics": [{"name": 123, "value": "ignored"}]},
+            ]
+        }
+        indexed = index_snapshot_metrics(snap)
+        assert set(indexed.keys()) == {"a.b", "c.d"}
+        assert indexed["a.b"]["value"] == 1
+
+        parsed = parse_iso_utc("2026-12-24T15:34:10Z")
+        assert parsed is not None
+        assert parsed.tzinfo == timezone.utc
+        assert parsed.hour == 15
+        assert parse_iso_utc("not-a-timestamp") is None
+        assert parse_iso_utc(None) is None
+
+        assert isinstance(is_running_as_admin(), bool)
+
+        normal_file = tmp_path / "plain.txt"
+        normal_file.write_text("hello", encoding="utf-8")
+        assert is_reparse_or_symlink(normal_file) is False
+        assert is_reparse_or_symlink(tmp_path / "missing.txt") is False
+
 
 class TestStorage:
     def test_atomic_write_json_utf8_no_bom_and_no_leftover_tmp(self, tmp_path: Path) -> None:

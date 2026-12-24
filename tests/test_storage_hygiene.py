@@ -467,3 +467,160 @@ class TestCliZeroBaselineMutation:
         metric_rows = [line for line in md.splitlines() if "`storage.system_disk.partition_style`" in line]
         assert len(metric_rows) == 1
         assert "Line one Line two \\| piped" in metric_rows[0]
+
+
+class TestCliSafetyRetentionAndJson:
+    def test_run_with_dry_run_exits_with_parser_error_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        with (
+            patch("src.main.run_collectors") as mock_collect,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main(["--run", "--dry-run", "--data-dir", str(data_dir)])
+
+        assert exc_info.value.code == 2
+        mock_collect.assert_not_called()
+        assert not data_dir.exists()
+        assert "--dry-run" in capsys.readouterr().err
+
+    def test_init_with_dry_run_exits_with_parser_error_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        with (
+            patch("src.main.run_collectors") as mock_collect,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main(["--init", "--dry-run", "--data-dir", str(data_dir)])
+
+        assert exc_info.value.code == 2
+        mock_collect.assert_not_called()
+        assert not data_dir.exists()
+        assert "--dry-run" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "bad_argv",
+        [
+            ["--portable-audit", "--dry-run"],
+            ["--bundle", "--dry-run"],
+            ["--why-slow", "--dry-run"],
+            ["--preflight", "--dry-run"],
+            ["--run", "--out", "out.zip"],
+            ["--portable-audit", "--force"],
+            ["--init", "--open"],
+            ["--init", "--notify"],
+            ["--fix-safe", "--json"],
+            ["--clean-preview", "--json"],
+        ],
+    )
+    def test_incompatible_cli_flag_combinations_rejected(
+        self, tmp_path: Path, bad_argv: list[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            main([*bad_argv, "--data-dir", str(tmp_path / "data")])
+        assert exc_info.value.code == 2
+
+    def test_report_pruning_retains_latest_max_report_pairs(self, tmp_path: Path) -> None:
+        from src.main import _prune_old_reports
+
+        reports_dir = tmp_path / "reports"
+        reports_dir.mkdir()
+        keep_unrelated = reports_dir / "notes.txt"
+        keep_unrelated.write_text("user note", encoding="utf-8")
+
+        base_ts = 1_700_000_000.0
+        # 2 legacy report_* pairs + 13 sentinel_report_* pairs = 15 pairs total
+        stems = [f"report_20261201T00000{i}Z" for i in range(2)] + [
+            f"sentinel_report_2026-12-{10 + i:02d}_10-00-AM" for i in range(13)
+        ]
+        for idx, stem in enumerate(stems):
+            ts = base_ts + idx * 60.0
+            for ext in (".md", ".html"):
+                p = reports_dir / f"{stem}{ext}"
+                p.write_text(f"report {idx}", encoding="utf-8")
+                os.utime(p, (ts, ts))
+
+        removed = _prune_old_reports(reports_dir, max_keep=12)
+
+        assert removed == 6  # 3 oldest pairs * 2 files
+        remaining_stems = {
+            p.stem for p in reports_dir.iterdir() if p.suffix in (".md", ".html")
+        }
+        assert len(remaining_stems) == 12
+        assert remaining_stems == set(stems[-12:])
+        assert keep_unrelated.exists()
+
+    def test_why_slow_preflight_bundle_and_dry_run_utilities_support_json_flag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.preflight import PreflightCheck, PreflightReport
+        from src.remediation import CacheScanResult, SafeFixAction
+
+        # 1. --why-slow --json
+        fake_diag = {"verdict": "OK", "ram_percent": 50.0, "top_ram": [], "top_cpu": []}
+        with patch("src.main.collect_why_slow", return_value=fake_diag):
+            rc = main(["--why-slow", "--json"])
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["verdict"] == "OK"
+
+        # 2. --preflight --json
+        fake_pre = PreflightReport(
+            checks=[PreflightCheck("disk_c", "C: Free Space", "PASS", "70 GB free")],
+            verdict="SAFE TO UPDATE",
+        )
+        with patch("src.main.run_preflight", return_value=fake_pre):
+            rc = main(["--preflight", "--json"])
+        assert rc == 0
+        pre_payload = json.loads(capsys.readouterr().out)
+        assert pre_payload["verdict"] == "SAFE TO UPDATE"
+        assert pre_payload["checks"][0]["key"] == "disk_c"
+
+        # 3. --fix-safe --dry-run --json
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "baseline.json").write_text('{"schema_version": 1, "collectors": []}', encoding="utf-8")
+        fake_action = SafeFixAction("power.fast_startup.enabled", "Fast Startup", True, False, True)
+        with patch("src.main.plan_safe_fixes", return_value=[fake_action]):
+            rc = main(["--fix-safe", "--dry-run", "--json", "--data-dir", str(data_dir)])
+        assert rc == 0
+        fix_payload = json.loads(capsys.readouterr().out)
+        assert fix_payload["dry_run"] is True
+        assert fix_payload["actions"][0]["metric"] == "power.fast_startup.enabled"
+
+        # 4. --clean-preview --dry-run --json
+        fake_scan = [
+            CacheScanResult(
+                key="temp",
+                label="User Temp",
+                roots=(tmp_path / "Temp",),
+                candidates=[tmp_path / "Temp" / "a.tmp"],
+                reclaimable_bytes=2048,
+            )
+        ]
+        with patch("src.main.scan_disposable_caches", return_value=fake_scan):
+            rc = main(["--clean-preview", "--dry-run", "--json"])
+        assert rc == 0
+        clean_payload = json.loads(capsys.readouterr().out)
+        assert clean_payload["dry_run"] is True
+        assert clean_payload["total_files"] == 1
+        assert clean_payload["total_bytes"] == 2048
+
+        # 5. --bundle --json
+        out_zip = tmp_path / "bundle.zip"
+        fake_res = storage_hygiene.CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            duration_ms=5,
+            requires_admin=False,
+            metrics=[],
+            alerts=[],
+            errors=[],
+        )
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            rc = main(["--bundle", "--json", "--data-dir", str(data_dir), "--out", str(out_zip)])
+        assert rc == 0
+        bundle_payload = json.loads(capsys.readouterr().out)
+        assert Path(bundle_payload["bundle_path"]) == out_zip
+        assert out_zip.exists()
