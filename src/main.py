@@ -34,6 +34,9 @@ from src.config import (
     get_allowlisted_culprit_targets,
 )
 from src.models import AlertSeverity, CheckResult, ModuleStatus, SCHEMA_VERSION, utc_now_iso
+from src.notifier import send_windows_toast
+from src.preflight import format_preflight_report, run_preflight
+from src.remediation import run_clean_preview_cli, run_fix_safe_cli
 from src.reporter import (
     atomic_write_text,
     compute_verdict,
@@ -51,6 +54,7 @@ from src.storage import (
     save_history_snapshot,
     save_state,
 )
+from src.why_slow import collect_why_slow, format_why_slow_report
 
 # Backwards-compatible alias for earlier tests/importers
 render_markdown_summary = render_markdown_report
@@ -112,12 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m src.main",
         description="win-sentinel: 100% local, read-only Windows diagnostic and drift monitor.",
     )
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print planned collectors, thresholds, and write boundaries without querying or writing.",
-    )
+    mode = parser.add_mutually_exclusive_group(required=False)
     mode.add_argument(
         "--portable-audit",
         action="store_true",
@@ -137,6 +136,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--bundle",
         action="store_true",
         help="Export a redacted, allowlisted diagnostic ZIP bundle without modifying baseline or state.",
+    )
+    mode.add_argument(
+        "--why-slow",
+        action="store_true",
+        help="Run a fast (<5s) read-only live diagnosis of RAM, CPU, 30-minute stalls, and battery drain.",
+    )
+    mode.add_argument(
+        "--fix-safe",
+        action="store_true",
+        help="Interactively restore ONLY the 3 allowlisted reversible settings (Fast Startup, PCIe ASPM AC, Edge background) to baseline.",
+    )
+    mode.add_argument(
+        "--clean-preview",
+        action="store_true",
+        help="Preview and optionally reclaim space from 4 strictly allowlisted disposable caches (%TEMP%, pip, npm, CrashDumps).",
+    )
+    mode.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Run a fast read-only Windows Update pre-flight safety check (C: space, EFI, reboot, power, Defender).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Standalone: print planned collectors and write boundaries. With --fix-safe/--clean-preview: preview only without prompting or modifying.",
     )
     parser.add_argument(
         "--data-dir",
@@ -167,6 +191,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="open_report",
         default=False,
         help="Open the generated HTML report in the default browser after --run.",
+    )
+    parser.add_argument(
+        "--notify",
+        action="store_true",
+        default=False,
+        help="Emit a Windows Toast notification after --run ONLY if active issues, drift, or new startup bloat are detected.",
     )
     return parser
 
@@ -319,8 +349,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     data_dir: Path = args.data_dir
 
-    if args.dry_run:
-        print(format_dry_run(data_dir))
+    has_mode = any(
+        (
+            args.portable_audit,
+            args.init,
+            args.run,
+            args.bundle,
+            args.why_slow,
+            args.fix_safe,
+            args.clean_preview,
+            args.preflight,
+        )
+    )
+    if not has_mode:
+        if args.dry_run:
+            print(format_dry_run(data_dir))
+            return 0
+        parser.error("one of the mode arguments (--run, --init, --portable-audit, --bundle, --why-slow, --fix-safe, --clean-preview, --preflight, --dry-run) is required")
+
+    if args.why_slow:
+        diag = collect_why_slow()
+        print(format_why_slow_report(diag))
+        return 0
+
+    if args.fix_safe:
+        return run_fix_safe_cli(data_dir=data_dir, dry_run=args.dry_run)
+
+    if args.clean_preview:
+        return run_clean_preview_cli(dry_run=args.dry_run)
+
+    if args.preflight:
+        preflight_report = run_preflight()
+        print(format_preflight_report(preflight_report))
         return 0
 
     if args.portable_audit:
@@ -416,6 +476,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
             print(_format_run_terminal_summary(snapshot, analysis, md_path, html_path))
+
+        if args.notify:
+            send_windows_toast(analysis, html_path.name)
 
         if args.open_report:
             webbrowser.open(html_path.resolve().as_uri())
