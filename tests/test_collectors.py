@@ -541,32 +541,36 @@ class TestHardwareSmartCollector:
         assert bad_health.status == MetricStatus.UNAVAILABLE
 
     def test_non_mounting_efi_free_mb_handles_success_access_denied_and_mbr(self) -> None:
-        gpt_disk = [{"Number": 0, "PartitionStyle": "GPT", "IsBoot": True, "IsSystem": True}]
-        efi_part = [
-            {
-                "DiskNumber": 0,
-                "PartitionNumber": 1,
-                "Size": 260 * 1024 * 1024,
-                "AccessPaths": [r"\\?\Volume{11111111-2222-3333-4444-555555555555}\\"],
-            }
-        ]
-        # 1. Success via GetDiskFreeSpaceExW (no mounting/drive letter!)
+        combined_gpt = {
+            "Disks": [{"Number": 0, "PartitionStyle": "GPT", "IsBoot": True, "IsSystem": True}],
+            "EfiPartitions": [
+                {
+                    "DiskNumber": 0,
+                    "PartitionNumber": 1,
+                    "Size": 260 * 1024 * 1024,
+                    "AccessPaths": [r"\\?\Volume{11111111-2222-3333-4444-555555555555}\\"],
+                }
+            ],
+            "EfiError": None,
+        }
+        # 1. Backwards-compatible alias in hardware_smart delegates to storage_hygiene (single PS call)
         with (
             patch(
-                "src.collectors.hardware_smart.run_powershell_json",
-                side_effect=[(gpt_disk, None), (efi_part, None)],
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_gpt, None),
             ) as mock_ps,
             patch(
-                "src.collectors.hardware_smart._get_volume_free_bytes",
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
                 return_value=(180 * 1024 * 1024, 0),
             ),
         ):
             metric, err = hardware_smart._collect_efi_free_mb()
 
         assert err is None
-        assert metric.name == "hardware.efi_partition.free_mb"
+        assert metric.name == "storage.efi_partition.free_mb"
         assert metric.value == 180.0
         assert metric.status == MetricStatus.HEALTHY
+        assert mock_ps.call_count == 1
         for call in mock_ps.call_args_list:
             cmd_l = call.args[0].lower()
             assert "mountvol" not in cmd_l
@@ -576,11 +580,11 @@ class TestHardwareSmartCollector:
         # 2. Win32 ERROR_ACCESS_DENIED (5) -> permission_denied
         with (
             patch(
-                "src.collectors.hardware_smart.run_powershell_json",
-                side_effect=[(gpt_disk, None), (efi_part, None)],
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_gpt, None),
             ),
             patch(
-                "src.collectors.hardware_smart._get_volume_free_bytes",
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
                 return_value=(None, 5),
             ),
         ):
@@ -590,10 +594,14 @@ class TestHardwareSmartCollector:
         assert denied_metric.status == MetricStatus.PERMISSION_DENIED
 
         # 3. MBR system -> UNSUPPORTED (not_applicable)
-        mbr_disk = [{"Number": 0, "PartitionStyle": "MBR", "IsBoot": True, "IsSystem": True}]
+        combined_mbr = {
+            "Disks": [{"Number": 0, "PartitionStyle": "MBR", "IsBoot": True, "IsSystem": True}],
+            "EfiPartitions": [],
+            "EfiError": None,
+        }
         with patch(
-            "src.collectors.hardware_smart.run_powershell_json",
-            return_value=(mbr_disk, None),
+            "src.collectors.storage_hygiene.run_powershell_json",
+            return_value=(combined_mbr, None),
         ):
             mbr_metric, mbr_err = hardware_smart._collect_efi_free_mb()
 
@@ -601,6 +609,27 @@ class TestHardwareSmartCollector:
         assert mbr_metric.value is None
         assert mbr_metric.status == MetricStatus.UNSUPPORTED
         assert "not_applicable" in mbr_metric.reason.lower()
+
+        # 4. collect_hardware_smart() must NOT emit duplicate hardware.efi_partition.free_mb
+        with (
+            patch("src.collectors.hardware_smart._collect_storage_reliability", return_value=([], [], [])),
+            patch("src.collectors.hardware_smart._collect_battery", return_value=([], [], [])),
+            patch(
+                "src.collectors.hardware_smart._collect_thermal",
+                return_value=(hardware_smart.Metric("hardware.thermal.max_celsius", None, "C", MetricStatus.UNSUPPORTED, "wmi"), None),
+            ),
+            patch(
+                "src.collectors.hardware_smart._collect_cpu_throttling",
+                return_value=(hardware_smart.Metric("hardware.cpu.performance_percent", 90, "%", MetricStatus.HEALTHY, "cim"), None),
+            ),
+            patch("src.collectors.hardware_smart._collect_bios_and_drivers", return_value=([], [])),
+            patch("src.collectors.hardware_smart._collect_tpm_and_secure_boot", return_value=([], [])),
+            patch("src.collectors.hardware_smart._collect_efi_free_mb") as mock_dup_efi,
+        ):
+            hw_res = hardware_smart.collect_hardware_smart()
+
+        mock_dup_efi.assert_not_called()
+        assert not any("efi_partition" in m.name for m in hw_res.metrics)
 
     def test_zero_driver_cpu_throttling_signal_and_graceful_fallback(self) -> None:
         with patch(

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import psutil
 
-from src.collectors.hardware_smart import _collect_efi_free_mb
+from src.collectors.storage_hygiene import collect_efi_free_mb
 from src.collectors.os_servicing import (
     _CBS_REBOOT_KEY,
     _WU_REBOOT_KEY,
@@ -13,7 +13,13 @@ from src.collectors.os_servicing import (
 )
 from src.collectors.security_tasks import _collect_defender
 from src.config import MIN_FREE_GB, get_system_drive
-from src.models import MetricStatus
+from src.models import Metric, MetricStatus
+
+
+def _collect_efi_free_mb() -> tuple[Metric, str | None]:
+    """Thin adapter delegating to canonical storage_hygiene.collect_efi_free_mb()."""
+    metric, _alert, err = collect_efi_free_mb()
+    return metric, err
 
 _BYTES_PER_GB = float(1024**3)
 MIN_EFI_FREE_MB: float = 20.0

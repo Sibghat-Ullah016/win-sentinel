@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import re
 import shutil
 import tempfile
@@ -12,6 +11,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
+from src.collectors.storage_hygiene import _get_volume_free_bytes, collect_efi_free_mb
 from src.models import (
     Alert,
     AlertCategory,
@@ -23,9 +23,6 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
-
-_EFI_GPT_GUID = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
-_BYTES_PER_MB = float(1024**2)
 
 
 def _disk_slug(device_id: Any, fallback_idx: int) -> str:
@@ -622,177 +619,14 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
     return metrics, alerts, errors
 
 
-def _get_volume_free_bytes(volume_path: str) -> tuple[int | None, int]:
-    """Query free bytes on a Windows volume GUID path via Win32 GetDiskFreeSpaceExW (no mounting)."""
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        free_avail = ctypes.c_ulonglong(0)
-        total_bytes = ctypes.c_ulonglong(0)
-        total_free = ctypes.c_ulonglong(0)
-        ok = kernel32.GetDiskFreeSpaceExW(
-            ctypes.c_wchar_p(volume_path),
-            ctypes.byref(free_avail),
-            ctypes.byref(total_bytes),
-            ctypes.byref(total_free),
-        )
-        if not ok:
-            return None, int(ctypes.get_last_error())
-        return int(free_avail.value), 0
-    except (AttributeError, OSError):
-        return None, -1
-
-
 def _collect_efi_free_mb() -> tuple[Metric, str | None]:
-    """Read EFI System Partition free MB directly via \\\\?\\Volume{...}\\ without mounting."""
-    disk_cmd = (
-        "Get-Disk | Select-Object Number, PartitionStyle, IsBoot, IsSystem "
-        "| ConvertTo-Json -Compress"
-    )
-    disks, disk_err = run_powershell_json(disk_cmd, expect_list=True)
-    if disk_err is not None:
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                _error_status(disk_err),
-                "cim:Get-Disk",
-                f"Unable to query system disk for EFI check: {disk_err}",
-            ),
-            f"EFI disk query failed: {disk_err}",
-        )
+    """Backwards-compatible alias delegating to canonical storage_hygiene.collect_efi_free_mb()."""
+    metric, _alert, err = collect_efi_free_mb()
+    return metric, err
 
-    sys_disk = next((d for d in (disks or []) if d.get("IsSystem") or d.get("IsBoot")), None)
-    if sys_disk is None and disks:
-        sys_disk = disks[0]
-    if sys_disk is None:
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                MetricStatus.UNAVAILABLE,
-                "cim:Get-Disk",
-                "No system disk returned for EFI inspection",
-            ),
-            None,
-        )
 
-    style = str(sys_disk.get("PartitionStyle") or "").strip().upper()
-    if style == "MBR":
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                MetricStatus.UNSUPPORTED,
-                "cim:Get-Disk",
-                "not_applicable: System disk uses MBR partition style (no EFI System Partition)",
-            ),
-            None,
-        )
-
-    efi_cmd = (
-        f"Get-Partition | Where-Object {{ $_.GptType -eq '{_EFI_GPT_GUID}' }} "
-        "| Select-Object DiskNumber, PartitionNumber, Size, AccessPaths "
-        "| ConvertTo-Json -Compress"
-    )
-    efi_parts, efi_err = run_powershell_json(efi_cmd, expect_list=True)
-    if efi_err is not None:
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                _error_status(efi_err),
-                "cim:Get-Partition",
-                f"Unable to query EFI partition metadata: {efi_err}",
-            ),
-            f"EFI partition query failed: {efi_err}",
-        )
-
-    if not efi_parts:
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                MetricStatus.UNSUPPORTED,
-                "cim:Get-Partition",
-                "not_applicable: No GPT EFI System Partition present",
-            ),
-            None,
-        )
-
-    disk_num = sys_disk.get("Number")
-    efi_part = next((p for p in efi_parts if p.get("DiskNumber") == disk_num), efi_parts[0])
-    raw_paths = efi_part.get("AccessPaths") or []
-    if isinstance(raw_paths, str):
-        raw_paths = [raw_paths]
-    vol_path = next(
-        (str(p) for p in raw_paths if isinstance(p, str) and p.lower().startswith("\\\\?\\volume{")),
-        None,
-    )
-    if not vol_path:
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                MetricStatus.UNAVAILABLE,
-                "cim:Get-Partition",
-                "EFI Volume GUID path unavailable (never mounted per read-only policy)",
-            ),
-            None,
-        )
-
-    free_bytes, win_err = _get_volume_free_bytes(vol_path)
-    if free_bytes is None:
-        if win_err == 5:
-            return (
-                Metric(
-                    "hardware.efi_partition.free_mb",
-                    None,
-                    "MB",
-                    MetricStatus.PERMISSION_DENIED,
-                    "win32:GetDiskFreeSpaceExW",
-                    "Access denied reading EFI volume free space without elevation (Win32 error 5)",
-                ),
-                None,
-            )
-        return (
-            Metric(
-                "hardware.efi_partition.free_mb",
-                None,
-                "MB",
-                MetricStatus.UNAVAILABLE,
-                "win32:GetDiskFreeSpaceExW",
-                f"Unable to query EFI volume free space (Win32 error {win_err})",
-            ),
-            None,
-        )
-
-    free_mb = round(free_bytes / _BYTES_PER_MB, 1)
-    if free_mb < 15.0:
-        efi_status = MetricStatus.CRITICAL
-        efi_reason = f"EFI System Partition critically low ({free_mb:.1f} MB free)"
-    elif free_mb < 35.0:
-        efi_status = MetricStatus.WARNING
-        efi_reason = f"EFI System Partition low ({free_mb:.1f} MB free)"
-    else:
-        efi_status = MetricStatus.HEALTHY
-        efi_reason = "Queried directly via volume GUID path (unmounted)"
-    return (
-        Metric(
-            "hardware.efi_partition.free_mb",
-            free_mb,
-            "MB",
-            efi_status,
-            "win32:GetDiskFreeSpaceExW",
-            efi_reason,
-        ),
-        None,
-    )
+# Keep symbol re-exported for legacy callers/tests
+__all_efi_helpers__ = (_get_volume_free_bytes,)
 
 
 def _collect_cpu_throttling() -> tuple[Metric, str | None]:
@@ -1233,11 +1067,6 @@ def collect_hardware_smart() -> CheckResult:
     metrics.append(cpu_throttle_metric)
     if cpu_throttle_err:
         errors.append(cpu_throttle_err)
-
-    efi_metric, efi_err = _collect_efi_free_mb()
-    metrics.append(efi_metric)
-    if efi_err:
-        errors.append(efi_err)
 
     bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
     metrics.extend(bios_drv_metrics)

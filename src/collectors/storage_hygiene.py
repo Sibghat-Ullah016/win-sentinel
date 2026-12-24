@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import stat
@@ -54,6 +55,8 @@ class ScanStats:
     skipped_access_denied: int = 0
     hit_depth_cap: bool = False
     hit_file_cap: bool = False
+    root_access_denied: bool = False
+    root_is_reparse: bool = False
 
 
 def _drive_slug(mountpoint: str) -> str:
@@ -102,6 +105,7 @@ def scan_directory_bounded(
     """Safely measure a directory tree without following symlinks, junctions, or reparse points."""
     stats = ScanStats()
     if _has_reparse_ancestor(root):
+        stats.root_is_reparse = True
         stats.skipped_reparse += 1
         return stats
 
@@ -109,7 +113,12 @@ def scan_directory_bounded(
         root_st = os.lstat(root)
     except FileNotFoundError:
         return stats
-    except (PermissionError, OSError):
+    except PermissionError:
+        stats.exists = True
+        stats.root_access_denied = True
+        stats.skipped_access_denied += 1
+        return stats
+    except OSError:
         stats.exists = True
         stats.skipped_access_denied += 1
         return stats
@@ -118,13 +127,56 @@ def scan_directory_bounded(
     if stat.S_ISLNK(root_st.st_mode) or _is_reparse_stat(root_st) or (
         hasattr(root, "is_junction") and root.is_junction()
     ):
+        stats.root_is_reparse = True
         stats.skipped_reparse += 1
         return stats
     if not stat.S_ISDIR(root_st.st_mode):
         return stats
 
     normalized_exts = tuple(ext.lower() for ext in match_extensions)
-    queue: deque[tuple[Path, int]] = deque([(root, 0)])
+    # Optimization: for LocalAppData\Packages WSL .vhdx lookups, only inspect <pkg>\LocalState
+    # rather than walking tens of thousands of unrelated UWP cache files.
+    if root.name.lower() == "packages" and normalized_exts == (".vhdx",):
+        queue: deque[tuple[Path, int]] = deque()
+        try:
+            with os.scandir(root) as pkg_entries:
+                for pkg in pkg_entries:
+                    try:
+                        if pkg.is_symlink():
+                            stats.skipped_reparse += 1
+                            continue
+                        pkg_st = pkg.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(pkg_st.st_mode) or _is_reparse_stat(pkg_st):
+                            stats.skipped_reparse += 1
+                            continue
+                        if not pkg.is_dir(follow_symlinks=False):
+                            continue
+                        local_state = Path(pkg.path) / "LocalState"
+                        try:
+                            ls_st = os.lstat(local_state)
+                        except FileNotFoundError:
+                            continue
+                        except (PermissionError, OSError):
+                            stats.skipped_access_denied += 1
+                            continue
+                        if stat.S_ISLNK(ls_st.st_mode) or _is_reparse_stat(ls_st) or (
+                            hasattr(local_state, "is_junction") and local_state.is_junction()
+                        ):
+                            stats.skipped_reparse += 1
+                            continue
+                        if stat.S_ISDIR(ls_st.st_mode):
+                            queue.append((local_state, 2))
+                    except (PermissionError, OSError):
+                        stats.skipped_access_denied += 1
+        except PermissionError:
+            stats.root_access_denied = True
+            stats.skipped_access_denied += 1
+            return stats
+        except OSError:
+            stats.skipped_access_denied += 1
+            return stats
+    else:
+        queue = deque([(root, 0)])
 
     while queue:
         current_dir, depth = queue.popleft()
@@ -160,6 +212,8 @@ def scan_directory_bounded(
                     except OSError:
                         stats.skipped_access_denied += 1
         except PermissionError:
+            if depth == 0:
+                stats.root_access_denied = True
             stats.skipped_access_denied += 1
         except OSError:
             stats.skipped_access_denied += 1
@@ -324,7 +378,19 @@ def _collect_windows_old(system_drive: str | None = None) -> tuple[list[Metric],
     drive = system_drive or get_system_drive()
     win_old_path = Path(f"{drive}\\Windows.old")
 
-    if not win_old_path.exists():
+    if _has_reparse_ancestor(win_old_path):
+        reason = f"Skipped symlink/reparse ancestor for {win_old_path}"
+        return (
+            [
+                Metric("storage.windows_old.present", None, "bool", MetricStatus.UNAVAILABLE, "filesystem", reason),
+                Metric("storage.windows_old.size_gb", None, "GB", MetricStatus.UNAVAILABLE, "filesystem", reason),
+            ],
+            [],
+        )
+
+    try:
+        win_old_st = os.lstat(win_old_path)
+    except FileNotFoundError:
         return (
             [
                 Metric(
@@ -344,8 +410,47 @@ def _collect_windows_old(system_drive: str | None = None) -> tuple[list[Metric],
             ],
             [],
         )
+    except PermissionError:
+        reason = f"Access denied inspecting {win_old_path}"
+        return (
+            [
+                Metric("storage.windows_old.present", None, "bool", MetricStatus.PERMISSION_DENIED, "filesystem", reason),
+                Metric("storage.windows_old.size_gb", None, "GB", MetricStatus.PERMISSION_DENIED, "filesystem", reason),
+            ],
+            [],
+        )
+    except OSError as exc:
+        reason = f"Unable to inspect {win_old_path}: {exc}"
+        return (
+            [
+                Metric("storage.windows_old.present", None, "bool", MetricStatus.UNAVAILABLE, "filesystem", reason),
+                Metric("storage.windows_old.size_gb", None, "GB", MetricStatus.UNAVAILABLE, "filesystem", reason),
+            ],
+            [],
+        )
+
+    if stat.S_ISLNK(win_old_st.st_mode) or _is_reparse_stat(win_old_st) or (
+        hasattr(win_old_path, "is_junction") and win_old_path.is_junction()
+    ):
+        reason = f"Skipped symlink/reparse point at {win_old_path}"
+        return (
+            [
+                Metric("storage.windows_old.present", None, "bool", MetricStatus.UNAVAILABLE, "filesystem", reason),
+                Metric("storage.windows_old.size_gb", None, "GB", MetricStatus.UNAVAILABLE, "filesystem", reason),
+            ],
+            [],
+        )
 
     stats = scan_directory_bounded(win_old_path)
+    if stats.root_access_denied:
+        reason = f"Access denied reading contents of {win_old_path}"
+        return (
+            [
+                Metric("storage.windows_old.present", True, "bool", MetricStatus.WARNING, "filesystem", "Previous Windows installation folder exists"),
+                Metric("storage.windows_old.size_gb", None, "GB", MetricStatus.PERMISSION_DENIED, "filesystem", reason),
+            ],
+            [],
+        )
     size_gb = round(stats.total_bytes / _BYTES_PER_GB, 2)
     scan_note = _format_scan_notes(stats, base_note="Previous Windows installation folder present")
 
@@ -441,15 +546,88 @@ def _select_system_disk(disks: list[dict[str, Any]]) -> dict[str, Any] | None:
     return disks[0] if disks else None
 
 
-def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
+def _get_volume_free_bytes(volume_path: str) -> tuple[int | None, int]:
+    """Query free bytes on a Windows volume GUID path via Win32 GetDiskFreeSpaceExW (no mounting)."""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        free_avail = ctypes.c_ulonglong(0)
+        total_bytes = ctypes.c_ulonglong(0)
+        total_free = ctypes.c_ulonglong(0)
+        ok = kernel32.GetDiskFreeSpaceExW(
+            ctypes.c_wchar_p(volume_path),
+            ctypes.byref(free_avail),
+            ctypes.byref(total_bytes),
+            ctypes.byref(total_free),
+        )
+        if not ok:
+            return None, int(ctypes.get_last_error())
+        return int(free_avail.value), 0
+    except (AttributeError, OSError):
+        return None, -1
+
+
+def _evaluate_efi_free_mb(free_mb: float, source: str, healthy_note: str) -> tuple[Metric, Alert | None]:
+    if free_mb < 15.0:
+        efi_status = MetricStatus.CRITICAL
+        efi_reason = f"EFI System Partition critically low ({free_mb:.1f} MB free)"
+    elif free_mb < 35.0:
+        efi_status = MetricStatus.WARNING
+        efi_reason = f"EFI System Partition low ({free_mb:.1f} MB free)"
+    else:
+        efi_status = MetricStatus.HEALTHY
+        efi_reason = healthy_note
+
+    metric = Metric(
+        name="storage.efi_partition.free_mb",
+        value=free_mb,
+        unit="MB",
+        status=efi_status,
+        source=source,
+        reason=efi_reason,
+    )
+    alert: Alert | None = None
+    if efi_status in (MetricStatus.WARNING, MetricStatus.CRITICAL):
+        severity = AlertSeverity.CRITICAL if efi_status == MetricStatus.CRITICAL else AlertSeverity.WARNING
+        alert = Alert(
+            alert_id="storage.efi_low_space",
+            category=AlertCategory.HEALTH,
+            severity=severity,
+            summary=f"EFI System Partition free space is low ({free_mb:.1f} MB free)",
+            evidence=f"{source}: {efi_reason} (Windows updates typically require >= 20 MB free on EFI)",
+            confidence="high",
+            fix_hint=(
+                "Inspect EFI System Partition boot/font files carefully from an elevated terminal "
+                "before installing cumulative or feature updates; never format or delete unknown EFI files."
+            ),
+            blast_radius=BlastRadius.MANUAL_REVIEW,
+            dedup_key="storage.efi_low_space",
+        )
+    return metric, alert
+
+
+def _collect_partition_and_efi() -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
+    alerts: list[Alert] = []
     errors: list[str] = []
 
-    disk_cmd = (
-        "Get-Disk | Select-Object Number, FriendlyName, PartitionStyle, IsBoot, IsSystem "
-        "| ConvertTo-Json -Compress"
+    # Single read-only PowerShell call combining Get-Disk + conditional GPT EFI Get-Partition
+    # (never mounts or assigns a drive letter to the EFI System Partition).
+    combined_cmd = (
+        "$disks = @(Get-Disk | Select-Object Number, FriendlyName, PartitionStyle, IsBoot, IsSystem); "
+        "$sys = $disks | Where-Object { $_.IsSystem -or $_.IsBoot } | Select-Object -First 1; "
+        "if (-not $sys -and $disks.Count -gt 0) { $sys = $disks[0] }; "
+        "$efi = @(); $efiErr = $null; "
+        "if ($sys -and ([string]$sys.PartitionStyle).Trim().ToUpperInvariant() -eq 'GPT') { "
+        "try { "
+        f"$efi = @(Get-Partition | Where-Object {{ $_.GptType -eq '{_EFI_GPT_GUID}' }} "
+        "| Select-Object DiskNumber, PartitionNumber, Size, DriveLetter, AccessPaths) "
+        "} catch { "
+        "$efiErr = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" "
+        "} }; "
+        "[PSCustomObject]@{ Disks=$disks; EfiPartitions=$efi; EfiError=$efiErr } "
+        "| ConvertTo-Json -Depth 4 -Compress"
     )
-    disks, disk_err = run_powershell_json(disk_cmd, expect_list=True)
+    payload, disk_err = run_powershell_json(combined_cmd, expect_list=False)
     if disk_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -477,9 +655,17 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 ),
             ]
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
-    system_disk = _select_system_disk(disks or [])
+    raw_disks = payload.get("Disks") if isinstance(payload, dict) else []
+    if isinstance(raw_disks, dict):
+        disks = [raw_disks]
+    elif isinstance(raw_disks, list):
+        disks = [d for d in raw_disks if isinstance(d, dict)]
+    else:
+        disks = []
+
+    system_disk = _select_system_disk(disks)
     if system_disk is None:
         metrics.extend(
             [
@@ -501,7 +687,7 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 ),
             ]
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
     raw_style = str(system_disk.get("PartitionStyle") or "").strip().upper()
     if raw_style not in ("GPT", "MBR"):
@@ -525,7 +711,7 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 reason="Cannot evaluate EFI without confirmed GPT/MBR partition style",
             )
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
     metrics.append(
         Metric(
@@ -545,19 +731,13 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 unit="MB",
                 status=MetricStatus.UNSUPPORTED,
                 source="cim:Get-Disk",
-                reason="System disk uses MBR partition style; EFI System Partition not applicable",
+                reason="not_applicable: System disk uses MBR partition style; EFI System Partition not applicable",
             )
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
-    # Strictly read-only metadata query: NEVER mount or assign a drive letter to EFI.
-    efi_cmd = (
-        f"Get-Partition | Where-Object {{ $_.GptType -eq '{_EFI_GPT_GUID}' }} "
-        "| Select-Object DiskNumber, PartitionNumber, Size, DriveLetter "
-        "| ConvertTo-Json -Compress"
-    )
-    efi_parts, efi_err = run_powershell_json(efi_cmd, expect_list=True)
-    if efi_err is not None:
+    efi_err = payload.get("EfiError") if isinstance(payload, dict) else None
+    if isinstance(efi_err, str) and efi_err.strip():
         status = (
             MetricStatus.PERMISSION_DENIED
             if is_access_denied_error(efi_err)
@@ -574,7 +754,15 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 reason=f"Unable to read EFI partition metadata: {efi_err}",
             )
         )
-        return metrics, errors
+        return metrics, alerts, errors
+
+    raw_efi = payload.get("EfiPartitions") if isinstance(payload, dict) else []
+    if isinstance(raw_efi, dict):
+        efi_parts = [raw_efi]
+    elif isinstance(raw_efi, list):
+        efi_parts = [p for p in raw_efi if isinstance(p, dict)]
+    else:
+        efi_parts = []
 
     if not efi_parts:
         metrics.append(
@@ -587,7 +775,7 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 reason="No EFI System Partition metadata exposed by Get-Partition",
             )
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
     disk_number = system_disk.get("Number")
     efi_part = next(
@@ -614,7 +802,47 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
     elif isinstance(raw_letter, int) and raw_letter > 0:
         letter = chr(raw_letter).strip()
 
-    if not letter:
+    if letter:
+        try:
+            efi_usage = psutil.disk_usage(f"{letter}:\\")
+            free_mb = round(efi_usage.free / _BYTES_PER_MB, 1)
+            efi_metric, efi_alert = _evaluate_efi_free_mb(free_mb, "psutil", f"Mounted EFI volume {letter}:")
+            metrics.append(efi_metric)
+            if efi_alert is not None:
+                alerts.append(efi_alert)
+        except PermissionError:
+            metrics.append(
+                Metric(
+                    name="storage.efi_partition.free_mb",
+                    value=None,
+                    unit="MB",
+                    status=MetricStatus.PERMISSION_DENIED,
+                    source="psutil",
+                    reason=f"Access denied reading mounted EFI volume {letter}:",
+                )
+            )
+        except OSError as exc:
+            metrics.append(
+                Metric(
+                    name="storage.efi_partition.free_mb",
+                    value=None,
+                    unit="MB",
+                    status=MetricStatus.UNAVAILABLE,
+                    source="psutil",
+                    reason=f"Unable to read mounted EFI volume {letter}: ({exc})",
+                )
+            )
+        return metrics, alerts, errors
+
+    # Non-mounting Volume GUID query via Win32 GetDiskFreeSpaceExW (never mounts EFI)
+    raw_paths = efi_part.get("AccessPaths") or []
+    if isinstance(raw_paths, str):
+        raw_paths = [raw_paths]
+    vol_path = next(
+        (str(p) for p in raw_paths if isinstance(p, str) and p.lower().startswith("\\\\?\\volume{")),
+        None,
+    )
+    if not vol_path:
         metrics.append(
             Metric(
                 name="storage.efi_partition.free_mb",
@@ -625,49 +853,71 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
                 reason="EFI System Partition is unmounted; left unmounted per read-only policy",
             )
         )
-        return metrics, errors
+        return metrics, alerts, errors
 
-    try:
-        efi_usage = psutil.disk_usage(f"{letter}:\\")
-        metrics.append(
-            Metric(
-                name="storage.efi_partition.free_mb",
-                value=round(efi_usage.free / _BYTES_PER_MB, 1),
-                unit="MB",
-                status=MetricStatus.HEALTHY,
-                source="psutil",
+    free_bytes, win_err = _get_volume_free_bytes(vol_path)
+    if free_bytes is None:
+        if win_err == 5:
+            metrics.append(
+                Metric(
+                    name="storage.efi_partition.free_mb",
+                    value=None,
+                    unit="MB",
+                    status=MetricStatus.PERMISSION_DENIED,
+                    source="win32:GetDiskFreeSpaceExW",
+                    reason="Access denied reading EFI volume free space without elevation (Win32 error 5)",
+                )
             )
-        )
-    except PermissionError:
-        metrics.append(
-            Metric(
-                name="storage.efi_partition.free_mb",
-                value=None,
-                unit="MB",
-                status=MetricStatus.PERMISSION_DENIED,
-                source="psutil",
-                reason=f"Access denied reading mounted EFI volume {letter}:",
+        else:
+            metrics.append(
+                Metric(
+                    name="storage.efi_partition.free_mb",
+                    value=None,
+                    unit="MB",
+                    status=MetricStatus.UNAVAILABLE,
+                    source="win32:GetDiskFreeSpaceExW",
+                    reason=f"Unable to query EFI volume free space (Win32 error {win_err})",
+                )
             )
-        )
-    except OSError as exc:
-        metrics.append(
-            Metric(
-                name="storage.efi_partition.free_mb",
-                value=None,
-                unit="MB",
-                status=MetricStatus.UNAVAILABLE,
-                source="psutil",
-                reason=f"Unable to read mounted EFI volume {letter}: ({exc})",
-            )
-        )
+        return metrics, alerts, errors
 
-    return metrics, errors
+    free_mb = round(free_bytes / _BYTES_PER_MB, 1)
+    efi_metric, efi_alert = _evaluate_efi_free_mb(
+        free_mb,
+        "win32:GetDiskFreeSpaceExW",
+        "Queried directly via volume GUID path (unmounted)",
+    )
+    metrics.append(efi_metric)
+    if efi_alert is not None:
+        alerts.append(efi_alert)
+    return metrics, alerts, errors
+
+
+def collect_efi_free_mb() -> tuple[Metric, Alert | None, str | None]:
+    """Canonical non-mounting EFI free-space helper shared by storage_hygiene and preflight."""
+    metrics, alerts, errors = _collect_partition_and_efi()
+    efi_metric = next(
+        (m for m in metrics if m.name == "storage.efi_partition.free_mb"),
+        Metric(
+            name="storage.efi_partition.free_mb",
+            value=None,
+            unit="MB",
+            status=MetricStatus.UNAVAILABLE,
+            source="cim:Get-Partition",
+            reason="EFI free space metric unavailable",
+        ),
+    )
+    efi_alert = next((a for a in alerts if a.alert_id == "storage.efi_low_space"), None)
+    return efi_metric, efi_alert, (errors[0] if errors else None)
 
 
 def _collect_culprit_targets(targets: Sequence[CulpritTarget]) -> list[Metric]:
     metrics: list[Metric] = []
     for target in targets:
         combined = ScanStats()
+        any_scanned_ok = False
+        any_root_denied = False
+        any_root_reparse = False
         for path in target.paths:
             partial = scan_directory_bounded(
                 path,
@@ -675,7 +925,16 @@ def _collect_culprit_targets(targets: Sequence[CulpritTarget]) -> list[Metric]:
                 max_files=MAX_SCAN_FILES,
                 match_extensions=target.match_extensions,
             )
+            if partial.root_access_denied:
+                any_root_denied = True
+                combined.skipped_access_denied += partial.skipped_access_denied
+                continue
+            if partial.root_is_reparse:
+                any_root_reparse = True
+                combined.skipped_reparse += partial.skipped_reparse
+                continue
             if partial.exists:
+                any_scanned_ok = True
                 combined.exists = True
                 combined.total_bytes += partial.total_bytes
                 combined.file_count += partial.file_count
@@ -684,18 +943,43 @@ def _collect_culprit_targets(targets: Sequence[CulpritTarget]) -> list[Metric]:
                 combined.hit_depth_cap = combined.hit_depth_cap or partial.hit_depth_cap
                 combined.hit_file_cap = combined.hit_file_cap or partial.hit_file_cap
 
-        if not combined.exists:
-            reason = _format_scan_notes(combined, base_note=target.note or "Target path not present")
-            metrics.append(
-                Metric(
-                    name=f"storage.culprit.{target.key}.size_gb",
-                    value=None,
-                    unit="GB",
-                    status=MetricStatus.UNAVAILABLE,
-                    source="filesystem",
-                    reason=reason,
+        if not any_scanned_ok:
+            if any_root_denied:
+                reason = _format_scan_notes(combined, base_note="Access denied inspecting culprit target")
+                metrics.append(
+                    Metric(
+                        name=f"storage.culprit.{target.key}.size_gb",
+                        value=None,
+                        unit="GB",
+                        status=MetricStatus.PERMISSION_DENIED,
+                        source="filesystem",
+                        reason=reason,
+                    )
                 )
-            )
+            elif any_root_reparse:
+                reason = _format_scan_notes(combined, base_note="Skipped symlink/reparse culprit root")
+                metrics.append(
+                    Metric(
+                        name=f"storage.culprit.{target.key}.size_gb",
+                        value=None,
+                        unit="GB",
+                        status=MetricStatus.UNAVAILABLE,
+                        source="filesystem",
+                        reason=reason,
+                    )
+                )
+            else:
+                reason = _format_scan_notes(combined, base_note=target.note or "Target path not present")
+                metrics.append(
+                    Metric(
+                        name=f"storage.culprit.{target.key}.size_gb",
+                        value=None,
+                        unit="GB",
+                        status=MetricStatus.UNAVAILABLE,
+                        source="filesystem",
+                        reason=reason,
+                    )
+                )
             continue
 
         size_gb = round(combined.total_bytes / _BYTES_PER_GB, 3)
@@ -733,8 +1017,9 @@ def collect_storage_hygiene() -> CheckResult:
 
     metrics.append(_collect_storage_sense())
 
-    part_metrics, part_errors = _collect_partition_and_efi()
+    part_metrics, part_alerts, part_errors = _collect_partition_and_efi()
     metrics.extend(part_metrics)
+    alerts.extend(part_alerts)
     errors.extend(part_errors)
 
     culprit_targets = [
