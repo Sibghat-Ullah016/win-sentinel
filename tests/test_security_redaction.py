@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import zipfile
+from collections import namedtuple
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from src.analyzer import analyze_snapshot
+from src.main import main
+from src.models import CheckResult, Metric, MetricStatus, ModuleStatus
+from src.reporter import (
+    BUNDLE_ALLOWLIST,
+    export_redacted_bundle,
+    redact_payload,
+    redact_text,
+    render_html_report,
+    render_markdown_report,
+)
+
+FakeBattery = namedtuple("FakeBattery", ["percent", "secsleft", "power_plugged"])
+
+
+def _sample_xss_and_sensitive_snapshot() -> dict:
+    return {
+        "schema_version": 1,
+        "collected_at": "2026-12-24T12:00:00Z",
+        "mode": "portable_audit",
+        "collectors": [
+            {
+                "module": "security_tasks",
+                "status": "ok",
+                "collected_at": "2026-12-24T12:00:00Z",
+                "duration_ms": 15,
+                "requires_admin": False,
+                "schema_version": 1,
+                "metrics": [
+                    {
+                        "name": "hardware.driver.wifi.version",
+                        "value": "23.40.0.4",
+                        "unit": "version",
+                        "status": "healthy",
+                        "source": "cim:Win32_PnPSignedDriver",
+                        "reason": "Host WORKSTATION-99 at C:\\Users\\alice_dev\\Downloads",
+                    },
+                    {
+                        "name": "security.tasks.sample",
+                        "value": "<script>alert(1)</script>",
+                        "unit": "status",
+                        "status": "warning",
+                        "source": "cim:Get-ScheduledTask",
+                        "reason": 'Task <img src=x onerror=alert(1)> "quoted" IP 192.168.1.42 MAC AA:BB:CC:DD:EE:FF SerialNumber=SN123456789',
+                    },
+                ],
+                "alerts": [
+                    {
+                        "alert_id": "security.task_executable_missing",
+                        "category": "config",
+                        "severity": "warning",
+                        "summary": "Task <script>alert(2)</script> missing for alice_dev on WORKSTATION-99",
+                        "evidence": (
+                            "C:\\Users\\alice_dev\\AppData\\tool.exe --token=supersecret123 "
+                            "host=WORKSTATION-99 ip=10.20.30.40 mac=00-11-22-33-44-55 Serial=WD-WMC123456"
+                        ),
+                        "confidence": "high",
+                        "fix_hint": 'Inspect "<img src=x onerror=alert(3)>" in taskschd.msc',
+                        "blast_radius": "manual_review",
+                        "dedup_key": "security.task_executable_missing",
+                    }
+                ],
+                "errors": ["Error on WORKSTATION-99: <script>alert(4)</script>"],
+            }
+        ],
+    }
+
+
+class TestHtmlXssProtection:
+    def test_html_report_escapes_all_untrusted_inputs_and_enforces_strict_csp(self) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        analysis = analyze_snapshot(snapshot)
+        html_out = render_html_report(snapshot, notes=["Note <script>evil()</script>"], analysis=analysis)
+
+        assert (
+            '<meta http-equiv="Content-Security-Policy" '
+            "content=\"default-src 'none'; style-src 'unsafe-inline';\">"
+        ) in html_out
+        # Zero raw script tags or unescaped HTML injection payloads
+        assert "<script>" not in html_out.lower()
+        assert "</script>" not in html_out.lower()
+        assert "<img src=x" not in html_out.lower()
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html_out
+        assert "&lt;script&gt;alert(2)&lt;/script&gt;" in html_out
+        assert "&lt;script&gt;evil()&lt;/script&gt;" in html_out
+        # Zero external CDN or remote asset references
+        assert "http://" not in html_out.lower()
+        assert "https://" not in html_out.lower()
+
+
+class TestRedactionEngine:
+    def test_redacts_paths_usernames_hostnames_network_serials_and_secrets(self) -> None:
+        raw = (
+            "User C:\\Users\\alice_dev\\Downloads on WORKSTATION-99 "
+            "IPv4 192.168.1.42 IPv6 fe80::1ff:fe23:4567:890a MAC AA:BB:CC:DD:EE:FF "
+            "SerialNumber=SN987654321 cmd --token=mysecretvalue Bearer eyJhbGciOiJIUzI1NiJ9 "
+            "at 2026-12-24T12:00:00Z"
+        )
+        redacted = redact_text(raw, username="alice_dev", computer_name="WORKSTATION-99")
+
+        assert "alice_dev" not in redacted
+        assert "WORKSTATION-99" not in redacted
+        assert "192.168.1.42" not in redacted
+        assert "fe80::1ff:fe23:4567:890a" not in redacted
+        assert "AA:BB:CC:DD:EE:FF" not in redacted
+        assert "SN987654321" not in redacted
+        assert "mysecretvalue" not in redacted
+        assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
+        assert "C:\\Users\\<USER>\\Downloads" in redacted
+        # UTC ISO timestamp must remain intact
+        assert "2026-12-24T12:00:00Z" in redacted
+
+    def test_redact_payload_preserves_driver_versions_while_redacting_sensitive_fields(self) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        redacted = redact_payload(snapshot, username="alice_dev", computer_name="WORKSTATION-99")
+
+        dumped = json.dumps(redacted)
+        assert "alice_dev" not in dumped
+        assert "WORKSTATION-99" not in dumped
+        assert "192.168.1.42" not in dumped
+        assert "10.20.30.40" not in dumped
+        assert "AA:BB:CC:DD:EE:FF" not in dumped
+        assert "00-11-22-33-44-55" not in dumped
+        assert "SN123456789" not in dumped
+        assert "WD-WMC123456" not in dumped
+        assert "supersecret123" not in dumped
+        # Driver version must not be mangled into <REDACTED_IP>
+        wifi_metric = redacted["collectors"][0]["metrics"][0]
+        assert wifi_metric["value"] == "23.40.0.4"
+
+
+class TestRedactedZipBundle:
+    def test_export_bundle_contains_only_allowlisted_redacted_files_and_valid_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        analysis = analyze_snapshot(snapshot)
+        out_zip = tmp_path / "bundles" / "audit_bundle.zip"
+
+        result_path = export_redacted_bundle(
+            snapshot,
+            analysis,
+            out_zip,
+            username="alice_dev",
+            computer_name="WORKSTATION-99",
+        )
+
+        assert result_path == out_zip
+        assert out_zip.exists()
+        assert list(out_zip.parent.glob("*.tmp")) == []
+
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = set(zf.namelist())
+            assert names == set(BUNDLE_ALLOWLIST)
+
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert manifest["schema_version"] == 1
+            assert manifest["redacted"] is True
+            assert set(manifest["files"]) == set(BUNDLE_ALLOWLIST)
+
+            for entry_name in BUNDLE_ALLOWLIST:
+                content = zf.read(entry_name).decode("utf-8")
+                assert "alice_dev" not in content
+                assert "WORKSTATION-99" not in content
+                assert "192.168.1.42" not in content
+                assert "10.20.30.40" not in content
+                assert "supersecret123" not in content
+                assert "SN123456789" not in content
+
+            html_content = zf.read("report.html").decode("utf-8")
+            assert "<script>" not in html_content.lower()
+
+    def test_export_bundle_rejects_path_traversal_and_size_overflow(self, tmp_path: Path) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        analysis = analyze_snapshot(snapshot)
+
+        with pytest.raises(ValueError, match="traversal"):
+            export_redacted_bundle(snapshot, analysis, Path("../escape.zip"))
+
+        with pytest.raises(ValueError, match="size"):
+            export_redacted_bundle(
+                snapshot,
+                analysis,
+                tmp_path / "tiny.zip",
+                max_bundle_bytes=100,
+            )
+
+
+class TestCliPhase4Features:
+    def test_run_defers_when_unplugged_low_battery_unless_forced(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        low_batt = FakeBattery(percent=14.0, secsleft=1200, power_plugged=False)
+
+        with (
+            patch("src.main.psutil.sensors_battery", return_value=low_batt),
+            patch("src.main.run_collectors") as mock_run,
+        ):
+            rc = main(["--run", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        mock_run.assert_not_called()
+        assert not data_dir.exists()
+        out = capsys.readouterr().out
+        assert "deferred" in out.lower()
+        assert "20%" in out
+
+        # With --force, --run executes and writes both MD and HTML reports
+        fake_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[Metric("storage.volume.c.free_gb", 50.0, "GB", MetricStatus.HEALTHY, "psutil")],
+        )
+        with (
+            patch("src.main.psutil.sensors_battery", return_value=low_batt),
+            patch("src.main.run_collectors", return_value=[fake_res]),
+        ):
+            rc_forced = main(["--run", "--force", "--data-dir", str(data_dir)])
+
+        assert rc_forced == 0
+        assert len(list((data_dir / "reports").glob("report_*.md"))) == 1
+        assert len(list((data_dir / "reports").glob("report_*.html"))) == 1
+
+    def test_bundle_cli_exports_zip_without_modifying_baseline_or_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        baseline = {"schema_version": 1, "marker": "preserve-me"}
+        (data_dir / "baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+        out_zip = tmp_path / "custom_bundle.zip"
+
+        fake_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[Metric("storage.volume.c.free_gb", 50.0, "GB", MetricStatus.HEALTHY, "psutil")],
+        )
+
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            rc = main(["--bundle", "--data-dir", str(data_dir), "--out", str(out_zip)])
+
+        assert rc == 0
+        assert out_zip.exists()
+        assert json.loads((data_dir / "baseline.json").read_text(encoding="utf-8")) == baseline
+        assert not (data_dir / "state.json").exists()
+        assert str(out_zip) in capsys.readouterr().out
+
+    def test_markdown_renderer_exported_cleanly(self) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        md = render_markdown_report(snapshot, analysis=analyze_snapshot(snapshot))
+        assert "# win-sentinel Audit Report" in md
+
+
+class TestSchedulerScriptSyntax:
+    def test_register_task_ps1_parses_cleanly_in_powershell(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "register_task.ps1"
+        assert script_path.exists(), "scripts/register_task.ps1 must exist"
+        raw = script_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "register_task.ps1 must be UTF-8 without BOM"
+
+        ps_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{script_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 } else { 'PARSE_OK' }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        assert "PARSE_OK" in completed.stdout
