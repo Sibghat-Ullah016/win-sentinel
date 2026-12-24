@@ -38,7 +38,7 @@ _MICROSOFT_TOKENS = (
     "windows",
     "onedrive",
     "msedge",
-    "edge",
+    "microsoft edge",
     "securityhealth",
     "teams",
     "copilot",
@@ -67,6 +67,7 @@ _OEM_TOKENS = (
     "mediatek",
     "igfx",
 )
+_STARTUP_FOLDER_PATH_MARKER = "\\microsoft\\windows\\start menu\\programs\\startup"
 
 
 def categorize_startup_item(
@@ -79,14 +80,24 @@ def categorize_startup_item(
     if is_policy:
         return "policy_managed"
 
-    combined = f"{name} {command}".lower()
-    if any(token in combined for token in _MICROSOFT_TOKENS):
+    is_startup_folder = source in ("folder_user", "folder_common")
+    if is_startup_folder:
+        # Startup folder entries live under ...\Microsoft\Windows\Start Menu\Programs\Startup\,
+        # so classify publisher from the shortcut/file name rather than the Windows folder path.
+        target_text = name.lower()
+    else:
+        cleaned_cmd = command.lower().replace(_STARTUP_FOLDER_PATH_MARKER, "")
+        target_text = f"{name} {cleaned_cmd}".lower()
+
+    if any(token in target_text for token in _MICROSOFT_TOKENS):
         return "microsoft"
-    if any(token in combined for token in _OEM_TOKENS):
+    if any(token in target_text for token in _OEM_TOKENS):
         return "hardware_oem"
+
+    hint_text = f"{name} {command}".lower()
     if any(
-        hint in combined
-        for hint in ("program files", "appdata", "\\users\\", ".exe", ".lnk", ".bat", ".cmd")
+        hint in hint_text
+        for hint in ("program files", "appdata", "\\users\\", ".exe", ".lnk", ".bat", ".cmd", ".ps1", ".vbs", ".url")
     ):
         return "user_installed"
     return "unknown"

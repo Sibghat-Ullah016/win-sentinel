@@ -9,6 +9,7 @@ import stat
 import tempfile
 import zipfile
 from collections.abc import Sequence
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,40 @@ _CLI_SECRET_RE = re.compile(
     r'("[^"]*"|\'[^\']*\'|[^\s,;]+)'
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_ISO_UTC_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"
+)
+
+
+def _local_tzinfo() -> tzinfo | None:
+    return datetime.now().astimezone().tzinfo
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def format_display_timestamp(utc_iso: str | None, *, tz: tzinfo | None = None) -> str:
+    """Format a UTC ISO-8601 timestamp as '24 Dec 2026, 06:59 PM (2026-12-24T13:59:00Z)'."""
+    raw = str(utc_iso or "").strip()
+    dt = _parse_iso_utc(raw)
+    if dt is None:
+        return raw
+    target_tz = tz if tz is not None else _local_tzinfo()
+    local_dt = dt.astimezone(target_tz)
+    return f"{local_dt.strftime('%d %b %Y, %I:%M %p')} ({raw})"
+
+
+def _format_embedded_timestamps(text: str, *, tz: tzinfo | None = None) -> str:
+    return _ISO_UTC_RE.sub(lambda m: format_display_timestamp(m.group(0), tz=tz), text)
 
 
 def _esc(value: Any) -> str:
@@ -293,10 +328,11 @@ def render_markdown_report(
             f"`{available_metrics}/{total_metrics}` metrics available"
         )
 
+    collected_display = format_display_timestamp(snapshot.get("collected_at"))
     lines = [
         f"# win-sentinel Audit Report (`{snapshot['mode']}`)",
         "",
-        f"- **Collected (UTC):** `{snapshot['collected_at']}`",
+        f"- **Collected:** {collected_display}",
         f"- **Schema Version:** `{snapshot['schema_version']}`",
         f"- **Collection Coverage:** {coverage_line}",
     ]
@@ -331,7 +367,10 @@ def render_markdown_report(
         baseline_status = analysis_dict.get("baseline_status", "no_baseline")
         if snapshot["mode"] == "run" or baseline_status != "no_baseline":
             lines.extend(["", f"## Configuration Drift Observations (`{baseline_status}`)"])
-            lines.append(f"- {analysis_dict.get('baseline_note', '')}")
+            baseline_note_display = _format_embedded_timestamps(
+                str(analysis_dict.get("baseline_note", ""))
+            )
+            lines.append(f"- {baseline_note_display}")
             drifts = analysis_dict.get("config_drift", [])
             if drifts:
                 for drift in drifts:
@@ -512,7 +551,13 @@ def render_html_report(
     """Render a self-contained, strictly escaped, zero-JS static HTML report."""
     analysis_dict = _normalize_analysis(analysis)
     mode = _esc(snapshot.get("mode", "audit"))
-    collected_at = _esc(snapshot.get("collected_at", ""))
+    raw_collected = str(snapshot.get("collected_at", ""))
+    collected_dt = _parse_iso_utc(raw_collected)
+    if collected_dt is not None:
+        local_collected = _esc(collected_dt.astimezone(_local_tzinfo()).strftime("%d %b %Y, %I:%M %p"))
+        collected_html = f"<strong>{local_collected}</strong> (<code>{_esc(raw_collected)}</code>)"
+    else:
+        collected_html = f"<code>{_esc(raw_collected)}</code>"
     schema_version = _esc(snapshot.get("schema_version", SCHEMA_VERSION))
 
     parts: list[str] = [
@@ -529,7 +574,7 @@ def render_html_report(
         '<div class="container">',
         '<div class="card">',
         f"<h1>win-sentinel Audit Report (<code>{mode}</code>)</h1>",
-        f'<p class="muted">Collected (UTC): <code>{collected_at}</code> &middot; Schema v{schema_version} &middot; 100% Local Read-Only Audit</p>',
+        f'<p class="muted">Collected: {collected_html} &middot; Schema v{schema_version} &middot; 100% Local Read-Only Audit</p>',
     ]
 
     if notes:
@@ -571,7 +616,10 @@ def render_html_report(
             parts.append(
                 f'<h2>Configuration Drift Observations <span class="badge badge-muted">{_esc(baseline_status)}</span></h2>'
             )
-            parts.append(f'<p class="muted">{_esc(analysis_dict.get("baseline_note", ""))}</p>')
+            baseline_note_display = _format_embedded_timestamps(
+                str(analysis_dict.get("baseline_note", ""))
+            )
+            parts.append(f'<p class="muted">{_esc(baseline_note_display)}</p>')
             drifts = analysis_dict.get("config_drift", [])
             if drifts:
                 parts.append(

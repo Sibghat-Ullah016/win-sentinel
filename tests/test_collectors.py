@@ -44,6 +44,19 @@ class TestMemoryStartupCollector:
         assert memory_startup.categorize_startup_item("CorpAgent", "agent.exe", "hklm_run", is_policy=True) == "policy_managed"
         assert memory_startup.categorize_startup_item("Mystery", "mystery", "hkcu_run") == "unknown"
 
+    def test_common_and_user_startup_folder_shortcuts_not_misclassified_as_microsoft(self) -> None:
+        common_kde = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\KDE Connect.lnk"
+        user_tool = r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\MyLauncher.lnk"
+        common_od = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\OneDrive.lnk"
+        common_oem = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\Realtek Audio.lnk"
+
+        assert memory_startup.categorize_startup_item("KDE Connect.lnk", common_kde, "folder_common") == "user_installed"
+        assert memory_startup.categorize_startup_item("MyLauncher.lnk", user_tool, "folder_user") == "user_installed"
+        assert memory_startup.categorize_startup_item("OneDrive.lnk", common_od, "folder_common") == "microsoft"
+        assert memory_startup.categorize_startup_item("Realtek Audio.lnk", common_oem, "folder_common") == "hardware_oem"
+        # "edge" substring inside non-Edge app name must not misclassify as Microsoft
+        assert memory_startup.categorize_startup_item("KnowledgeBase", r"C:\Program Files\Knowledge\app.exe", "hkcu_run") == "user_installed"
+
     def test_edge_policy_overrides_user_local_state(self, tmp_path: Path) -> None:
         local_state = tmp_path / "Microsoft" / "Edge" / "User Data" / "Local State"
         local_state.parent.mkdir(parents=True)
@@ -344,6 +357,40 @@ class TestHardwareSmartCollector:
         assert gpu_a.value == gpu_b.value
         assert aud_a.value == aud_b.value
 
+    def test_wifi_driver_excludes_virtual_adapters_and_prefers_physical_wireless(self) -> None:
+        drivers = [
+            {"DeviceClass": "Net", "DeviceName": "Bluetooth Device (Personal Area Network)", "DriverVersion": "10.0.22621.1"},
+            {"DeviceClass": "Net", "DeviceName": "Hyper-V Virtual Ethernet Adapter", "DriverVersion": "10.0.22621.1"},
+            {"DeviceClass": "Net", "DeviceName": "Microsoft Kernel Debug Network Adapter", "DriverVersion": "10.0.22621.1"},
+            {"DeviceClass": "Net", "DeviceName": "Microsoft Wi-Fi Direct Virtual Adapter", "DriverVersion": "10.0.22621.1"},
+            {"DeviceClass": "Net", "DeviceName": "Microsoft Wi-Fi Direct Virtual Adapter #2", "DriverVersion": "10.0.22621.1"},
+            {"DeviceClass": "Net", "DeviceName": "Realtek RTL8852BE WiFi 6 802.11ax PCIe Adapter", "DriverVersion": "6001.15.145.0"},
+            {"DeviceClass": "Net", "DeviceName": "TAP-Windows Adapter V9", "DriverVersion": "9.24.7.601"},
+            {"DeviceClass": "Net", "DeviceName": "WAN Miniport (IP)", "DriverVersion": "10.0.22621.1"},
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (drivers, None)],
+        ):
+            metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        wifi = next(m for m in metrics if m.name == "hardware.driver.wifi.version")
+        assert wifi.status == MetricStatus.HEALTHY
+        assert wifi.value == "6001.15.145.0"
+        assert "Realtek RTL8852BE" in wifi.reason
+
+        # If ONLY virtual adapters exist, never report a virtual adapter as physical Wi-Fi
+        virtual_only = [d for d in drivers if "Realtek" not in d["DeviceName"]]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (virtual_only, None)],
+        ):
+            virt_metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        virt_wifi = next(m for m in virt_metrics if m.name == "hardware.driver.wifi.version")
+        assert virt_wifi.value is None
+        assert virt_wifi.status == MetricStatus.UNAVAILABLE
+
     def test_secure_boot_localized_error_with_exception_type_maps_permission_denied(self) -> None:
         localized_sb = {
             "Supported": None,
@@ -433,7 +480,10 @@ class TestPowerStabilityCollector:
         }
         ps_cmd = mock_ps.call_args.args[0]
         assert "Level=@(1,2,3)" in ps_cmd
-        assert "Id=41" in ps_cmd
+        # Must NOT pass unverified vendor providers inside FilterHashtable (crashes AMD/Intel machines missing nvlddmkm)
+        assert "ProviderName=" not in ps_cmd
+        assert "$_.Id -eq 41" in ps_cmd
+        assert "Where-Object" in ps_cmd
         assert "Level=$_.Level" in ps_cmd
 
 

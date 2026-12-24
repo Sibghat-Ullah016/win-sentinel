@@ -212,6 +212,24 @@ def _utc_filename_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _next_report_paths(
+    reports_dir: Path,
+    now_local: datetime | None = None,
+) -> tuple[Path, Path]:
+    """Return readable local 12-hour report paths (sentinel_report_YYYY-MM-DD_HH-MM-AM/PM)."""
+    dt = now_local if now_local is not None else datetime.now().astimezone()
+    stamp = dt.strftime("%Y-%m-%d_%I-%M-%p")
+    base = f"sentinel_report_{stamp}"
+    md_path = reports_dir / f"{base}.md"
+    html_path = reports_dir / f"{base}.html"
+    counter = 2
+    while md_path.exists() or html_path.exists():
+        md_path = reports_dir / f"{base}_{counter:02d}.md"
+        html_path = reports_dir / f"{base}_{counter:02d}.html"
+        counter += 1
+    return md_path, html_path
+
+
 def _load_history_payloads(
     data_dir: Path,
     *,
@@ -331,12 +349,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         history_path = save_history_snapshot(snapshot, data_dir=data_dir)
         notes.append(f"History snapshot saved to `{history_path.name}`.")
 
-        stamp = _utc_filename_stamp()
         reports_dir = data_dir / "reports"
+        md_target, html_target = _next_report_paths(reports_dir)
         md_report = render_markdown_report(snapshot, notes=notes, analysis=analysis)
         html_report = render_html_report(snapshot, notes=notes, analysis=analysis)
-        md_path = atomic_write_text(reports_dir / f"report_{stamp}.md", md_report + "\n")
-        html_path = atomic_write_text(reports_dir / f"report_{stamp}.html", html_report)
+        md_path = atomic_write_text(md_target, md_report + "\n")
+        html_path = atomic_write_text(html_target, html_report)
         notes.append(f"Local reports written to `{md_path.name}` and `{html_path.name}`.")
 
         updated_state = dict(analysis.updated_state)

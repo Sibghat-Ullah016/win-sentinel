@@ -284,8 +284,60 @@ class TestCliPhase4Features:
             rc_forced = main(["--run", "--force", "--data-dir", str(data_dir)])
 
         assert rc_forced == 0
-        assert len(list((data_dir / "reports").glob("report_*.md"))) == 1
-        assert len(list((data_dir / "reports").glob("report_*.html"))) == 1
+        assert len(list((data_dir / "reports").glob("sentinel_report_*.md"))) == 1
+        assert len(list((data_dir / "reports").glob("sentinel_report_*.html"))) == 1
+
+    def test_report_filenames_use_local_12h_format_with_collision_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+        from src.main import _next_report_paths
+
+        fixed_local = datetime(2026, 12, 24, 18, 59, 0, tzinfo=timezone(timedelta(hours=5)))
+        reports_dir = tmp_path / "reports"
+        reports_dir.mkdir()
+
+        md1, html1 = _next_report_paths(reports_dir, now_local=fixed_local)
+        assert md1.name == "sentinel_report_2026-12-24_06-59-PM.md"
+        assert html1.name == "sentinel_report_2026-12-24_06-59-PM.html"
+
+        md1.write_text("first", encoding="utf-8")
+        html1.write_text("first", encoding="utf-8")
+
+        md2, html2 = _next_report_paths(reports_dir, now_local=fixed_local)
+        assert md2.name == "sentinel_report_2026-12-24_06-59-PM_02.md"
+        assert html2.name == "sentinel_report_2026-12-24_06-59-PM_02.html"
+
+        md2.write_text("second", encoding="utf-8")
+        md3, html3 = _next_report_paths(reports_dir, now_local=fixed_local)
+        assert md3.name == "sentinel_report_2026-12-24_06-59-PM_03.md"
+        assert html3.name == "sentinel_report_2026-12-24_06-59-PM_03.html"
+
+    def test_markdown_and_html_display_12h_local_time_with_utc_reference_and_baseline_ts(
+        self,
+    ) -> None:
+        from datetime import timedelta, timezone
+        from src.reporter import format_display_timestamp
+
+        pkt = timezone(timedelta(hours=5))
+        formatted = format_display_timestamp("2026-12-24T13:59:00Z", tz=pkt)
+        assert formatted == "24 Dec 2026, 06:59 PM (2026-12-24T13:59:00Z)"
+
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        snapshot["collected_at"] = "2026-12-24T13:59:00Z"
+        baseline = _sample_xss_and_sensitive_snapshot()
+        baseline["collected_at"] = "2026-12-17T08:30:00Z"
+        analysis = analyze_snapshot(snapshot, baseline=baseline)
+
+        with patch("src.reporter._local_tzinfo", return_value=pkt):
+            md = render_markdown_report(snapshot, analysis=analysis)
+            html_out = render_html_report(snapshot, analysis=analysis)
+
+        assert "24 Dec 2026, 06:59 PM (2026-12-24T13:59:00Z)" in md
+        assert "17 Dec 2026, 01:30 PM (2026-12-17T08:30:00Z)" in md
+        assert "24 Dec 2026, 06:59 PM" in html_out
+        assert "2026-12-24T13:59:00Z" in html_out
+        assert "17 Dec 2026, 01:30 PM (2026-12-17T08:30:00Z)" in html_out
 
     def test_bundle_cli_exports_zip_without_modifying_baseline_or_state(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
