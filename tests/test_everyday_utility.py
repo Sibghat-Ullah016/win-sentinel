@@ -876,6 +876,76 @@ class TestSmartToastNotifier:
         with patch("src.notifier.subprocess.run", side_effect=OSError("no desktop session")):
             assert send_windows_toast(issue_analysis, "report.html") is False
 
+    def test_notifier_prioritizes_critical_alert_avoids_double_count_and_suppresses_unchanged_drift(
+        self,
+    ) -> None:
+        from src.notifier import build_toast_payload, send_windows_toast, should_notify
+
+        # 1. Critical alert must win headline over earlier info/warning alerts
+        mixed_analysis = {
+            "active_alerts": [
+                {"alert_id": "power.uptime_over_7_days", "severity": "info", "summary": "Uptime is 9 days"},
+                {"alert_id": "storage.c_low_space", "severity": "warning", "summary": "C: free space low"},
+                {"alert_id": "security.defender_rtp_disabled", "severity": "critical", "summary": "Defender RTP is OFF"},
+            ],
+            "config_drift": [],
+            "new_startup_items": [],
+            "drift_suppressed_cooldown": False,
+        }
+        title, body, _xml = build_toast_payload(mixed_analysis, "sentinel_report_2026-12-24_06-59-PM.html")
+        assert "Defender RTP is OFF" in body
+        assert "Uptime is 9 days" not in body
+        assert r"data\reports\sentinel_report_2026-12-24_06-59-PM.html" in body
+        assert "3 item(s)" in title
+
+        # 2. New startup bloat must NOT be double-counted across active_alerts + config_drift
+        bloat_only = {
+            "active_alerts": [
+                {
+                    "alert_id": "startup.new_bloat_added",
+                    "severity": "info",
+                    "summary": "New third-party startup item(s) detected: ShadyApp.exe",
+                }
+            ],
+            "config_drift": [
+                {
+                    "metric": "startup.user_installed.items",
+                    "label": "New Startup Bloat",
+                    "summary": "New third-party startup item(s) added: ShadyApp.exe",
+                }
+            ],
+            "new_startup_items": ["ShadyApp.exe"],
+            "drift_suppressed_cooldown": False,
+        }
+        bloat_title, _bloat_body, _bloat_xml = build_toast_payload(bloat_only, "report.html")
+        assert "1 item(s)" in bloat_title
+
+        # 3. Unchanged drift under cooldown with zero new alerts & zero bloat must NOT notify
+        unchanged_drift = {
+            "active_alerts": [],
+            "config_drift": [
+                {
+                    "metric": "power.fast_startup.enabled",
+                    "label": "Fast Startup",
+                    "summary": "Fast Startup changed from False to True",
+                }
+            ],
+            "new_startup_items": [],
+            "drift_suppressed_cooldown": True,
+        }
+        assert should_notify(unchanged_drift) is False
+        with patch("src.notifier.subprocess.run") as mock_run:
+            assert send_windows_toast(unchanged_drift, "report.html") is False
+            mock_run.assert_not_called()
+
+        # 4. send_windows_toast invokes full Windows PowerShell path + CREATE_NO_WINDOW
+        completed_ok = MagicMock(returncode=0)
+        with patch("src.notifier.subprocess.run", return_value=completed_ok) as mock_run:
+            assert send_windows_toast(mixed_analysis, "report.html") is True
+        cmd = mock_run.call_args.args[0]
+        assert cmd[0].lower().endswith(r"windowspowershell\v1.0\powershell.exe")
+        assert mock_run.call_args.kwargs.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class TestPr2PowerShellScripts:
     @pytest.mark.parametrize(
@@ -911,8 +981,8 @@ class TestPr2PowerShellScripts:
 
         reg_text = reg_script.read_text(encoding="utf-8")
         assert "Highest" in reg_text
-        assert "WindowsUpdateClient/Operational" in reg_text
-        assert "EventID=19" in reg_text or "EventID = 19" in reg_text
+        assert "Microsoft-Windows-Servicing" in reg_text
+        assert "EventID=2" in reg_text or "EventID = 2" in reg_text
         assert "EventID=41" in reg_text or "EventID = 41" in reg_text
         assert "--run --notify" in reg_text
 
@@ -956,3 +1026,79 @@ class TestPr2PowerShellScripts:
         menu_text = menu_script.read_text(encoding="utf-8")
         for flag in ("--run --open", "--why-slow", "--fix-safe", "--clean-preview", "--preflight"):
             assert flag in menu_text
+
+    def test_register_task_uses_pythonw_and_avoids_defender_update_spam_trigger(self) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        reg_script = scripts_dir / "register_task.ps1"
+        reg_text = reg_script.read_text(encoding="utf-8")
+
+        # Must use pythonw.exe (with python.exe fallback) so scheduled runs never flash a console
+        assert "pythonw.exe" in reg_text
+        assert "python.exe" in reg_text
+
+        # Must use Setup log Microsoft-Windows-Servicing EventID=2 with PT5M delay and IgnoreNew
+        assert "Path='Setup'" in reg_text
+        assert "Microsoft-Windows-Servicing" in reg_text
+        assert "EventID=2" in reg_text
+        assert "PT5M" in reg_text
+        assert "-MultipleInstances IgnoreNew" in reg_text
+        assert "WindowsUpdateClient/Operational" not in reg_text
+        assert "EventID=19" not in reg_text
+
+        # Must check Administrator elevation upfront for -RunLevel Highest
+        assert "Administrator" in reg_text
+
+        # -Register -WhatIf must still succeed cleanly even in a non-admin terminal
+        reg_whatif = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(reg_script),
+                "-Register",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert reg_whatif.returncode == 0, reg_whatif.stderr or reg_whatif.stdout
+        assert "PT5M" in reg_whatif.stdout
+        assert "EventID=2" in reg_whatif.stdout
+
+    def test_menu_script_handles_null_input_force_flag_and_new_options(self) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        menu_script = scripts_dir / "win_sentinel_menu.ps1"
+        menu_text = menu_script.read_text(encoding="utf-8")
+
+        # Must pass --force on manual runs and include options 7 (--init), 8 (--bundle), 9 (latest HTML report)
+        assert "--force" in menu_text
+        assert "--init" in menu_text
+        assert "--bundle" in menu_text
+        assert "[7]" in menu_text
+        assert "[8]" in menu_text
+        assert "[9]" in menu_text
+        assert "data\\reports" in menu_text or "reports" in menu_text
+        # Must handle null/EOF choice safely under Set-StrictMode without throwing on .Trim()
+        eof_run = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(menu_script),
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert eof_run.returncode == 0, eof_run.stderr or eof_run.stdout
+        assert "null-valued expression" not in (eof_run.stderr or "").lower()

@@ -4,11 +4,11 @@
 
 .DESCRIPTION
     Configures a battery-aware Windows Task Scheduler job (default RunLevel Highest after a one-time
-    Admin approval during -Register) that runs silently with full hardware telemetry visibility:
-        .venv\Scripts\python.exe -m src.main --run --notify
+    Admin approval during -Register) that runs invisibly via pythonw.exe with full hardware telemetry visibility:
+        .venv\Scripts\pythonw.exe -m src.main --run --notify
     Attaches 3 native triggers (zero background daemon):
       1. Weekly schedule (default Sunday at 10:00 AM)
-      2. Post-Windows-Update trigger (WindowsUpdateClient/Operational EventID=19, PT2M delay)
+      2. Post-OS-Servicing trigger (Setup log Microsoft-Windows-Servicing EventID=2, PT5M delay, MultipleInstances=IgnoreNew)
       3. Post-Crash / Freeze trigger (System Kernel-Power EventID=41, PT2M delay)
     Supports -WhatIf for dry-run preview without touching Windows Task Scheduler.
 
@@ -46,8 +46,16 @@ if (-not $Register -and -not $Unregister) {
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+$PythonwExe = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
+$PythonCliExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+$PythonExe = if (Test-Path -LiteralPath $PythonwExe) { $PythonwExe } else { $PythonCliExe }
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+function Test-IsAdministrator {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 
 function New-EventTriggerCim {
     param(
@@ -64,7 +72,15 @@ function New-EventTriggerCim {
 
 if ($Register) {
     if (-not (Test-Path -LiteralPath $PythonExe)) {
-        throw "Virtual environment Python not found at '$PythonExe'. Create .venv and install requirements.txt first."
+        throw "Virtual environment Python not found at '$PythonwExe' or '$PythonCliExe'. Create .venv and install requirements.txt first."
+    }
+
+    if ($RunLevel -eq "Highest" -and -not (Test-IsAdministrator)) {
+        if ($WhatIfPreference) {
+            Write-Warning "Current terminal is not elevated. Previewing -WhatIf only; re-run PowerShell as Administrator (or pass -RunLevel Limited) to register with -RunLevel Highest."
+        } else {
+            throw "Registering with -RunLevel Highest requires an Administrator PowerShell terminal. Right-click PowerShell -> 'Run as administrator' and re-run, or pass '-RunLevel Limited' for a non-elevated task."
+        }
     }
 
     $ParsedTime = [datetime]::ParseExact(
@@ -73,15 +89,16 @@ if ($Register) {
         [System.Globalization.CultureInfo]::InvariantCulture
     )
 
-    $WuSubscription = "<QueryList><Query Id='0' Path='Microsoft-Windows-WindowsUpdateClient/Operational'><Select Path='Microsoft-Windows-WindowsUpdateClient/Operational'>*[System[Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and (EventID=19)]]</Select></Query></QueryList>"
+    $ServicingSubscription = "<QueryList><Query Id='0' Path='Setup'><Select Path='Setup'>*[System[Provider[@Name='Microsoft-Windows-Servicing'] and (EventID=2)]]</Select></Query></QueryList>"
     $CrashSubscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41)]]</Select></Query></QueryList>"
 
     Write-Output "Task Name         : $TaskName"
-    Write-Output "Triggers          : (1) Weekly $DayOfWeek at $Time | (2) Post-Windows-Update EventID=19 (PT2M) | (3) Post-Crash Kernel-Power EventID=41 (PT2M)"
+    Write-Output "Triggers          : (1) Weekly $DayOfWeek at $Time | (2) Post-OS-Servicing Setup/Microsoft-Windows-Servicing EventID=2 (PT5M) | (3) Post-Crash Kernel-Power EventID=41 (PT2M)"
     Write-Output "Command           : `"$PythonExe`" -m src.main --run --notify"
     Write-Output "Working Directory : $RepoRoot"
     Write-Output "Battery Policy    : DisallowStartIfOnBatteries, DontStopIfGoingOnBatteries"
-    Write-Output "Run Level         : $RunLevel (silent scheduled runs after registration) for user '$CurrentUser'"
+    Write-Output "Concurrency       : MultipleInstances = IgnoreNew"
+    Write-Output "Run Level         : $RunLevel (invisible pythonw.exe scheduled runs after registration) for user '$CurrentUser'"
 
     if ($PSCmdlet.ShouldProcess($TaskName, "Register event-driven win-sentinel audit ($DayOfWeek at $Time, RunLevel=$RunLevel)")) {
         $Action = New-ScheduledTaskAction `
@@ -94,7 +111,7 @@ if ($Register) {
             -DaysOfWeek $DayOfWeek `
             -At $ParsedTime
 
-        $WuTrigger = New-EventTriggerCim -SubscriptionXml $WuSubscription -Delay "PT2M"
+        $ServicingTrigger = New-EventTriggerCim -SubscriptionXml $ServicingSubscription -Delay "PT5M"
         $CrashTrigger = New-EventTriggerCim -SubscriptionXml $CrashSubscription -Delay "PT2M"
 
         $Settings = New-ScheduledTaskSettingsSet `
@@ -112,12 +129,12 @@ if ($Register) {
         Register-ScheduledTask `
             -TaskName $TaskName `
             -Action $Action `
-            -Trigger @($WeeklyTrigger, $WuTrigger, $CrashTrigger) `
+            -Trigger @($WeeklyTrigger, $ServicingTrigger, $CrashTrigger) `
             -Settings $Settings `
             -Principal $Principal `
             -Description "Event-driven & weekly local read-only Windows diagnostic and drift audit (win-sentinel)." `
             -Force | Out-Null
-        Write-Output "Registered scheduled task '$TaskName' ($DayOfWeek at $Time + Update/Crash event triggers, RunLevel=$RunLevel)."
+        Write-Output "Registered scheduled task '$TaskName' ($DayOfWeek at $Time + Servicing/Crash event triggers, RunLevel=$RunLevel)."
     }
     return
 }
