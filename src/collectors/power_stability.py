@@ -34,6 +34,7 @@ _GPU_PROVIDERS = frozenset({"display", "amdwddmg", "nvlddmkm", "igfx", "igfxn", 
 _AUDIO_PROVIDERS = frozenset(
     {"audiosrv", "audioendpointbuilder", "hdaudbus", "intcazaudaddservice", "rtkvhd64"}
 )
+_STORAGE_PROVIDERS = frozenset({"disk", "storahci", "stornvme"})
 
 
 def _read_fast_startup() -> tuple[bool | None, MetricStatus, str]:
@@ -190,11 +191,12 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     target_providers = (
         "'Microsoft-Windows-WHEA-Logger',"
         "'Display','amdwddmg','nvlddmkm','igfx','igfxn','amdkmdag',"
-        "'Audiosrv','AudioEndpointBuilder','HDAudBus','IntcAzAudAddService','RTKVHD64'"
+        "'Audiosrv','AudioEndpointBuilder','HDAudBus','IntcAzAudAddService','RTKVHD64',"
+        "'disk','storahci','stornvme'"
     )
     # Never pass unverified vendor provider names in FilterHashtable (Windows throws if a provider
     # such as nvlddmkm is absent on an AMD/Intel machine). Filter by System + Level 1..3 first,
-    # then match target ProviderName / Kernel-Power Id 41 in PowerShell Where-Object.
+    # then match target ProviderName / Kernel-Power Id 41 in PowerShell Where-Object with a size bound.
     event_cmd = (
         "$since = (Get-Date).AddDays(-7); "
         f"$targets = @({target_providers}); "
@@ -203,7 +205,7 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
         "$matched = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Where-Object { "
         "($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41) "
         "-or ($targets -contains $_.ProviderName) "
-        "}); "
+        "} | Select-Object -First 200); "
         "if ($matched.Count -eq 0) { '[]' } else { "
         "$matched | Sort-Object TimeCreated -Descending | ForEach-Object { "
         "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; Level=$_.Level; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
@@ -242,6 +244,7 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     kp41_events: list[dict[str, Any]] = []
     gpu_events: list[dict[str, Any]] = []
     audio_events: list[dict[str, Any]] = []
+    storage_events: list[dict[str, Any]] = []
 
     for ev in events or []:
         prov = str(ev.get("Provider") or "").strip().lower()
@@ -262,6 +265,8 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
             gpu_events.append(ev)
         elif prov in _AUDIO_PROVIDERS:
             audio_events.append(ev)
+        elif prov in _STORAGE_PROVIDERS:
+            storage_events.append(ev)
 
     # 1. WHEA-Logger hardware error reports
     whea_count = len(whea_events)
@@ -388,6 +393,35 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
                 fix_hint="Review Windows Audio service/driver events in Event Viewer and check OEM audio driver version.",
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key="stability.audio_failures_7d",
+            )
+        )
+
+    if storage_events:
+        st_count = len(storage_events)
+        metrics.append(
+            Metric(
+                "stability.storage_warnings.7d",
+                st_count,
+                "events",
+                MetricStatus.WARNING,
+                "eventlog:System",
+                f"{st_count} storage driver warning/error event(s) in last 7 days (not by itself proof of SSD failure)",
+            )
+        )
+        alerts.append(
+            Alert(
+                alert_id="stability.storage_warnings_7d",
+                category=AlertCategory.STABILITY,
+                severity=AlertSeverity.WARNING,
+                summary=f"{st_count} storage subsystem warning/error event(s) in last 7 days",
+                evidence=(
+                    f"eventlog:System Storage providers count={st_count} latest={storage_events[0].get('TimeUtc')} "
+                    "(Event 129/153 alone is not proof of physical SSD failure)"
+                ),
+                confidence="medium",
+                fix_hint="Correlate storage Event IDs in Event Viewer with SSD reliability counters and ensure backups are current.",
+                blast_radius=BlastRadius.BACKUP_FIRST,
+                dedup_key="stability.storage_warnings_7d",
             )
         )
 

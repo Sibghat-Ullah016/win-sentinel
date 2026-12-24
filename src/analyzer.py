@@ -138,6 +138,8 @@ class AnalysisReport:
     active_alerts: list[dict[str, Any]]
     suppressed_cooldown_alerts: list[dict[str, Any]]
     updated_state: dict[str, Any]
+    new_startup_items: list[str] = field(default_factory=list)
+    resolved_alerts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +154,8 @@ class AnalysisReport:
             "trends": [t.to_dict() for t in self.trends],
             "active_alerts": list(self.active_alerts),
             "suppressed_cooldown_alerts": list(self.suppressed_cooldown_alerts),
+            "new_startup_items": list(self.new_startup_items),
+            "resolved_alerts": list(self.resolved_alerts),
         }
 
 
@@ -336,7 +340,11 @@ def _assess_stability(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
         )
 
     for metric_name, per_event, cap, label in servicing_specs:
-        val = _as_number(metrics.get(metric_name))
+        metric_obj = metrics.get(metric_name)
+        # Skip resolved Windows Update failures (marked healthy by later Event ID 19)
+        if isinstance(metric_obj, dict) and str(metric_obj.get("status") or "") == "healthy":
+            continue
+        val = _as_number(metric_obj)
         if val is None:
             continue
         count = int(val)
@@ -572,24 +580,118 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
+def _parse_startup_item_list(metric: dict[str, Any] | None) -> set[str]:
+    if not _is_available(metric):
+        return set()
+    assert metric is not None
+    raw = str(metric.get("value") or "").strip()
+    if not raw:
+        return set()
+    return {part.strip() for part in raw.split(";") if part.strip()}
+
+
+def _detect_new_startup_bloat(
+    snapshot: dict[str, Any],
+    *,
+    baseline: dict[str, Any] | None,
+    history: Sequence[dict[str, Any]],
+) -> tuple[list[str], DriftObservation | None, dict[str, Any] | None]:
+    """Detect newly added user-installed startup entries vs previous snapshot or baseline."""
+    if str(snapshot.get("mode") or "") == "init":
+        return [], None, None
+
+    current_ver = snapshot.get("schema_version", SCHEMA_VERSION)
+    reference: dict[str, Any] | None = None
+    compatible_history = [
+        h for h in history if isinstance(h, dict) and h.get("schema_version") == current_ver
+    ]
+    if compatible_history:
+        reference = compatible_history[-1]
+    elif isinstance(baseline, dict) and baseline.get("schema_version") == current_ver:
+        reference = baseline
+
+    if reference is None:
+        return [], None, None
+
+    curr_metrics = _index_metrics(snapshot)
+    ref_metrics = _index_metrics(reference)
+    curr_metric = curr_metrics.get("startup.user_installed.items")
+    ref_metric = ref_metrics.get("startup.user_installed.items")
+    if not (_is_available(curr_metric) and _is_available(ref_metric)):
+        return [], None, None
+
+    curr_items = _parse_startup_item_list(curr_metric)
+    ref_items = _parse_startup_item_list(ref_metric)
+    ref_lower = {item.lower() for item in ref_items}
+    raw_added = sorted((item for item in curr_items if item.lower() not in ref_lower), key=str.lower)
+    if not raw_added:
+        return [], None, None
+
+    # Local import avoids circular module import with reporter.py
+    from src.reporter import redact_text
+
+    redacted_added = [redact_text(item) for item in raw_added]
+    joined = ", ".join(redacted_added)
+    drift = DriftObservation(
+        metric="startup.user_installed.items",
+        label="New Startup Bloat",
+        baseline_value=len(ref_items),
+        current_value=len(curr_items),
+        summary=f"New third-party startup item(s) added: {joined}",
+    )
+    alert = enrich_alert_with_fix_guide(
+        {
+            "alert_id": "startup.new_bloat_added",
+            "category": "config",
+            "severity": "info",
+            "summary": f"New third-party startup item(s) detected: {joined}",
+            "evidence": f"New user_installed startup entries compared to prior snapshot: {joined}",
+            "confidence": "high",
+            "fix_hint": "Review newly added startup apps in Startup Settings (ms-settings:startupapps) and disable any you do not recognize.",
+            "blast_radius": "safe",
+            "dedup_key": "startup.new_bloat_added",
+        }
+    )
+    return redacted_added, drift, alert
+
+
 def _apply_alert_cooldown(
     snapshot: dict[str, Any],
     state: dict[str, Any] | None,
     now_utc: datetime,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    extra_alerts: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     # Deduplicate current snapshot alerts by dedup_key (retain highest severity)
     deduped: dict[str, dict[str, Any]] = {}
-    for collector in snapshot.get("collectors", []):
-        for raw_alert in collector.get("alerts", []):
-            key = str(raw_alert.get("dedup_key") or raw_alert.get("alert_id") or "")
-            if not key:
-                continue
-            enriched = enrich_alert_with_fix_guide(raw_alert)
-            existing = deduped.get(key)
-            if existing is None or SEVERITY_RANK.get(
-                str(enriched.get("severity", "info")), 0
-            ) > SEVERITY_RANK.get(str(existing.get("severity", "info")), 0):
-                deduped[key] = enriched
+    resolved_alerts: list[dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+
+    all_raw_alerts: list[dict[str, Any]] = [
+        raw_alert
+        for collector in snapshot.get("collectors", [])
+        for raw_alert in collector.get("alerts", [])
+    ]
+    all_raw_alerts.extend(extra_alerts)
+
+    for raw_alert in all_raw_alerts:
+        key = str(raw_alert.get("dedup_key") or raw_alert.get("alert_id") or "")
+        if not key:
+            continue
+        enriched = enrich_alert_with_fix_guide(raw_alert)
+        if (
+            str(enriched.get("alert_id") or "") == "servicing.windows_update_resolved"
+            or bool(enriched.get("resolved"))
+        ):
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                resolved_alerts.append(enriched)
+            continue
+
+        existing = deduped.get(key)
+        if existing is None or SEVERITY_RANK.get(
+            str(enriched.get("severity", "info")), 0
+        ) > SEVERITY_RANK.get(str(existing.get("severity", "info")), 0):
+            deduped[key] = enriched
 
     now_iso = now_utc.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     safe_state = state if isinstance(state, dict) else {}
@@ -653,7 +755,7 @@ def _apply_alert_cooldown(
     new_state = dict(safe_state) if state_schema_ok else {}
     new_state["schema_version"] = SCHEMA_VERSION
     new_state["alerts"] = updated_alerts
-    return active_alerts, suppressed_alerts, new_state
+    return active_alerts, suppressed_alerts, resolved_alerts, new_state
 
 
 def analyze_snapshot(
@@ -676,8 +778,18 @@ def analyze_snapshot(
     stability = _assess_stability(metrics)
     config_drift, baseline_status, baseline_note = _compare_baseline(snapshot, baseline)
     trends = _compute_trends(snapshot, history)
-    active_alerts, suppressed_alerts, updated_state = _apply_alert_cooldown(
-        snapshot, state, effective_now
+
+    new_startup_items, bloat_drift, bloat_alert = _detect_new_startup_bloat(
+        snapshot,
+        baseline=baseline,
+        history=history,
+    )
+    if bloat_drift is not None:
+        config_drift.append(bloat_drift)
+    extra_alerts = [bloat_alert] if bloat_alert is not None else []
+
+    active_alerts, suppressed_alerts, resolved_alerts, updated_state = _apply_alert_cooldown(
+        snapshot, state, effective_now, extra_alerts=extra_alerts
     )
 
     return AnalysisReport(
@@ -693,4 +805,6 @@ def analyze_snapshot(
         active_alerts=active_alerts,
         suppressed_cooldown_alerts=suppressed_alerts,
         updated_state=updated_state,
+        new_startup_items=new_startup_items,
+        resolved_alerts=resolved_alerts,
     )

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 import winreg
+from datetime import datetime, timezone
+from typing import Any
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
 from src.models import (
@@ -56,6 +58,45 @@ def _check_pending_file_rename() -> tuple[bool | None, MetricStatus, str]:
         return None, MetricStatus.PERMISSION_DENIED, "Access denied reading PendingFileRenameOperations"
     except OSError as exc:
         return None, MetricStatus.UNAVAILABLE, f"Unable to read PendingFileRenameOperations: {exc}"
+
+
+def _parse_event_utc(raw: Any) -> tuple[datetime | None, str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, ""
+    text = raw.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt, text
+    except ValueError:
+        return None, text
+
+
+def _query_windows_update_events() -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Query both Event ID 19 (Succeeded) and IDs 20,25 (Failed) from WindowsUpdateClient logs."""
+    cmd = (
+        "$start = (Get-Date).AddDays(-7); "
+        "$all = @(); "
+        "$logs = @('Microsoft-Windows-WindowsUpdateClient/Operational', 'System'); "
+        "foreach ($log in $logs) { "
+        "$filter = @{ LogName=$log; ProviderName='Microsoft-Windows-WindowsUpdateClient'; Id=@(19,20,25); StartTime=$start }; "
+        "try { "
+        "$all += @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop) "
+        "} catch { "
+        "$fqid = $_.FullyQualifiedErrorId; "
+        "if ($fqid -like 'NoMatchingEventsFound,*') { continue } "
+        "if ($log -eq 'Microsoft-Windows-WindowsUpdateClient/Operational' -and "
+        "($fqid -like 'EventLogNotFoundException,*' -or $_.Exception.Message -like '*No events were found*')) { continue } "
+        "throw } }; "
+        "if ($all.Count -eq 0) { '[]' } else { "
+        "$all | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
+        "} | ConvertTo-Json -Compress }"
+    )
+    return run_powershell_json(cmd, expect_list=True)
 
 
 def _query_structured_events(log_name: str, provider: str, extra_filter: str) -> tuple[list[dict] | None, str | None]:
@@ -157,12 +198,8 @@ def collect_os_servicing() -> CheckResult:
             )
         )
 
-    # 2. Structured 7-day Windows Update failure events (IDs 20, 25)
-    wu_events, wu_err = _query_structured_events(
-        log_name="System",
-        provider="Microsoft-Windows-WindowsUpdateClient",
-        extra_filter="Id=@(20,25);",
-    )
+    # 2. Resolution-aware 7-day Windows Update events (ID 19 Succeeded vs IDs 20,25 Failed)
+    wu_events, wu_err = _query_windows_update_events()
     if wu_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -176,41 +213,110 @@ def collect_os_servicing() -> CheckResult:
                 None,
                 "events",
                 status,
-                "eventlog:System",
+                "eventlog:WindowsUpdateClient",
                 f"Unable to read Windows Update events: {wu_err}",
             )
         )
     else:
-        wu_count = len(wu_events or [])
-        wu_ev_status = (
-            MetricStatus.CRITICAL
-            if wu_count >= 5
-            else (MetricStatus.WARNING if wu_count > 0 else MetricStatus.HEALTHY)
+        all_wu = wu_events or []
+        wu_failures = [e for e in all_wu if isinstance(e, dict) and e.get("Id") in (20, 25)]
+        wu_successes = [e for e in all_wu if isinstance(e, dict) and e.get("Id") == 19]
+
+        fail_ts_pairs = [
+            (dt, raw)
+            for e in wu_failures
+            for dt, raw in (_parse_event_utc(e.get("TimeUtc")),)
+            if dt is not None
+        ]
+        succ_ts_pairs = [
+            (dt, raw)
+            for e in wu_successes
+            for dt, raw in (_parse_event_utc(e.get("TimeUtc")),)
+            if dt is not None
+        ]
+        latest_fail = max(fail_ts_pairs, key=lambda pair: pair[0]) if fail_ts_pairs else None
+        latest_succ = max(succ_ts_pairs, key=lambda pair: pair[0]) if succ_ts_pairs else None
+
+        wu_count = len(wu_failures)
+        is_resolved = (
+            wu_count > 0
+            and latest_fail is not None
+            and latest_succ is not None
+            and latest_succ[0] > latest_fail[0]
         )
-        metrics.append(
-            Metric(
-                "servicing.windows_update_failures.7d",
-                wu_count,
-                "events",
-                wu_ev_status,
-                "eventlog:System",
-                f"{wu_count} Windows Update failure event(s) in last 7 days" if wu_count else "",
-            )
-        )
-        if wu_count > 0:
-            alerts.append(
-                Alert(
-                    alert_id="servicing.windows_update_failures_7d",
-                    category=AlertCategory.STABILITY,
-                    severity=AlertSeverity.CRITICAL if wu_count >= 5 else AlertSeverity.WARNING,
-                    summary=f"{wu_count} Windows Update installation failure(s) in last 7 days",
-                    evidence=f"eventlog:System Microsoft-Windows-WindowsUpdateClient IDs=20,25 count={wu_count}",
-                    confidence="high",
-                    fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
-                    blast_radius=BlastRadius.SAFE,
-                    dedup_key="servicing.windows_update_failures_7d",
+
+        if is_resolved:
+            assert latest_fail is not None and latest_succ is not None
+            metrics.append(
+                Metric(
+                    "servicing.windows_update_failures.7d",
+                    wu_count,
+                    "events",
+                    MetricStatus.HEALTHY,
+                    "eventlog:WindowsUpdateClient",
+                    f"Resolved: {wu_count} failure(s) followed by successful update (Event ID 19) at {latest_succ[1]}",
                 )
             )
+            metrics.append(
+                Metric(
+                    "servicing.windows_update.resolved_at",
+                    latest_succ[1],
+                    "timestamp",
+                    MetricStatus.HEALTHY,
+                    "eventlog:WindowsUpdateClient",
+                    f"Latest successful update after failure at {latest_fail[1]}",
+                )
+            )
+            alerts.append(
+                Alert(
+                    alert_id="servicing.windows_update_resolved",
+                    category=AlertCategory.CONFIG,
+                    severity=AlertSeverity.INFO,
+                    summary=f"{wu_count} earlier Windows Update failure(s) resolved by a later successful install",
+                    evidence=(
+                        f"eventlog:WindowsUpdateClient latest Event ID 19 ({latest_succ[1]}) "
+                        f"> latest failure ({latest_fail[1]})"
+                    ),
+                    confidence="high",
+                    fix_hint="No action required; Windows Update succeeded after the earlier failure.",
+                    blast_radius=BlastRadius.SAFE,
+                    dedup_key="servicing.windows_update_resolved",
+                )
+            )
+        else:
+            wu_ev_status = (
+                MetricStatus.CRITICAL
+                if wu_count >= 5
+                else (MetricStatus.WARNING if wu_count > 0 else MetricStatus.HEALTHY)
+            )
+            fail_suffix = f" (last failure at {latest_fail[1]})" if latest_fail is not None else ""
+            metrics.append(
+                Metric(
+                    "servicing.windows_update_failures.7d",
+                    wu_count,
+                    "events",
+                    wu_ev_status,
+                    "eventlog:WindowsUpdateClient",
+                    f"{wu_count} Windows Update failure event(s) in last 7 days{fail_suffix}" if wu_count else "",
+                )
+            )
+            if wu_count > 0:
+                alerts.append(
+                    Alert(
+                        alert_id="servicing.windows_update_failures_7d",
+                        category=AlertCategory.STABILITY,
+                        severity=AlertSeverity.CRITICAL if wu_count >= 5 else AlertSeverity.WARNING,
+                        summary=f"{wu_count} Windows Update installation failure(s) in last 7 days",
+                        evidence=(
+                            f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count}"
+                            + (f" last_failure={latest_fail[1]}" if latest_fail is not None else "")
+                        ),
+                        confidence="high",
+                        fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
+                        blast_radius=BlastRadius.SAFE,
+                        dedup_key="servicing.windows_update_failures_7d",
+                    )
+                )
 
     # 3. Structured 7-day CBS / Servicing error events
     cbs_events, cbs_err = _query_structured_events(

@@ -99,6 +99,84 @@ class TestHtmlXssProtection:
         assert "http://" not in html_out.lower()
         assert "https://" not in html_out.lower()
 
+    def test_executive_html_report_has_redaction_hero_verdict_kpis_and_collapsed_details(
+        self,
+    ) -> None:
+        snapshot = _sample_xss_and_sensitive_snapshot()
+        snapshot["is_admin"] = False
+        snapshot["collectors"][0]["metrics"].append(
+            {
+                "name": "hardware.disk.0.wear_percent",
+                "value": None,
+                "unit": "%",
+                "status": "permission_denied",
+                "source": "cim:Get-StorageReliabilityCounter",
+                "reason": "Access denied for alice_dev on WORKSTATION-99",
+            }
+        )
+        analysis = analyze_snapshot(snapshot)
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            html_out = render_html_report(snapshot, analysis=analysis)
+
+        # Security: zero <script>, full redaction directly inside HTML output
+        assert "<script" not in html_out.lower()
+        assert "alice_dev" not in html_out
+        assert "WORKSTATION-99" not in html_out
+        assert "192.168.1.42" not in html_out
+        assert "10.20.30.40" not in html_out
+        assert "SN123456789" not in html_out
+        assert "supersecret123" not in html_out
+        # Driver version stays readable
+        assert "23.40.0.4" in html_out
+
+        # Executive 5-second layout elements
+        assert "Standard Mode" in html_out
+        assert "Needs Attention" in html_out or "Action Required" in html_out
+        assert "At-a-Glance Health" in html_out or "kpi-grid" in html_out
+        assert "Disk Free" in html_out
+        assert "Battery Health" in html_out
+        assert "Startup Apps" in html_out
+        assert "<details" in html_out
+        assert "table-wrap" in html_out
+        # Single calm elevation banner when permission_denied exists in Standard Mode
+        assert "SSD Wear" in html_out and "Secure Boot" in html_out
+
+        # Healthy empty-state card renders "All Good"
+        healthy_snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T13:59:00Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "hardware_smart",
+                    "status": "ok",
+                    "duration_ms": 250,
+                    "metrics": [
+                        {"name": "hardware.disk.0.health_status", "value": "Healthy", "unit": "status", "status": "healthy", "source": "cim", "reason": ""}
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "power_stability",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {"name": "stability.whea_errors.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.unexpected_shutdowns.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.gpu_driver_resets.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.audio_failures.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        healthy_html = render_html_report(healthy_snap, analysis=analyze_snapshot(healthy_snap))
+        assert "All Good" in healthy_html
+        assert "Admin Mode" in healthy_html
+
 
 class TestRedactionEngine:
     def test_redacts_paths_usernames_hostnames_network_serials_and_secrets(self) -> None:
@@ -293,7 +371,7 @@ class TestCliPhase4Features:
         from datetime import datetime, timedelta, timezone
         from src.main import _next_report_paths
 
-        fixed_local = datetime(2026, 12, 24, 18, 59, 0, tzinfo=timezone(timedelta(hours=5)))
+        fixed_local = datetime(2026, 12, 24, 18, 59, 42, tzinfo=timezone(timedelta(hours=5)))
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
 
@@ -304,14 +382,18 @@ class TestCliPhase4Features:
         md1.write_text("first", encoding="utf-8")
         html1.write_text("first", encoding="utf-8")
 
+        # Same minute collision appends seconds (_ss)
         md2, html2 = _next_report_paths(reports_dir, now_local=fixed_local)
-        assert md2.name == "sentinel_report_2026-12-24_06-59-PM_02.md"
-        assert html2.name == "sentinel_report_2026-12-24_06-59-PM_02.html"
+        assert md2.name == "sentinel_report_2026-12-24_06-59-PM_42.md"
+        assert html2.name == "sentinel_report_2026-12-24_06-59-PM_42.html"
 
         md2.write_text("second", encoding="utf-8")
+        html2.write_text("second", encoding="utf-8")
+
+        # Same exact second collision appends _02
         md3, html3 = _next_report_paths(reports_dir, now_local=fixed_local)
-        assert md3.name == "sentinel_report_2026-12-24_06-59-PM_03.md"
-        assert html3.name == "sentinel_report_2026-12-24_06-59-PM_03.html"
+        assert md3.name == "sentinel_report_2026-12-24_06-59-PM_42_02.md"
+        assert html3.name == "sentinel_report_2026-12-24_06-59-PM_42_02.html"
 
     def test_markdown_and_html_display_12h_local_time_with_utc_reference_and_baseline_ts(
         self,
@@ -321,7 +403,9 @@ class TestCliPhase4Features:
 
         pkt = timezone(timedelta(hours=5))
         formatted = format_display_timestamp("2026-12-24T13:59:00Z", tz=pkt)
-        assert formatted == "24 Dec 2026, 06:59 PM (2026-12-24T13:59:00Z)"
+        assert "24 Dec 2026, 06:59 PM" in formatted
+        assert "UTC+05:00" in formatted
+        assert "(2026-12-24T13:59:00Z)" in formatted
 
         snapshot = _sample_xss_and_sensitive_snapshot()
         snapshot["collected_at"] = "2026-12-24T13:59:00Z"
@@ -333,11 +417,46 @@ class TestCliPhase4Features:
             md = render_markdown_report(snapshot, analysis=analysis)
             html_out = render_html_report(snapshot, analysis=analysis)
 
-        assert "24 Dec 2026, 06:59 PM (2026-12-24T13:59:00Z)" in md
-        assert "17 Dec 2026, 01:30 PM (2026-12-17T08:30:00Z)" in md
-        assert "24 Dec 2026, 06:59 PM" in html_out
+        assert "24 Dec 2026, 06:59 PM UTC+05:00 (2026-12-24T13:59:00Z)" in md
+        assert "17 Dec 2026, 01:30 PM UTC+05:00 (2026-12-17T08:30:00Z)" in md
+        assert "24 Dec 2026, 06:59 PM UTC+05:00" in html_out
         assert "2026-12-24T13:59:00Z" in html_out
-        assert "17 Dec 2026, 01:30 PM (2026-12-17T08:30:00Z)" in html_out
+        assert "17 Dec 2026, 01:30 PM UTC+05:00 (2026-12-17T08:30:00Z)" in html_out
+
+    def test_cli_run_prints_concise_5_line_summary_and_honors_open_flag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        fake_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[Metric("storage.volume.c.free_gb", 80.0, "GB", MetricStatus.HEALTHY, "psutil")],
+        )
+
+        # Without --open, browser must never be opened and output is concise
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open,
+        ):
+            rc = main(["--run", "--force", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        mock_open.assert_not_called()
+        out_lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+        assert len(out_lines) <= 6
+        assert any(".html" in line for line in out_lines)
+
+        # With --open, browser opens the generated HTML report URI
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open2,
+        ):
+            rc2 = main(["--run", "--force", "--open", "--data-dir", str(data_dir)])
+
+        assert rc2 == 0
+        mock_open2.assert_called_once()
+        opened_target = mock_open2.call_args.args[0]
+        assert opened_target.endswith(".html")
 
     def test_bundle_cli_exports_zip_without_modifying_baseline_or_state(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
