@@ -210,6 +210,106 @@ class TestMemoryStartupCollector:
         assert pf.status == MetricStatus.UNAVAILABLE
         assert "PdhAddEnglishCounterW" in pf.reason
 
+    def test_startup_approved_disabled_items_excluded_and_odd_byte_handled(self) -> None:
+        vm = FakeVirtualMemory(total=8 * GB, available=4 * GB, percent=50.0, used=4 * GB, free=4 * GB)
+        swap = FakeSwapMemory(total=4 * GB, used=3.5 * GB, free=0.5 * GB, percent=87.5, sin=0, sout=0)
+
+        def fake_disabled(_hive: int, subkey: str) -> set[str]:
+            if subkey.endswith(r"\Run"):
+                return {"spotify"}
+            return set()
+
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm),
+            patch("src.collectors.memory_startup.psutil.swap_memory", return_value=swap),
+            patch(
+                "src.collectors.memory_startup._read_run_key",
+                side_effect=[
+                    (
+                        [
+                            ("Spotify", r"C:\Users\demo\AppData\Roaming\Spotify\Spotify.exe"),
+                            ("Obsidian", r"C:\Users\demo\AppData\Local\Obsidian\Obsidian.exe"),
+                        ],
+                        MetricStatus.HEALTHY,
+                        "",
+                    ),
+                    ([], MetricStatus.HEALTHY, ""),
+                    ([], MetricStatus.HEALTHY, ""),
+                ],
+            ),
+            patch(
+                "src.collectors.memory_startup._read_startup_approved_disabled",
+                side_effect=fake_disabled,
+            ),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.memory_startup.run_powershell_json",
+                return_value=(
+                    [
+                        {
+                            "TaskName": "ThirdPartySync",
+                            "TaskPath": "\\",
+                            "Author": "Contoso",
+                            "State": "Ready",
+                            "Execute": r"C:\Program Files\Contoso\sync.exe",
+                        }
+                    ],
+                    None,
+                ),
+            ),
+            patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._collect_edge_settings", return_value=[]),
+            patch("src.collectors.memory_startup._read_onedrive_startup_approved", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            result = memory_startup.collect_memory_startup()
+
+        hkcu = next(m for m in result.metrics if m.name == "startup.hkcu_run.count")
+        ui_items = next(m for m in result.metrics if m.name == "startup.user_installed.items")
+        assert hkcu.value == 1  # Spotify disabled via StartupApproved excluded
+        assert "Spotify" not in str(ui_items.value)
+        assert "Obsidian" in str(ui_items.value)
+        assert "Task:ThirdPartySync" in str(ui_items.value)
+        # Elevated pagefile (87.5%) emits memory.pagefile_pressure alert
+        assert any(a.alert_id == "memory.pagefile_pressure" for a in result.alerts)
+
+        # Odd-byte StartupApproved check (e.g. 0x05) disables OneDrive
+        with (
+            patch("src.collectors.memory_startup.winreg.OpenKey") as mock_open,
+            patch("src.collectors.memory_startup.winreg.QueryValueEx", return_value=(b"\x05\x00\x00\x00", 3)),
+        ):
+            mock_open.return_value.__enter__.return_value = mock_open.return_value
+            od_val, od_st, _ = memory_startup._read_onedrive_startup_approved(
+                [("OneDrive", r"C:\OneDrive.exe")], MetricStatus.HEALTHY
+            )
+        assert od_val is False
+        assert od_st == MetricStatus.HEALTHY
+
+    def test_categorize_startup_avoids_substring_false_positives_and_ram_alert_uses_stability(self) -> None:
+        # Must NOT misclassify amd64, hp, acer, elan, teams, or Foo-Windows as OEM/Microsoft
+        assert memory_startup.categorize_startup_item("MyTool", r"C:\Program Files\MyTool\amd64\tool.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("PhpStorm", r"C:\Program Files\JetBrains\PhpStorm\bin\phpstorm64.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Tracer", r"C:\Program Files\Tracer\tracer.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Freelancer", r"C:\Program Files\Freelancer\app.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("Foo-Windows", r"C:\Program Files\Foo\Foo-Windows.exe", "hkcu_run") == "user_installed"
+
+        # High RAM alert uses STABILITY category (not hardware HEALTH)
+        vm_hi = FakeVirtualMemory(total=8 * GB, available=0.4 * GB, percent=95.5, used=7.6 * GB, free=0.4 * GB)
+        swap_ok = FakeSwapMemory(total=4 * GB, used=1 * GB, free=3 * GB, percent=25.0, sin=0, sout=0)
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm_hi),
+            patch("src.collectors.memory_startup.psutil.swap_memory", return_value=swap_ok),
+            patch("src.collectors.memory_startup._read_run_key", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._read_startup_approved_disabled", return_value=set()),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup.run_powershell_json", return_value=([], None)),
+            patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._collect_edge_settings", return_value=[]),
+            patch("src.collectors.memory_startup._read_onedrive_startup_approved", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            res = memory_startup.collect_memory_startup()
+        ram_alert = next(a for a in res.alerts if a.alert_id == "memory.ram_pressure")
+        assert ram_alert.category == AlertCategory.STABILITY
+
 
 class TestHardwareSmartCollector:
     def test_missing_reliability_counters_never_reported_as_disk_failure(self) -> None:
@@ -541,32 +641,36 @@ class TestHardwareSmartCollector:
         assert bad_health.status == MetricStatus.UNAVAILABLE
 
     def test_non_mounting_efi_free_mb_handles_success_access_denied_and_mbr(self) -> None:
-        gpt_disk = [{"Number": 0, "PartitionStyle": "GPT", "IsBoot": True, "IsSystem": True}]
-        efi_part = [
-            {
-                "DiskNumber": 0,
-                "PartitionNumber": 1,
-                "Size": 260 * 1024 * 1024,
-                "AccessPaths": [r"\\?\Volume{11111111-2222-3333-4444-555555555555}\\"],
-            }
-        ]
-        # 1. Success via GetDiskFreeSpaceExW (no mounting/drive letter!)
+        combined_gpt = {
+            "Disks": [{"Number": 0, "PartitionStyle": "GPT", "IsBoot": True, "IsSystem": True}],
+            "EfiPartitions": [
+                {
+                    "DiskNumber": 0,
+                    "PartitionNumber": 1,
+                    "Size": 260 * 1024 * 1024,
+                    "AccessPaths": [r"\\?\Volume{11111111-2222-3333-4444-555555555555}\\"],
+                }
+            ],
+            "EfiError": None,
+        }
+        # 1. Backwards-compatible alias in hardware_smart delegates to storage_hygiene (single PS call)
         with (
             patch(
-                "src.collectors.hardware_smart.run_powershell_json",
-                side_effect=[(gpt_disk, None), (efi_part, None)],
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_gpt, None),
             ) as mock_ps,
             patch(
-                "src.collectors.hardware_smart._get_volume_free_bytes",
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
                 return_value=(180 * 1024 * 1024, 0),
             ),
         ):
             metric, err = hardware_smart._collect_efi_free_mb()
 
         assert err is None
-        assert metric.name == "hardware.efi_partition.free_mb"
+        assert metric.name == "storage.efi_partition.free_mb"
         assert metric.value == 180.0
         assert metric.status == MetricStatus.HEALTHY
+        assert mock_ps.call_count == 1
         for call in mock_ps.call_args_list:
             cmd_l = call.args[0].lower()
             assert "mountvol" not in cmd_l
@@ -576,11 +680,11 @@ class TestHardwareSmartCollector:
         # 2. Win32 ERROR_ACCESS_DENIED (5) -> permission_denied
         with (
             patch(
-                "src.collectors.hardware_smart.run_powershell_json",
-                side_effect=[(gpt_disk, None), (efi_part, None)],
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_gpt, None),
             ),
             patch(
-                "src.collectors.hardware_smart._get_volume_free_bytes",
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
                 return_value=(None, 5),
             ),
         ):
@@ -590,10 +694,14 @@ class TestHardwareSmartCollector:
         assert denied_metric.status == MetricStatus.PERMISSION_DENIED
 
         # 3. MBR system -> UNSUPPORTED (not_applicable)
-        mbr_disk = [{"Number": 0, "PartitionStyle": "MBR", "IsBoot": True, "IsSystem": True}]
+        combined_mbr = {
+            "Disks": [{"Number": 0, "PartitionStyle": "MBR", "IsBoot": True, "IsSystem": True}],
+            "EfiPartitions": [],
+            "EfiError": None,
+        }
         with patch(
-            "src.collectors.hardware_smart.run_powershell_json",
-            return_value=(mbr_disk, None),
+            "src.collectors.storage_hygiene.run_powershell_json",
+            return_value=(combined_mbr, None),
         ):
             mbr_metric, mbr_err = hardware_smart._collect_efi_free_mb()
 
@@ -602,10 +710,40 @@ class TestHardwareSmartCollector:
         assert mbr_metric.status == MetricStatus.UNSUPPORTED
         assert "not_applicable" in mbr_metric.reason.lower()
 
+        # 4. collect_hardware_smart() must NOT emit duplicate hardware.efi_partition.free_mb
+        with (
+            patch("src.collectors.hardware_smart._fetch_hardware_cim_batch", return_value=(None, None)),
+            patch("src.collectors.hardware_smart._collect_storage_reliability", return_value=([], [], [])),
+            patch("src.collectors.hardware_smart._collect_battery", return_value=([], [], [])),
+            patch(
+                "src.collectors.hardware_smart._collect_thermal",
+                return_value=(hardware_smart.Metric("hardware.thermal.max_celsius", None, "C", MetricStatus.UNSUPPORTED, "wmi"), None),
+            ),
+            patch(
+                "src.collectors.hardware_smart._collect_cpu_throttling",
+                return_value=(hardware_smart.Metric("hardware.cpu.performance_percent", 90, "%", MetricStatus.HEALTHY, "cim"), None),
+            ),
+            patch("src.collectors.hardware_smart._collect_bios_and_drivers", return_value=([], [])),
+            patch("src.collectors.hardware_smart._collect_tpm_and_secure_boot", return_value=([], [])),
+            patch("src.collectors.hardware_smart._collect_efi_free_mb") as mock_dup_efi,
+        ):
+            hw_res = hardware_smart.collect_hardware_smart()
+
+        mock_dup_efi.assert_not_called()
+        assert not any("efi_partition" in m.name for m in hw_res.metrics)
+
     def test_zero_driver_cpu_throttling_signal_and_graceful_fallback(self) -> None:
         with patch(
             "src.collectors.hardware_smart.run_powershell_json",
-            return_value=({"Name": "_Total", "PercentProcessorPerformance": 95, "PercentofMaximumFrequency": 100}, None),
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 95,
+                    "PercentofMaximumFrequency": 100,
+                    "PercentProcessorTime": 40,
+                },
+                None,
+            ),
         ):
             ok_metric, ok_err = hardware_smart._collect_cpu_throttling()
 
@@ -614,10 +752,37 @@ class TestHardwareSmartCollector:
         assert ok_metric.value == 95
         assert ok_metric.status == MetricStatus.HEALTHY
 
-        # Low frequency/performance flags throttling warning
+        # Low frequency while IDLE (load=12% < 50%) is normal power-saving scaling, NOT throttling
         with patch(
             "src.collectors.hardware_smart.run_powershell_json",
-            return_value=({"Name": "_Total", "PercentProcessorPerformance": 42, "PercentofMaximumFrequency": 45}, None),
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 42,
+                    "PercentofMaximumFrequency": 45,
+                    "PercentProcessorTime": 12,
+                },
+                None,
+            ),
+        ):
+            idle_metric, _ = hardware_smart._collect_cpu_throttling()
+
+        assert idle_metric.value == 42
+        assert idle_metric.status == MetricStatus.HEALTHY
+        assert "idle" in idle_metric.reason.lower() or "scaling" in idle_metric.reason.lower()
+
+        # Low frequency UNDER LOAD (load=85% >= 50%) flags throttling warning
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 42,
+                    "PercentofMaximumFrequency": 45,
+                    "PercentProcessorTime": 85,
+                },
+                None,
+            ),
         ):
             throttled_metric, _ = hardware_smart._collect_cpu_throttling()
 
@@ -651,6 +816,229 @@ class TestHardwareSmartCollector:
         assert sb.status == MetricStatus.PERMISSION_DENIED
         sb_cmd = mock_ps.call_args_list[1].args[0]
         assert "ExceptionType" in sb_cmd
+
+    def test_get_tpm_string_admin_message_maps_to_permission_denied(self) -> None:
+        # Case A: Get-Tpm exits 0 returning plain JSON string "Administrator privilege is required..."
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                ("Administrator privilege is required to execute this command.", None),
+                (HW_FIXTURES["secure_boot_disabled"], None),
+            ],
+        ):
+            metrics_a, _ = hardware_smart._collect_tpm_and_secure_boot()
+        tpm_a = next(m for m in metrics_a if m.name == "hardware.tpm.ready")
+        assert tpm_a.value is None
+        assert tpm_a.status == MetricStatus.PERMISSION_DENIED
+
+        # Case B: Wrapped RawError dict from isolated PowerShell query
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (
+                    {
+                        "TpmPresent": None,
+                        "TpmReady": None,
+                        "TpmEnabled": None,
+                        "RawError": "Administrator privilege is required to execute this command.",
+                    },
+                    None,
+                ),
+                (HW_FIXTURES["secure_boot_disabled"], None),
+            ],
+        ):
+            metrics_b, _ = hardware_smart._collect_tpm_and_secure_boot()
+        tpm_b = next(m for m in metrics_b if m.name == "hardware.tpm.ready")
+        assert tpm_b.value is None
+        assert tpm_b.status == MetricStatus.PERMISSION_DENIED
+
+    def test_battery_cycle_count_zero_omitted_dual_uses_max_and_doctype_xml_rejected(self) -> None:
+        zero_cycle_xml = """<?xml version="1.0" encoding="utf-8"?>
+<BatteryReport xmlns="http://schemas.microsoft.com/battery/2012">
+  <Batteries>
+    <Battery>
+      <DesignCapacity>51300</DesignCapacity>
+      <FullChargeCapacity>51300</FullChargeCapacity>
+      <CycleCount>0</CycleCount>
+    </Battery>
+  </Batteries>
+</BatteryReport>
+"""
+        dual_cycle_xml = """<?xml version="1.0" encoding="utf-8"?>
+<BatteryReport xmlns="http://schemas.microsoft.com/battery/2012">
+  <Batteries>
+    <Battery><DesignCapacity>24000</DesignCapacity><FullChargeCapacity>21600</FullChargeCapacity><CycleCount>120</CycleCount></Battery>
+    <Battery><DesignCapacity>48000</DesignCapacity><FullChargeCapacity>43200</FullChargeCapacity><CycleCount>210</CycleCount></Battery>
+  </Batteries>
+</BatteryReport>
+"""
+        evil_doctype_xml = """<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE foo [<!ENTITY lol "lololol">]>
+<BatteryReport><Batteries><Battery><DesignCapacity>50000</DesignCapacity><FullChargeCapacity>45000</FullChargeCapacity></Battery></Batteries></BatteryReport>
+"""
+
+        def _run_xml_fallback(xml_body: str):
+            created: list[Path] = []
+
+            def fake_powercfg(argv, **_kwargs):
+                p = Path(argv[argv.index("/output") + 1])
+                created.append(p)
+                p.write_text(xml_body, encoding="utf-8")
+                return "ok", None
+
+            with (
+                patch(
+                    "src.collectors.hardware_smart.psutil.sensors_battery",
+                    return_value=FakeBattery(percent=75.0, secsleft=5000, power_plugged=False),
+                ),
+                patch(
+                    "src.collectors.hardware_smart.run_powershell_json",
+                    side_effect=[(None, "exit_code_1:Generic failure"), (None, "exit_code_1:Generic failure")],
+                ),
+                patch("src.collectors.hardware_smart.run_command_text", side_effect=fake_powercfg),
+            ):
+                res = hardware_smart._collect_battery()
+            assert len(created) == 1 and not created[0].exists()
+            return res
+
+        # 1. CycleCount == 0 omitted
+        m_zero, _, _ = _run_xml_fallback(zero_cycle_xml)
+        assert not any(m.name == "hardware.battery.cycle_count" for m in m_zero)
+
+        # 2. Dual battery reports max(120, 210) == 210, not sum 330
+        m_dual, _, _ = _run_xml_fallback(dual_cycle_xml)
+        cyc = next(m for m in m_dual if m.name == "hardware.battery.cycle_count")
+        assert cyc.value == 210
+
+        # 3. XML containing <!DOCTYPE / <!ENTITY is rejected safely
+        m_evil, _, _ = _run_xml_fallback(evil_doctype_xml)
+        evil_health = next(m for m in m_evil if m.name == "hardware.battery.health_percent")
+        assert evil_health.value is None
+        assert evil_health.status == MetricStatus.UNAVAILABLE
+
+    def test_audio_driver_prefers_realtek_over_hdmi_and_gpu_excludes_virtual(self) -> None:
+        drivers = [
+            {"DeviceClass": "Display", "DeviceName": "Citrix Indirect Display Adapter", "DriverVersion": "12.0.0.1"},
+            {"DeviceClass": "Display", "DeviceName": "AMD Radeon (TM) Graphics", "DriverVersion": "31.0.12042.4"},
+            {"DeviceClass": "MEDIA", "DeviceName": "AMD High Definition Audio Device", "DriverVersion": "10.0.1.24"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Realtek(R) Audio", "DriverVersion": "6.0.9605.1"},
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (drivers, None)],
+        ):
+            metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        gpu = next(m for m in metrics if m.name == "hardware.driver.gpu.version")
+        audio = next(m for m in metrics if m.name == "hardware.driver.audio.version")
+        assert gpu.value == "31.0.12042.4"
+        assert "AMD Radeon" in gpu.reason
+        assert audio.value == "6.0.9605.1"
+        assert "Realtek" in audio.reason
+
+    def test_disk_temp_thermal_tpm_and_secure_boot_emit_alerts_and_batch_isolates_failures(
+        self,
+    ) -> None:
+        batched_payload = {
+            "PhysicalDisks": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "MediaType": "SSD",
+                    "HealthStatus": "Healthy",
+                    "OperationalStatus": "OK",
+                }
+            ],
+            "DiskError": None,
+            "ReliabilityCounters": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "Wear": 15,
+                    "Temperature": 72,
+                    "ReadErrorsUncorrected": 0,
+                    "WriteErrorsUncorrected": 0,
+                    "Error": None,
+                    "Category": None,
+                }
+            ],
+            "ReliabilityError": None,
+            "BatteryStatic": [],
+            "BatteryStaticError": None,
+            "BatteryFull": [],
+            "BatteryFullError": None,
+            "Thermal": [{"InstanceName": "ACPI\\ThermalZone\\TZ00", "CurrentTemperature": 3692}],  # 96.1 C
+            "ThermalError": None,
+            "CpuPerf": {
+                "Name": "_Total",
+                "PercentProcessorPerformance": 45,
+                "PercentofMaximumFrequency": 45,
+                "PercentProcessorTime": 10,
+            },
+            "CpuPerfError": None,
+            "Bios": {"SMBIOSBIOSVersion": "F.20", "Manufacturer": "AMI"},
+            "BiosError": None,
+            "Drivers": [
+                {"DeviceClass": "Display", "DeviceName": "AMD Radeon (TM) Graphics", "DriverVersion": "31.0.12042.4"},
+                {"DeviceClass": "MEDIA", "DeviceName": "Realtek(R) Audio", "DriverVersion": "6.0.9605.1"},
+            ],
+            "DriversError": None,
+            "Tpm": {"TpmPresent": True, "TpmReady": False, "TpmEnabled": True, "RawError": None},
+            "TpmError": None,
+            "SecureBoot": {"Supported": True, "Enabled": False, "Error": None, "ExceptionType": None},
+            "SecureBootError": None,
+        }
+
+        with (
+            patch(
+                "src.collectors.hardware_smart.psutil.sensors_battery",
+                return_value=None,
+            ),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                return_value=(batched_payload, None),
+            ) as mock_ps,
+        ):
+            res = hardware_smart.collect_hardware_smart()
+
+        # Entire hardware_smart CIM collection executes in ONE isolated batched PS call
+        assert mock_ps.call_count == 1
+        alert_map = {a.alert_id: a for a in res.alerts}
+        assert "hardware.disk_0_temp_high" in alert_map
+        assert alert_map["hardware.disk_0_temp_high"].severity == AlertSeverity.CRITICAL
+        assert "hardware.thermal_high" in alert_map
+        assert alert_map["hardware.thermal_high"].severity == AlertSeverity.CRITICAL
+        assert "hardware.tpm_not_ready" in alert_map
+        assert alert_map["hardware.tpm_not_ready"].severity == AlertSeverity.WARNING
+        assert "hardware.secure_boot_disabled" in alert_map
+        assert alert_map["hardware.secure_boot_disabled"].severity == AlertSeverity.WARNING
+
+        # Partial failure isolation: Thermal Not Supported + TPM Admin Denied must NOT abort other sections
+        partial_payload = dict(batched_payload)
+        partial_payload["Thermal"] = []
+        partial_payload["ThermalError"] = "NotSupported: Not supported"
+        partial_payload["Tpm"] = {
+            "TpmPresent": None,
+            "TpmReady": None,
+            "TpmEnabled": None,
+            "RawError": "Administrator privilege is required to execute this command.",
+        }
+        with (
+            patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.run_powershell_json", return_value=(partial_payload, None)),
+        ):
+            partial_res = hardware_smart.collect_hardware_smart()
+
+        m_map = {m.name: m for m in partial_res.metrics}
+        assert m_map["hardware.thermal.max_celsius"].status == MetricStatus.UNSUPPORTED
+        assert m_map["hardware.tpm.ready"].status == MetricStatus.PERMISSION_DENIED
+        assert m_map["hardware.bios.version"].value == "F.20"
+        assert m_map["hardware.disk.0.health_status"].value == "Healthy"
+        assert m_map["hardware.cpu.performance_percent"].status == MetricStatus.HEALTHY
+        # Verify batch PowerShell command isolates every CIM/WMI section in its own try/catch
+        batch_cmd = mock_ps.call_args.args[0]
+        assert batch_cmd.count("try {") >= 8
+        assert "ExceptionType" in batch_cmd
 
 
 class TestPowerStabilityCollector:
@@ -720,6 +1108,7 @@ class TestPowerStabilityCollector:
             "stability.unexpected_shutdowns.7d": 0,
             "stability.gpu_driver_resets.7d": 0,
             "stability.audio_failures.7d": 0,
+            "stability.storage_warnings.7d": 0,
         }
         ps_cmd = mock_ps.call_args.args[0]
         assert "Level=@(1,2,3)" in ps_cmd
@@ -729,6 +1118,29 @@ class TestPowerStabilityCollector:
         assert "Where-Object" in ps_cmd
         assert "Level=$_.Level" in ps_cmd
         assert "Select-Object -First" in ps_cmd
+
+    def test_stability_per_category_cap_boot_type_and_zero_storage_metric(self) -> None:
+        payload = {
+            "Events": [
+                {"Provider": "Microsoft-Windows-Kernel-Power", "Id": 41, "Level": 1, "TimeUtc": "2026-12-23T08:00:00Z"},
+            ],
+            "LastBootType": 1,
+        }
+        with patch(
+            "src.collectors.power_stability.run_powershell_json",
+            return_value=(payload, None),
+        ) as mock_ps:
+            metrics, _alerts, errors = power_stability._collect_stability_events()
+
+        assert errors == []
+        by_name = {m.name: m for m in metrics}
+        assert by_name["stability.storage_warnings.7d"].value == 0
+        assert by_name["stability.storage_warnings.7d"].status == MetricStatus.HEALTHY
+        assert by_name["power.last_boot.type"].value == "hybrid_fast_startup"
+        assert by_name["power.last_boot.type"].status == MetricStatus.HEALTHY
+        # Must cap per-category rather than a single global -First 200 before separating categories
+        ps_cmd = mock_ps.call_args.args[0]
+        assert "Group-Object" in ps_cmd or "buckets" in ps_cmd.lower()
 
     def test_empty_system_event_log_returns_zero_counts_and_ok_status(self) -> None:
         with (
@@ -855,6 +1267,81 @@ class TestOsServicingCollector:
         assert fail_alert.severity == AlertSeverity.WARNING
         assert "2026-12-23T18:00:00Z" in fail_alert.evidence
 
+    def test_wu_defender_definition_success_does_not_resolve_failed_cumulative_update(self) -> None:
+        wu_mixed = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-24T10:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T10:05:00Z",
+                "Title": "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.421.10.0)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing.run_powershell_json",
+                side_effect=[(wu_mixed, None), ([], None)],
+            ) as mock_ps,
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        # Defender definition success must NOT mark cumulative update KB5045594 resolved
+        wu_m = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu_m.status == MetricStatus.WARNING
+        assert any(a.alert_id == "servicing.windows_update_failures_7d" for a in res.alerts)
+        assert not any(a.alert_id == "servicing.windows_update_resolved" for a in res.alerts)
+        # CBS query must also include a bounded Select-Object -First cap
+        cbs_cmd = mock_ps.call_args_list[1].args[0]
+        assert "Select-Object -First" in cbs_cmd
+
+        # Same KB succeeding later DOES mark it resolved
+        wu_same_kb = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-24T10:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T12:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 Version 24H2 (KB5045594)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(wu_same_kb, None), ([], None)]),
+        ):
+            res_ok = os_servicing.collect_os_servicing()
+        wu_ok = next(m for m in res_ok.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu_ok.status == MetricStatus.HEALTHY
+        assert any(a.alert_id == "servicing.windows_update_resolved" for a in res_ok.alerts)
+
+    def test_pending_file_rename_alone_is_benign_advisory_not_warning(self) -> None:
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing._check_pending_file_rename",
+                return_value=(True, MetricStatus.HEALTHY, "15 queued rename entry/entries"),
+            ),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[([], None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        ind = next(m for m in res.metrics if m.name == "servicing.pending_reboot.indicator_count")
+        assert ind.value == 1
+        assert ind.status == MetricStatus.HEALTHY
+        assert not any(a.alert_id == "servicing.pending_reboot_indicators" for a in res.alerts)
+
 
 class TestSecurityTasksCollector:
     def test_defender_keeps_rtp_and_tamper_separate_and_preserves_unavailable(self) -> None:
@@ -948,6 +1435,69 @@ class TestSecurityTasksCollector:
 
         with patch("src.collectors.security_tasks.os.stat", side_effect=PermissionError(13, "Access denied")):
             assert security_tasks._default_path_checker(real_exe) == "path_inaccessible"
+
+    def test_task_action_resolves_extensionless_absolute_executable_and_hashes_missing_dedup_key(
+        self, tmp_path: Path
+    ) -> None:
+        wscript = tmp_path / "System32" / "wscript.exe"
+        wscript.parent.mkdir(parents=True)
+        wscript.write_bytes(b"MZ")
+
+        extless_action = {
+            "CimClassName": "MSFT_TaskExecAction",
+            "Execute": str(tmp_path / "System32" / "wscript"),
+            "Arguments": "job.vbs",
+        }
+        cat, detail = security_tasks.classify_task_action(
+            extless_action,
+            env={"PATHEXT": ".COM;.EXE;.BAT;.CMD"},
+        )
+        assert cat == "executable_verified"
+        assert detail.lower().endswith("wscript.exe")
+
+        # Missing task dedup_key changes when a different missing task appears
+        tasks_a = [
+            {
+                "TaskName": "OrphanA",
+                "TaskPath": "\\",
+                "Actions": [{"CimClassName": "MSFT_TaskExecAction", "Execute": str(tmp_path / "gone_a.exe")}],
+            }
+        ]
+        tasks_b = [
+            *tasks_a,
+            {
+                "TaskName": "OrphanB",
+                "TaskPath": "\\",
+                "Actions": [{"CimClassName": "MSFT_TaskExecAction", "Execute": str(tmp_path / "gone_b.exe")}],
+            },
+        ]
+        with patch("src.collectors.security_tasks.run_powershell_json", return_value=(tasks_a, None)):
+            _, alerts_a, _ = security_tasks._collect_scheduled_tasks(env={})
+        with patch("src.collectors.security_tasks.run_powershell_json", return_value=(tasks_b, None)):
+            _, alerts_b, _ = security_tasks._collect_scheduled_tasks(env={})
+        assert alerts_a[0].dedup_key != alerts_b[0].dedup_key
+        assert alerts_a[0].dedup_key.startswith("security.task_executable_missing:")
+
+    def test_defender_rtp_disabled_with_active_third_party_av_downgrades_from_critical(self) -> None:
+        with (
+            patch(
+                "src.collectors.security_tasks.run_powershell_json",
+                return_value=(EVT_FIXTURES["defender_rtp_disabled_tamper_unknown"], None),
+            ),
+            patch(
+                "src.collectors.security_tasks._detect_third_party_antivirus",
+                return_value="Bitdefender Antivirus",
+            ),
+        ):
+            metrics, alerts, _errors = security_tasks._collect_defender()
+
+        rtp = next(m for m in metrics if m.name == "security.defender.realtime_protection")
+        assert rtp.value is False
+        assert rtp.status == MetricStatus.HEALTHY
+        assert "Bitdefender Antivirus" in rtp.reason
+        rtp_alert = next(a for a in alerts if a.alert_id == "security.defender_rtp_disabled")
+        assert rtp_alert.severity == AlertSeverity.INFO
+        assert rtp_alert.category == AlertCategory.CONFIG
 
 
 class TestSixCollectorOrchestration:

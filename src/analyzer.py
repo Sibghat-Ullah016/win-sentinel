@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -9,6 +11,7 @@ from typing import Any
 from src.config import MAX_HISTORY_RUNS
 from src.fix_guides import enrich_alert_with_fix_guide
 from src.models import SCHEMA_VERSION, utc_now_iso
+from src.utils import index_snapshot_metrics, parse_iso_utc
 
 COOLDOWN_DAYS: int = 7
 AVAILABLE_METRIC_STATUSES: frozenset[str] = frozenset({"healthy", "warning", "critical"})
@@ -140,6 +143,8 @@ class AnalysisReport:
     updated_state: dict[str, Any]
     new_startup_items: list[str] = field(default_factory=list)
     resolved_alerts: list[dict[str, Any]] = field(default_factory=list)
+    drift_fingerprint: str = ""
+    drift_suppressed_cooldown: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -156,17 +161,13 @@ class AnalysisReport:
             "suppressed_cooldown_alerts": list(self.suppressed_cooldown_alerts),
             "new_startup_items": list(self.new_startup_items),
             "resolved_alerts": list(self.resolved_alerts),
+            "drift_fingerprint": self.drift_fingerprint,
+            "drift_suppressed_cooldown": self.drift_suppressed_cooldown,
         }
 
 
 def _index_metrics(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    indexed: dict[str, dict[str, Any]] = {}
-    for collector in snapshot.get("collectors", []):
-        for metric in collector.get("metrics", []):
-            name = metric.get("name")
-            if isinstance(name, str):
-                indexed[name] = metric
-    return indexed
+    return index_snapshot_metrics(snapshot)
 
 
 def _is_available(metric: dict[str, Any] | None) -> bool:
@@ -179,9 +180,8 @@ def _is_available(metric: dict[str, Any] | None) -> bool:
 
 
 def _as_number(metric: dict[str, Any] | None) -> float | None:
-    if not _is_available(metric):
+    if not isinstance(metric, dict) or not _is_available(metric):
         return None
-    assert metric is not None
     val = metric.get("value")
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
@@ -246,6 +246,9 @@ def _assess_health(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
         if name in (
             "hardware.battery.health_percent",
             "hardware.thermal.max_celsius",
+            "hardware.tpm.ready",
+            "hardware.secure_boot.enabled",
+            "storage.efi_partition.free_mb",
             "security.defender.realtime_protection",
         ):
             return True
@@ -255,7 +258,9 @@ def _assess_health(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
             return True
         return False
 
-    seen_volumes: set[str] = set()
+    # Deduplicate volume free_gb + free_percent into one health reason per volume,
+    # retaining the worst severity (critical beats warning regardless of key order).
+    worst_volume_issues: dict[str, tuple[int, str, str]] = {}
     for name, metric in sorted(metrics.items()):
         if not _is_health_metric(name):
             continue
@@ -263,20 +268,29 @@ def _assess_health(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
         if status not in ("warning", "critical"):
             continue
 
-        # Deduplicate volume free_gb + free_percent into one clean health reason per volume
+        reason = str(metric.get("reason") or f"{name} is {status} ({metric.get('value')})")
+        formatted = f"{name}: {reason}"
+
         if name.startswith("storage.volume."):
             parts = name.split(".")
             if len(parts) >= 3:
                 vol_key = parts[2]
-                if vol_key in seen_volumes:
-                    continue
-                seen_volumes.add(vol_key)
+                rank = SEVERITY_RANK.get(status, 0)
+                prev = worst_volume_issues.get(vol_key)
+                if prev is None or rank > prev[0]:
+                    worst_volume_issues[vol_key] = (rank, status, formatted)
+                continue
 
-        reason = str(metric.get("reason") or f"{name} is {status} ({metric.get('value')})")
         if status == "critical":
-            critical_reasons.append(f"{name}: {reason}")
+            critical_reasons.append(formatted)
         else:
-            warning_reasons.append(f"{name}: {reason}")
+            warning_reasons.append(formatted)
+
+    for _vol_key, (_rank, vol_status, vol_formatted) in sorted(worst_volume_issues.items()):
+        if vol_status == "critical":
+            critical_reasons.append(vol_formatted)
+        else:
+            warning_reasons.append(vol_formatted)
 
     if critical_reasons:
         return DomainAssessment(status="critical", reasons=critical_reasons + warning_reasons)
@@ -399,9 +413,13 @@ def _compare_baseline(
         base_m = base_metrics.get(metric_name)
         curr_m = curr_metrics.get(metric_name)
         # Never treat missing/unavailable/permission_denied metrics as 0 or drift
-        if not (_is_available(base_m) and _is_available(curr_m)):
+        if not (
+            isinstance(base_m, dict)
+            and isinstance(curr_m, dict)
+            and _is_available(base_m)
+            and _is_available(curr_m)
+        ):
             continue
-        assert base_m is not None and curr_m is not None
         b_val = base_m["value"]
         c_val = curr_m["value"]
         if b_val != c_val:
@@ -437,6 +455,8 @@ def _compute_trends(
     trends: list[TrendObservation] = []
 
     def _earliest_and_latest(metric_name: str) -> tuple[float, float, int] | None:
+        if _as_number(indexed_window[-1].get(metric_name)) is None:
+            return None
         points = [
             val
             for snap_metrics in indexed_window
@@ -536,18 +556,22 @@ def _compute_trends(
         earliest_metrics = indexed_window[earliest_startup_idx]
         shared_startup_start = 0
         shared_startup_end = 0
-        shared_sources = 0
+        shared_source_names: list[str] = []
         for name in _STARTUP_COUNT_METRICS:
             s_val = _as_number(earliest_metrics.get(name))
             e_val = _as_number(latest_metrics.get(name))
             if s_val is not None and e_val is not None:
                 shared_startup_start += int(s_val)
                 shared_startup_end += int(e_val)
-                shared_sources += 1
+                shared_source_names.append(name)
 
-        if shared_sources > 0:
+        if shared_source_names:
             startup_delta = float(shared_startup_end - shared_startup_start)
-            n_snaps = len(indexed_window) - earliest_startup_idx
+            n_snaps = sum(
+                1
+                for snap_metrics in indexed_window[earliest_startup_idx:]
+                if all(_as_number(snap_metrics.get(name)) is not None for name in shared_source_names)
+            )
             if abs(startup_delta) >= 1.0:
                 direction = "increased" if startup_delta > 0 else "decreased"
                 trends.append(
@@ -569,21 +593,12 @@ def _compute_trends(
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
+    return parse_iso_utc(raw)
 
 
 def _parse_startup_item_list(metric: dict[str, Any] | None) -> set[str]:
-    if not _is_available(metric):
+    if not isinstance(metric, dict) or not _is_available(metric):
         return set()
-    assert metric is not None
     raw = str(metric.get("value") or "").strip()
     if not raw:
         return set()
@@ -639,6 +654,9 @@ def _detect_new_startup_bloat(
         current_value=len(curr_items),
         summary=f"New third-party startup item(s) added: {joined}",
     )
+    bloat_digest = hashlib.sha256(
+        "\n".join(sorted(item.lower() for item in redacted_added)).encode("utf-8")
+    ).hexdigest()[:8]
     alert = enrich_alert_with_fix_guide(
         {
             "alert_id": "startup.new_bloat_added",
@@ -649,10 +667,62 @@ def _detect_new_startup_bloat(
             "confidence": "high",
             "fix_hint": "Review newly added startup apps in Startup Settings (ms-settings:startupapps) and disable any you do not recognize.",
             "blast_radius": "safe",
-            "dedup_key": "startup.new_bloat_added",
+            "dedup_key": f"startup.new_bloat_added:{bloat_digest}",
         }
     )
     return redacted_added, drift, alert
+
+
+def compute_drift_fingerprint(drifts: Sequence[DriftObservation]) -> str:
+    """Return a deterministic short SHA-256 fingerprint for current config drift (or '' when empty)."""
+    if not drifts:
+        return ""
+    canonical = sorted(
+        (
+            d.metric,
+            json.dumps(d.baseline_value, sort_keys=True, default=str),
+            json.dumps(d.current_value, sort_keys=True, default=str),
+            d.summary,
+        )
+        for d in drifts
+    )
+    payload = json.dumps(canonical, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _apply_drift_cooldown(
+    config_drift: Sequence[DriftObservation],
+    state: dict[str, Any] | None,
+    updated_state: dict[str, Any],
+    now_utc: datetime,
+) -> tuple[str, bool]:
+    """Track drift_fingerprint across runs to let notifier suppress unchanged repeat drift toasts."""
+    fingerprint = compute_drift_fingerprint(config_drift)
+    if not fingerprint:
+        updated_state.pop("drift_fingerprint", None)
+        updated_state.pop("drift_last_surfaced_at", None)
+        return "", False
+
+    now_iso = now_utc.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    safe_state = state if isinstance(state, dict) else {}
+    state_schema_ok = safe_state.get("schema_version") in (None, SCHEMA_VERSION)
+    prior_fp = str(safe_state.get("drift_fingerprint") or "") if state_schema_ok else ""
+    prior_surfaced_raw = safe_state.get("drift_last_surfaced_at") if state_schema_ok else None
+    prior_surfaced_dt = _parse_iso_utc(prior_surfaced_raw) if isinstance(prior_surfaced_raw, str) else None
+
+    cooldown_window = timedelta(days=COOLDOWN_DAYS)
+    within_cooldown = (
+        prior_surfaced_dt is not None
+        and timedelta(0) <= (now_utc - prior_surfaced_dt) < cooldown_window
+    )
+    if prior_fp == fingerprint and within_cooldown:
+        updated_state["drift_fingerprint"] = fingerprint
+        updated_state["drift_last_surfaced_at"] = prior_surfaced_raw
+        return fingerprint, True
+
+    updated_state["drift_fingerprint"] = fingerprint
+    updated_state["drift_last_surfaced_at"] = now_iso
+    return fingerprint, False
 
 
 def _apply_alert_cooldown(
@@ -791,6 +861,9 @@ def analyze_snapshot(
     active_alerts, suppressed_alerts, resolved_alerts, updated_state = _apply_alert_cooldown(
         snapshot, state, effective_now, extra_alerts=extra_alerts
     )
+    drift_fingerprint, drift_suppressed_cooldown = _apply_drift_cooldown(
+        config_drift, state, updated_state, effective_now
+    )
 
     return AnalysisReport(
         schema_version=SCHEMA_VERSION,
@@ -807,4 +880,6 @@ def analyze_snapshot(
         updated_state=updated_state,
         new_startup_items=new_startup_items,
         resolved_alerts=resolved_alerts,
+        drift_fingerprint=drift_fingerprint,
+        drift_suppressed_cooldown=drift_suppressed_cooldown,
     )

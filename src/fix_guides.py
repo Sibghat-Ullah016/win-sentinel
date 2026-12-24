@@ -35,6 +35,16 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         blast_radius=BlastRadius.BACKUP_FIRST,
         explanation="Removing Windows.old reclaims disk space but disables rolling back to the previous Windows version.",
     ),
+    "storage.efi_low_space": FixGuide(
+        alert_id="storage.efi_low_space",
+        title="Low EFI System Partition Free Space",
+        fix_hint=(
+            "Inspect EFI System Partition boot/font files carefully from an elevated terminal "
+            "before installing cumulative or feature updates; never format or delete unknown EFI boot files."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="Windows cumulative and feature updates typically require at least 20 MB free on the EFI System Partition.",
+    ),
     "memory.ram_pressure": FixGuide(
         alert_id="memory.ram_pressure",
         title="High Physical Memory Utilization",
@@ -45,6 +55,16 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         blast_radius=BlastRadius.SAFE,
         explanation="High RAM usage on 8 GB systems is typically driven by browser tabs and background startup apps.",
     ),
+    "memory.pagefile_pressure": FixGuide(
+        alert_id="memory.pagefile_pressure",
+        title="High Pagefile / Commit Charge Utilization",
+        fix_hint=(
+            "Inspect top memory-consuming processes in Task Manager (Ctrl+Shift+Esc) or run "
+            "`win-sentinel --why-slow`, and confirm adequate free space on C: for pagefile growth."
+        ),
+        blast_radius=BlastRadius.SAFE,
+        explanation="Pagefile usage above 80% signals heavy memory commit pressure that can cause stuttering if disk space is also tight.",
+    ),
     "hardware.battery_degraded": FixGuide(
         alert_id="hardware.battery_degraded",
         title="Battery Full-Charge Capacity Degradation",
@@ -54,6 +74,36 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Full-charge capacity below 80% of design capacity indicates chemical battery aging.",
+    ),
+    "hardware.thermal_high": FixGuide(
+        alert_id="hardware.thermal_high",
+        title="Elevated ACPI Thermal Zone Temperature",
+        fix_hint=(
+            "Check laptop cooling vents, airflow, and fan behavior, and run `win-sentinel --why-slow` "
+            "to identify processes driving sustained CPU load."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="ACPI thermal zone readings >= 85 C indicate elevated thermal load; persistent readings >= 95 C can trigger throttling or thermal shutdown.",
+    ),
+    "hardware.tpm_not_ready": FixGuide(
+        alert_id="hardware.tpm_not_ready",
+        title="TPM Security Processor Not Ready",
+        fix_hint=(
+            "Open Windows Security -> Device security -> Security processor details (ms-settings:deviceencryption) "
+            "and review firmware TPM status before making changes."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="A non-ready TPM can affect BitLocker and Windows Hello; never clear the TPM without verified recovery keys.",
+    ),
+    "hardware.secure_boot_disabled": FixGuide(
+        alert_id="hardware.secure_boot_disabled",
+        title="UEFI Secure Boot Disabled",
+        fix_hint=(
+            "Review UEFI firmware Secure Boot settings at boot if disabled unintentionally, "
+            "and ensure BitLocker recovery keys are backed up before changing firmware security settings."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="Secure Boot verifies bootloader signatures at startup; toggling firmware boot settings can prompt for BitLocker recovery keys.",
     ),
     "power.uptime_over_7_days": FixGuide(
         alert_id="power.uptime_over_7_days",
@@ -253,6 +303,15 @@ def get_fix_guide(
             explanation="SSD wear percentage estimates remaining flash endurance based on controller telemetry.",
         )
 
+    if alert_id.startswith("hardware.disk_") and alert_id.endswith("_temp_high"):
+        return FixGuide(
+            alert_id=alert_id,
+            title="Elevated Physical Disk Temperature",
+            fix_hint="Check laptop ventilation and airflow, verify no runaway disk activity, and monitor SSD temperature across subsequent snapshots.",
+            blast_radius=BlastRadius.BACKUP_FIRST,
+            explanation="Sustained NVMe/SSD temperatures above 65 C can cause thermal throttling and accelerate controller/flash wear.",
+        )
+
     if alert_id.startswith("hardware.disk_") and alert_id.endswith("_uncorrected_errors"):
         return FixGuide(
             alert_id=alert_id,
@@ -262,7 +321,13 @@ def get_fix_guide(
             explanation="Uncorrected media errors warrant backup and trend monitoring alongside Event Log storage evidence.",
         )
 
-    resolved_cat = AlertCategory(category) if not isinstance(category, AlertCategory) else category
+    if isinstance(category, AlertCategory):
+        resolved_cat = category
+    else:
+        try:
+            resolved_cat = AlertCategory(category)
+        except ValueError:
+            resolved_cat = AlertCategory.CONFIG
     return _CATEGORY_FALLBACKS[resolved_cat]
 
 

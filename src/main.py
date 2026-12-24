@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import sys
 import time
 import webbrowser
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from src.config import (
     CRITICAL_FREE_PERCENT,
     DEFAULT_DATA_DIR,
     MAX_HISTORY_RUNS,
+    MAX_REPORT_FILES,
     MAX_SCAN_DEPTH,
     MAX_SCAN_FILES,
     MIN_FREE_GB,
@@ -36,7 +37,13 @@ from src.config import (
 from src.models import AlertSeverity, CheckResult, ModuleStatus, SCHEMA_VERSION, utc_now_iso
 from src.notifier import send_windows_toast
 from src.preflight import format_preflight_report, run_preflight
-from src.remediation import run_clean_preview_cli, run_fix_safe_cli
+from src.remediation import (
+    plan_safe_fixes,
+    run_clean_preview_cli,
+    run_fix_safe_cli,
+    scan_disposable_caches,
+)
+from src.utils import is_running_as_admin
 from src.reporter import (
     atomic_write_text,
     compute_verdict,
@@ -204,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
 def format_dry_run(data_dir: Path) -> str:
     targets = get_allowlisted_culprit_targets()
     lines = [
-        "# win-sentinel — Dry Run Plan (v1.1)",
+        "# win-sentinel — Dry Run Plan (v1.3)",
         "",
         f"## Planned Collectors ({len(PLANNED_COLLECTORS)})",
         *[f"- `{name}` (read-only)" for name in PLANNED_COLLECTORS],
@@ -213,7 +220,7 @@ def format_dry_run(data_dir: Path) -> str:
         f"- Volume warning thresholds: `< {MIN_FREE_GB:.1f} GB` OR `< {MIN_FREE_PERCENT:.1f}%` free",
         f"- Volume critical thresholds: `< {CRITICAL_FREE_GB:.1f} GB` OR `< {CRITICAL_FREE_PERCENT:.1f}%` free",
         f"- PowerShell timeout: `{PS_TIMEOUT_SEC}s` | max output: `{PS_MAX_OUTPUT_BYTES:,}` bytes",
-        f"- Rolling snapshot history: `{MAX_HISTORY_RUNS}` runs | alert cooldown: `7` days",
+        f"- Rolling retention: `{MAX_HISTORY_RUNS}` history snapshots, `{MAX_REPORT_FILES}` report pairs | alert/drift cooldown: `7` days",
         f"- Battery deferral guard (`--run`): defers if unplugged and `< {MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:.0f}%` (override with `--force`)",
         f"- Bounded culprit scan caps: depth `{MAX_SCAN_DEPTH}`, max files `{MAX_SCAN_FILES:,}` (symlinks/junctions skipped)",
         "",
@@ -228,7 +235,8 @@ def format_dry_run(data_dir: Path) -> str:
         [
             "",
             "## Write Boundaries",
-            "- Inspected Windows state (registry, volumes, partitions, event logs, services, tasks, files): **strictly read-only**",
+            "- Read-only diagnostics (`--dry-run`, `--portable-audit`, `--why-slow`, `--preflight`): **zero system modifications**",
+            "- Opt-in reversible utilities (`--fix-safe`, `--clean-preview`): default-No confirmation prompt (use `--dry-run` to preview only)",
             f"- Sentinel-owned write directory: `{data_dir}`",
             "- `--dry-run` writes: **none** (zero queries executed, zero files created)",
             "- `--portable-audit` writes: **none** (`baseline.json` and `state.json` never created or modified)",
@@ -241,10 +249,7 @@ def format_dry_run(data_dir: Path) -> str:
 
 
 def _is_running_as_admin() -> bool:
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
+    return is_running_as_admin()
 
 
 def _build_snapshot(mode: str, results: list[CheckResult]) -> dict[str, Any]:
@@ -309,6 +314,96 @@ def _format_run_terminal_summary(
     return "\n".join(lines)
 
 
+def _format_init_terminal_summary(
+    snapshot: dict[str, Any],
+    analysis: Any,
+    baseline_path: Path,
+    prev_path: Path | None,
+    has_critical: bool,
+) -> str:
+    verdict_label, _cls, _summary = compute_verdict(snapshot, analysis)
+    local_time = format_local_short_timestamp(snapshot.get("collected_at"))
+    cov = analysis.coverage
+    lines = [
+        f"win-sentinel --init | Verdict: {verdict_label} | {local_time}",
+        f"Health Assessment: {analysis.health.status} | Stability Assessment: {analysis.stability.status} | Coverage: {cov.collectors_completed}/{cov.collectors_total} collectors, {cov.metrics_available}/{cov.metrics_total} metrics",
+        f"Baseline saved: {baseline_path}",
+    ]
+    if prev_path is not None:
+        lines.append(f"Previous baseline preserved: {prev_path}")
+    if has_critical:
+        lines.append(
+            "WARNING: Critical alert(s) or health issue(s) detected in this snapshot. "
+            "Review them before treating this baseline as a known-good reference."
+        )
+    return "\n".join(lines)
+
+
+def _prune_old_reports(reports_dir: Path, max_keep: int = MAX_REPORT_FILES) -> int:
+    """Prune oldest generated Markdown/HTML report pairs beyond max_keep; return files deleted."""
+    if not reports_dir.exists():
+        return 0
+    keep = max(1, int(max_keep))
+    groups: dict[str, list[Path]] = {}
+    for entry in reports_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in (".md", ".html"):
+            continue
+        if not (entry.name.startswith("sentinel_report_") or entry.name.startswith("report_")):
+            continue
+        groups.setdefault(entry.stem, []).append(entry)
+
+    if len(groups) <= keep:
+        return 0
+
+    def _group_sort_key(item: tuple[str, list[Path]]) -> tuple[float, str]:
+        stem, files = item
+        newest_mtime = 0.0
+        for f in files:
+            try:
+                newest_mtime = max(newest_mtime, f.stat().st_mtime)
+            except OSError:
+                continue
+        return (newest_mtime, stem)
+
+    ordered = sorted(groups.items(), key=_group_sort_key)
+    stale_groups = ordered[: len(ordered) - keep]
+    removed = 0
+    for _stem, files in stale_groups:
+        for f in files:
+            try:
+                f.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject unsafe or incompatible CLI flag combinations before executing any mode."""
+    if args.dry_run and any(
+        (
+            args.portable_audit,
+            args.init,
+            args.run,
+            args.bundle,
+            args.why_slow,
+            args.preflight,
+        )
+    ):
+        parser.error("--dry-run can only be used standalone or with --fix-safe / --clean-preview")
+
+    if args.out is not None and not args.bundle:
+        parser.error("--out is only valid with --bundle")
+
+    if (args.force or args.open_report or args.notify) and not args.run:
+        parser.error("--force, --open, and --notify are only valid with --run")
+
+    if args.output_json and (args.fix_safe or args.clean_preview) and not args.dry_run:
+        parser.error("--json with --fix-safe or --clean-preview requires --dry-run (non-interactive preview)")
+
+
 def _load_history_payloads(
     data_dir: Path,
     *,
@@ -361,6 +456,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.preflight,
         )
     )
+    _validate_cli_args(parser, args)
+
     if not has_mode:
         if args.dry_run:
             print(format_dry_run(data_dir))
@@ -369,19 +466,85 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.why_slow:
         diag = collect_why_slow()
-        print(format_why_slow_report(diag))
+        if args.output_json:
+            print(json.dumps(diag, indent=2))
+        else:
+            print(format_why_slow_report(diag))
         return 0
 
     if args.fix_safe:
+        if args.output_json:
+            baseline, recovery = load_baseline(data_dir=data_dir, read_only=True)
+            if baseline is None:
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "baseline_found": False,
+                            "recovery": recovery,
+                            "actions": [],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            actions = plan_safe_fixes(baseline)
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "baseline_found": True,
+                        "actions": [asdict(a) for a in actions],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
         return run_fix_safe_cli(data_dir=data_dir, dry_run=args.dry_run)
 
     if args.clean_preview:
+        if args.output_json:
+            scan_results = scan_disposable_caches()
+            payload = {
+                "dry_run": True,
+                "total_bytes": sum(r.reclaimable_bytes for r in scan_results),
+                "total_files": sum(len(r.candidates) for r in scan_results),
+                "targets": [
+                    {
+                        "key": r.key,
+                        "label": r.label,
+                        "roots": [str(p) for p in r.roots],
+                        "file_count": len(r.candidates),
+                        "reclaimable_bytes": r.reclaimable_bytes,
+                        "skipped_recent": r.skipped_recent,
+                        "skipped_reparse": r.skipped_reparse,
+                        "skipped_forbidden": r.skipped_forbidden,
+                        "skipped_access_denied": r.skipped_access_denied,
+                        "hit_depth_cap": r.hit_depth_cap,
+                        "hit_file_cap": r.hit_file_cap,
+                    }
+                    for r in scan_results
+                ],
+            }
+            print(json.dumps(payload, indent=2))
+            return 0
         return run_clean_preview_cli(dry_run=args.dry_run)
 
     if args.preflight:
         preflight_report = run_preflight()
-        print(format_preflight_report(preflight_report))
-        return 0
+        if args.output_json:
+            print(
+                json.dumps(
+                    {
+                        "verdict": preflight_report.verdict,
+                        "checks": [asdict(c) for c in preflight_report.checks],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(format_preflight_report(preflight_report))
+        return 1 if preflight_report.verdict == "FIX THIS FIRST" else 0
 
     if args.portable_audit:
         results = run_collectors()
@@ -403,27 +566,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = run_collectors()
         snapshot = _build_snapshot("init", results)
         analysis = analyze_snapshot(snapshot)
-        notes: list[str] = []
-        has_critical = any(
-            alert.severity == AlertSeverity.CRITICAL
-            for result in results
-            for alert in result.alerts
-        )
-        if has_critical:
-            notes.append(
-                "WARNING: Critical alert(s) detected in this snapshot. "
-                "Review them before treating this baseline as a known-good reference."
+        has_critical = (
+            analysis.health.status == "critical"
+            or analysis.stability.status == "unstable"
+            or any(
+                str(a.get("severity") or "").lower() == "critical"
+                for a in analysis.active_alerts
             )
+            or any(
+                alert.severity == AlertSeverity.CRITICAL
+                for result in results
+                for alert in result.alerts
+            )
+        )
 
         baseline_path, prev_path = save_baseline(snapshot, data_dir=data_dir)
-        notes.append(f"Baseline saved to `{baseline_path}`.")
-        if prev_path is not None:
-            notes.append(f"Previous baseline preserved at `{prev_path}`.")
 
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
-            print(render_markdown_report(snapshot, notes=notes, analysis=analysis))
+            print(
+                _format_init_terminal_summary(
+                    snapshot,
+                    analysis,
+                    baseline_path,
+                    prev_path,
+                    has_critical,
+                )
+            )
         return 0
 
     if args.run:
@@ -464,7 +634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         html_report = render_html_report(snapshot, notes=notes, analysis=analysis)
         md_path = atomic_write_text(md_target, md_report + "\n")
         html_path = atomic_write_text(html_target, html_report)
-        notes.append(f"Local reports written to `{md_path.name}` and `{html_path.name}`.")
+        _prune_old_reports(reports_dir, max_keep=MAX_REPORT_FILES)
 
         updated_state = dict(analysis.updated_state)
         updated_state["last_run_at"] = snapshot["collected_at"]
@@ -505,8 +675,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         stamp = _utc_filename_stamp()
         out_path = args.out if args.out is not None else (data_dir / "bundles" / f"win_sentinel_bundle_{stamp}.zip")
         exported = export_redacted_bundle(snapshot, analysis, out_path)
-        print(f"Redacted diagnostic bundle written to: {exported}")
-        print(source_note)
+        if args.output_json:
+            print(json.dumps({"bundle_path": str(exported), "source": source_note}, indent=2))
+        else:
+            print(f"Redacted diagnostic bundle written to: {exported}")
+            print(source_note)
         return 0
 
     return 2

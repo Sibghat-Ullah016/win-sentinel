@@ -92,32 +92,38 @@ class TestVolumeThresholds:
 
 
 class TestPartitionStyleAndEfi:
-    def test_gpt_with_unmounted_efi_never_mounts_and_marks_unavailable(self) -> None:
-        disk_payload = [
-            {
-                "Number": 0,
-                "FriendlyName": "NVMe SSD",
-                "PartitionStyle": "GPT",
-                "IsBoot": True,
-                "IsSystem": True,
-            }
-        ]
-        efi_payload = [
-            {
-                "DiskNumber": 0,
-                "PartitionNumber": 1,
-                "Size": 260 * 1024 * 1024,
-                "DriveLetter": None,
-            }
-        ]
+    def test_gpt_with_unmounted_efi_without_guid_never_mounts_and_marks_unavailable(self) -> None:
+        combined_payload = {
+            "Disks": [
+                {
+                    "Number": 0,
+                    "FriendlyName": "NVMe SSD",
+                    "PartitionStyle": "GPT",
+                    "IsBoot": True,
+                    "IsSystem": True,
+                }
+            ],
+            "EfiPartitions": [
+                {
+                    "DiskNumber": 0,
+                    "PartitionNumber": 1,
+                    "Size": 260 * 1024 * 1024,
+                    "DriveLetter": None,
+                    "AccessPaths": [],
+                }
+            ],
+            "EfiError": None,
+        }
 
         with patch(
             "src.collectors.storage_hygiene.run_powershell_json",
-            side_effect=[(disk_payload, None), (efi_payload, None)],
+            return_value=(combined_payload, None),
         ) as mock_ps:
-            metrics, errors = storage_hygiene._collect_partition_and_efi()
+            metrics, alerts, errors = storage_hygiene._collect_partition_and_efi()
 
+        assert mock_ps.call_count == 1
         assert errors == []
+        assert alerts == []
         style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
         efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
         assert style_metric.value == "GPT"
@@ -133,28 +139,114 @@ class TestPartitionStyleAndEfi:
             assert "set-partition" not in cmd
             assert "add-partitionaccesspath" not in cmd
 
+    def test_efi_low_space_emits_critical_and_warning_alerts_via_non_mounting_volume_guid(self) -> None:
+        combined_payload = {
+            "Disks": [
+                {
+                    "Number": 0,
+                    "FriendlyName": "NVMe SSD",
+                    "PartitionStyle": "GPT",
+                    "IsBoot": True,
+                    "IsSystem": True,
+                }
+            ],
+            "EfiPartitions": [
+                {
+                    "DiskNumber": 0,
+                    "PartitionNumber": 1,
+                    "Size": 100 * 1024 * 1024,
+                    "DriveLetter": None,
+                    "AccessPaths": [r"\\?\Volume{11111111-2222-3333-4444-555555555555}\\"],
+                }
+            ],
+            "EfiError": None,
+        }
+
+        # 1. Critically low EFI (12.1 MB < 15 MB) -> CRITICAL metric + CRITICAL alert in single PS call
+        with (
+            patch(
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_payload, None),
+            ) as mock_ps,
+            patch(
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
+                return_value=(int(12.1 * 1024 * 1024), 0),
+            ),
+        ):
+            metric, alert, err = storage_hygiene.collect_efi_free_mb()
+
+        assert mock_ps.call_count == 1
+        assert err is None
+        assert metric.name == "storage.efi_partition.free_mb"
+        assert metric.value == 12.1
+        assert metric.status == MetricStatus.CRITICAL
+        assert alert is not None
+        assert alert.alert_id == "storage.efi_low_space"
+        assert alert.severity == AlertSeverity.CRITICAL
+
+        # 2. Warning EFI (22.0 MB < 35 MB) -> WARNING metric + WARNING alert
+        with (
+            patch(
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_payload, None),
+            ),
+            patch(
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
+                return_value=(22 * 1024 * 1024, 0),
+            ),
+        ):
+            warn_metric, warn_alert, warn_err = storage_hygiene.collect_efi_free_mb()
+
+        assert warn_err is None
+        assert warn_metric.status == MetricStatus.WARNING
+        assert warn_alert is not None
+        assert warn_alert.severity == AlertSeverity.WARNING
+
+        # 3. Win32 error 5 -> PERMISSION_DENIED without alert
+        with (
+            patch(
+                "src.collectors.storage_hygiene.run_powershell_json",
+                return_value=(combined_payload, None),
+            ),
+            patch(
+                "src.collectors.storage_hygiene._get_volume_free_bytes",
+                return_value=(None, 5),
+            ),
+        ):
+            denied_metric, denied_alert, _ = storage_hygiene.collect_efi_free_mb()
+
+        assert denied_metric.value is None
+        assert denied_metric.status == MetricStatus.PERMISSION_DENIED
+        assert denied_alert is None
+
     def test_mbr_marks_efi_unsupported(self) -> None:
-        disk_payload = [
-            {
-                "Number": 0,
-                "FriendlyName": "Legacy HDD",
-                "PartitionStyle": "MBR",
-                "IsBoot": True,
-                "IsSystem": True,
-            }
-        ]
+        combined_payload = {
+            "Disks": [
+                {
+                    "Number": 0,
+                    "FriendlyName": "Legacy HDD",
+                    "PartitionStyle": "MBR",
+                    "IsBoot": True,
+                    "IsSystem": True,
+                }
+            ],
+            "EfiPartitions": [],
+            "EfiError": None,
+        }
 
         with patch(
             "src.collectors.storage_hygiene.run_powershell_json",
-            return_value=(disk_payload, None),
+            return_value=(combined_payload, None),
         ):
-            metrics, errors = storage_hygiene._collect_partition_and_efi()
+            metrics, alerts, errors = storage_hygiene._collect_partition_and_efi()
 
         assert errors == []
+        assert alerts == []
         style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
         efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
         assert style_metric.value == "MBR"
         assert efi_metric.status == MetricStatus.UNSUPPORTED
+        assert "not_applicable" in efi_metric.reason.lower()
 
     def test_cim_resource_unavailable_maps_to_permission_denied(self) -> None:
         cim_error = (
@@ -165,9 +257,10 @@ class TestPartitionStyleAndEfi:
             "src.collectors.storage_hygiene.run_powershell_json",
             return_value=(None, cim_error),
         ):
-            metrics, errors = storage_hygiene._collect_partition_and_efi()
+            metrics, alerts, errors = storage_hygiene._collect_partition_and_efi()
 
         assert len(errors) == 1
+        assert alerts == []
         style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
         efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
         assert style_metric.status == MetricStatus.PERMISSION_DENIED
@@ -384,10 +477,123 @@ class TestBoundedCulpritScan:
             "src.collectors.storage_hygiene.run_powershell_json",
             return_value=(None, "exit_code_1:Unable to set proper privileges. Access was denied."),
         ):
-            metrics, _errors = storage_hygiene._collect_partition_and_efi()
+            metrics, _alerts, _errors = storage_hygiene._collect_partition_and_efi()
 
         style = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
         assert style.status == MetricStatus.PERMISSION_DENIED
+
+    def test_inaccessible_or_symlink_culprit_root_reports_permission_denied_or_unavailable_not_zero(
+        self, tmp_path: Path
+    ) -> None:
+        import stat
+
+        denied_root = tmp_path / "denied_downloads"
+        denied_root.mkdir()
+        reparse_root = tmp_path / "reparse_temp"
+        reparse_root.mkdir()
+
+        real_lstat = os.lstat
+
+        def fake_lstat(path: os.PathLike[str] | str):
+            p = Path(path)
+            if p == denied_root:
+                raise PermissionError("Access denied")
+            st = real_lstat(path)
+            if p == reparse_root:
+                mock_st = MagicMock(wraps=st)
+                mock_st.st_mode = st.st_mode
+                mock_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                return mock_st
+            return st
+
+        targets = [
+            CulpritTarget(key="downloads", label="Downloads", paths=(denied_root,)),
+            CulpritTarget(key="temp", label="Temp", paths=(reparse_root,)),
+        ]
+        with patch("src.collectors.storage_hygiene.os.lstat", side_effect=fake_lstat):
+            metrics = storage_hygiene._collect_culprit_targets(targets)
+
+        by_name = {m.name: m for m in metrics}
+        assert by_name["storage.culprit.downloads.size_gb"].value is None
+        assert by_name["storage.culprit.downloads.size_gb"].status == MetricStatus.PERMISSION_DENIED
+        assert by_name["storage.culprit.temp.size_gb"].value is None
+        assert by_name["storage.culprit.temp.size_gb"].status == MetricStatus.UNAVAILABLE
+
+    def test_windows_old_handles_symlink_and_permission_error_via_lstat(self) -> None:
+        import stat
+
+        # 1. PermissionError on lstat must NOT crash or call Path.exists()
+        with (
+            patch("src.collectors.storage_hygiene.os.lstat", side_effect=PermissionError("denied")),
+            patch.object(Path, "exists", side_effect=AssertionError("must use lstat, not exists")),
+        ):
+            metrics, alerts = storage_hygiene._collect_windows_old(system_drive="C:")
+
+        by_name = {m.name: m for m in metrics}
+        assert by_name["storage.windows_old.present"].status == MetricStatus.PERMISSION_DENIED
+        assert by_name["storage.windows_old.size_gb"].value is None
+        assert by_name["storage.windows_old.size_gb"].status == MetricStatus.PERMISSION_DENIED
+        assert alerts == []
+
+        # 2. Reparse point / symlink at C:\Windows.old must be skipped safely
+        mock_st = MagicMock()
+        mock_st.st_mode = stat.S_IFDIR
+        mock_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        with (
+            patch("src.collectors.storage_hygiene.os.lstat", return_value=mock_st),
+            patch("src.collectors.storage_hygiene._has_reparse_ancestor", return_value=False),
+            patch.object(Path, "exists", side_effect=AssertionError("must use lstat, not exists")),
+        ):
+            rep_metrics, rep_alerts = storage_hygiene._collect_windows_old(system_drive="C:")
+
+        rep_by_name = {m.name: m for m in rep_metrics}
+        assert rep_by_name["storage.windows_old.size_gb"].value is None
+        assert rep_by_name["storage.windows_old.size_gb"].status == MetricStatus.UNAVAILABLE
+        assert rep_alerts == []
+
+    def test_pip_and_npm_depth_5_caches_and_targeted_packages_localstate_are_measured(
+        self, tmp_path: Path
+    ) -> None:
+        # Depth 5 pip http-v2 cache & npm _cacache/content-v2/sha512
+        pip_leaf = tmp_path / "pip" / "Cache" / "http-v2" / "a" / "b" / "c" / "d" / "wheel.whl"
+        pip_leaf.parent.mkdir(parents=True)
+        pip_leaf.write_bytes(b"p" * (2 * 1024 * 1024))
+
+        npm_leaf = (
+            tmp_path / "npm-cache" / "_cacache" / "content-v2" / "sha512" / "aa" / "bb" / "pkg.tgz"
+        )
+        npm_leaf.parent.mkdir(parents=True)
+        npm_leaf.write_bytes(b"n" * (3 * 1024 * 1024))
+
+        # Packages: must find ext4.vhdx inside <pkg>\LocalState without walking unrelated AC/LocalCache
+        packages_dir = tmp_path / "Packages"
+        wsl_vhdx = packages_dir / "CanonicalGroupLimited.Ubuntu_123" / "LocalState" / "ext4.vhdx"
+        wsl_vhdx.parent.mkdir(parents=True)
+        wsl_vhdx.write_bytes(b"w" * (4 * 1024 * 1024))
+        unrelated = packages_dir / "SomeStoreApp_999" / "LocalCache" / "deep" / "junk.vhdx"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_bytes(b"x" * (8 * 1024 * 1024))
+
+        targets = [
+            CulpritTarget(key="pip_cache", label="pip Cache", paths=(tmp_path / "pip" / "Cache",)),
+            CulpritTarget(key="npm_cache", label="npm Cache", paths=(tmp_path / "npm-cache",)),
+            CulpritTarget(
+                key="wsl_vhdx",
+                label="WSL Virtual Disks (.vhdx)",
+                paths=(packages_dir,),
+                match_extensions=(".vhdx",),
+                note="Host .vhdx file size does not equal live virtual filesystem usage.",
+            ),
+        ]
+        metrics = storage_hygiene._collect_culprit_targets(targets)
+        by_name = {m.name: m for m in metrics}
+
+        assert by_name["storage.culprit.pip_cache.size_gb"].value > 0
+        assert "depth capped" not in by_name["storage.culprit.pip_cache.size_gb"].reason
+        assert by_name["storage.culprit.npm_cache.size_gb"].value > 0
+        assert "depth capped" not in by_name["storage.culprit.npm_cache.size_gb"].reason
+        # Only the 4 MB LocalState\ext4.vhdx (~0.004 GB) should be counted, NOT the 8 MB LocalCache file
+        assert by_name["storage.culprit.wsl_vhdx.size_gb"].value == round((4 * 1024 * 1024) / GB, 3)
 
 
 class TestCliZeroBaselineMutation:
@@ -467,3 +673,160 @@ class TestCliZeroBaselineMutation:
         metric_rows = [line for line in md.splitlines() if "`storage.system_disk.partition_style`" in line]
         assert len(metric_rows) == 1
         assert "Line one Line two \\| piped" in metric_rows[0]
+
+
+class TestCliSafetyRetentionAndJson:
+    def test_run_with_dry_run_exits_with_parser_error_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        with (
+            patch("src.main.run_collectors") as mock_collect,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main(["--run", "--dry-run", "--data-dir", str(data_dir)])
+
+        assert exc_info.value.code == 2
+        mock_collect.assert_not_called()
+        assert not data_dir.exists()
+        assert "--dry-run" in capsys.readouterr().err
+
+    def test_init_with_dry_run_exits_with_parser_error_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        with (
+            patch("src.main.run_collectors") as mock_collect,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main(["--init", "--dry-run", "--data-dir", str(data_dir)])
+
+        assert exc_info.value.code == 2
+        mock_collect.assert_not_called()
+        assert not data_dir.exists()
+        assert "--dry-run" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "bad_argv",
+        [
+            ["--portable-audit", "--dry-run"],
+            ["--bundle", "--dry-run"],
+            ["--why-slow", "--dry-run"],
+            ["--preflight", "--dry-run"],
+            ["--run", "--out", "out.zip"],
+            ["--portable-audit", "--force"],
+            ["--init", "--open"],
+            ["--init", "--notify"],
+            ["--fix-safe", "--json"],
+            ["--clean-preview", "--json"],
+        ],
+    )
+    def test_incompatible_cli_flag_combinations_rejected(
+        self, tmp_path: Path, bad_argv: list[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            main([*bad_argv, "--data-dir", str(tmp_path / "data")])
+        assert exc_info.value.code == 2
+
+    def test_report_pruning_retains_latest_max_report_pairs(self, tmp_path: Path) -> None:
+        from src.main import _prune_old_reports
+
+        reports_dir = tmp_path / "reports"
+        reports_dir.mkdir()
+        keep_unrelated = reports_dir / "notes.txt"
+        keep_unrelated.write_text("user note", encoding="utf-8")
+
+        base_ts = 1_700_000_000.0
+        # 2 legacy report_* pairs + 13 sentinel_report_* pairs = 15 pairs total
+        stems = [f"report_20261201T00000{i}Z" for i in range(2)] + [
+            f"sentinel_report_2026-12-{10 + i:02d}_10-00-AM" for i in range(13)
+        ]
+        for idx, stem in enumerate(stems):
+            ts = base_ts + idx * 60.0
+            for ext in (".md", ".html"):
+                p = reports_dir / f"{stem}{ext}"
+                p.write_text(f"report {idx}", encoding="utf-8")
+                os.utime(p, (ts, ts))
+
+        removed = _prune_old_reports(reports_dir, max_keep=12)
+
+        assert removed == 6  # 3 oldest pairs * 2 files
+        remaining_stems = {
+            p.stem for p in reports_dir.iterdir() if p.suffix in (".md", ".html")
+        }
+        assert len(remaining_stems) == 12
+        assert remaining_stems == set(stems[-12:])
+        assert keep_unrelated.exists()
+
+    def test_why_slow_preflight_bundle_and_dry_run_utilities_support_json_flag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.preflight import PreflightCheck, PreflightReport
+        from src.remediation import CacheScanResult, SafeFixAction
+
+        # 1. --why-slow --json
+        fake_diag = {"verdict": "OK", "ram_percent": 50.0, "top_ram": [], "top_cpu": []}
+        with patch("src.main.collect_why_slow", return_value=fake_diag):
+            rc = main(["--why-slow", "--json"])
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["verdict"] == "OK"
+
+        # 2. --preflight --json
+        fake_pre = PreflightReport(
+            checks=[PreflightCheck("disk_c", "C: Free Space", "PASS", "70 GB free")],
+            verdict="SAFE TO UPDATE",
+        )
+        with patch("src.main.run_preflight", return_value=fake_pre):
+            rc = main(["--preflight", "--json"])
+        assert rc == 0
+        pre_payload = json.loads(capsys.readouterr().out)
+        assert pre_payload["verdict"] == "SAFE TO UPDATE"
+        assert pre_payload["checks"][0]["key"] == "disk_c"
+
+        # 3. --fix-safe --dry-run --json
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "baseline.json").write_text('{"schema_version": 1, "collectors": []}', encoding="utf-8")
+        fake_action = SafeFixAction("power.fast_startup.enabled", "Fast Startup", True, False, True)
+        with patch("src.main.plan_safe_fixes", return_value=[fake_action]):
+            rc = main(["--fix-safe", "--dry-run", "--json", "--data-dir", str(data_dir)])
+        assert rc == 0
+        fix_payload = json.loads(capsys.readouterr().out)
+        assert fix_payload["dry_run"] is True
+        assert fix_payload["actions"][0]["metric"] == "power.fast_startup.enabled"
+
+        # 4. --clean-preview --dry-run --json
+        fake_scan = [
+            CacheScanResult(
+                key="temp",
+                label="User Temp",
+                roots=(tmp_path / "Temp",),
+                candidates=[tmp_path / "Temp" / "a.tmp"],
+                reclaimable_bytes=2048,
+            )
+        ]
+        with patch("src.main.scan_disposable_caches", return_value=fake_scan):
+            rc = main(["--clean-preview", "--dry-run", "--json"])
+        assert rc == 0
+        clean_payload = json.loads(capsys.readouterr().out)
+        assert clean_payload["dry_run"] is True
+        assert clean_payload["total_files"] == 1
+        assert clean_payload["total_bytes"] == 2048
+
+        # 5. --bundle --json
+        out_zip = tmp_path / "bundle.zip"
+        fake_res = storage_hygiene.CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            duration_ms=5,
+            requires_admin=False,
+            metrics=[],
+            alerts=[],
+            errors=[],
+        )
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            rc = main(["--bundle", "--json", "--data-dir", str(data_dir), "--out", str(out_zip)])
+        assert rc == 0
+        bundle_payload = json.loads(capsys.readouterr().out)
+        assert Path(bundle_payload["bundle_path"]) == out_zip
+        assert out_zip.exists()

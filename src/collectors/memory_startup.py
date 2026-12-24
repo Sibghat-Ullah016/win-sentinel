@@ -29,44 +29,22 @@ _BYTES_PER_GB = float(1024**3)
 _RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _WOW64_RUN_SUBKEY = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_APPROVED_RUN = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+_STARTUP_APPROVED_RUN32 = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
+_STARTUP_APPROVED_FOLDER = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
+)
 _UWP_STARTUP_SUBKEY = (
     r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
 )
 _EDGE_POLICY_SUBKEY = r"SOFTWARE\Policies\Microsoft\Edge"
 
-_MICROSOFT_TOKENS = (
-    "microsoft",
-    "windows",
-    "onedrive",
-    "msedge",
-    "microsoft edge",
-    "securityhealth",
-    "teams",
-    "copilot",
-    "system32",
-    "syswow64",
+_MICROSOFT_EXACT_RE = re.compile(
+    r"(?:\\windows\\|\\system32\\|\\syswow64\\|\bmicrosoft\b|\bonedrive\b|\bmsedge\b|\bsecurityhealth|\bcopilot\b|\bms\s+teams\b|\bmicrosoft\s+teams\b|\bwindows\s+(?:defender|security|terminal)\b)",
+    re.IGNORECASE,
 )
-_OEM_TOKENS = (
-    "intel",
-    "amd",
-    "radeon",
-    "nvidia",
-    "realtek",
-    "rtkaud",
-    "dell",
-    "hp",
-    "lenovo",
-    "asus",
-    "acer",
-    "synaptics",
-    "elan",
-    "logitech",
-    "dolby",
-    "razer",
-    "killer",
-    "qualcomm",
-    "mediatek",
-    "igfx",
+_OEM_EXACT_RE = re.compile(
+    r"(?:\bintel\b|\bamd\b|\bradeon\b|\bnvidia\b|\brealtek\b|\brtkaud|\bdell\b|\bhp\b|\blenovo\b|\basus\b|\bacer\b|\bsynaptics\b|\belan\b|\blogitech\b|\bdolby\b|\brazer\b|\bkiller\b|\bqualcomm\b|\bmediatek\b|\bigfx\b)",
+    re.IGNORECASE,
 )
 _STARTUP_FOLDER_PATH_MARKER = "\\microsoft\\windows\\start menu\\programs\\startup"
 _LNK_UTF16_PATH_RE = re.compile(r"([A-Za-z]:\\[^\x00\"*?<>|\r\n]{3,260}\.(?:exe|com|bat|cmd|ps1|vbs|msc))", re.IGNORECASE)
@@ -124,9 +102,9 @@ def categorize_startup_item(
         cleaned_cmd = command.lower().replace(_STARTUP_FOLDER_PATH_MARKER, "")
         target_text = f"{name} {cleaned_cmd}".lower()
 
-    if any(token in target_text for token in _MICROSOFT_TOKENS):
+    if _MICROSOFT_EXACT_RE.search(target_text):
         return "microsoft"
-    if any(token in target_text for token in _OEM_TOKENS):
+    if _OEM_EXACT_RE.search(target_text):
         return "hardware_oem"
 
     hint_text = f"{name} {command}".lower()
@@ -136,6 +114,25 @@ def categorize_startup_item(
     ):
         return "user_installed"
     return "unknown"
+
+
+def _read_startup_approved_disabled(hive: int, subkey: str) -> set[str]:
+    """Return lowercase startup item names disabled via Windows StartupApproved (odd first byte)."""
+    disabled: set[str] = set()
+    try:
+        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+            idx = 0
+            while True:
+                try:
+                    val_name, val_data, _val_type = winreg.EnumValue(key, idx)
+                    if isinstance(val_data, bytes) and val_data and (val_data[0] & 1) == 1:
+                        disabled.add(str(val_name).strip().lower())
+                    idx += 1
+                except OSError:
+                    break
+    except OSError:
+        return set()
+    return disabled
 
 
 def _read_run_key(hive: int, subkey: str) -> tuple[list[tuple[str, str]], MetricStatus, str]:
@@ -364,10 +361,9 @@ def _read_onedrive_startup_approved(
             raw_bytes, _ = winreg.QueryValueEx(key, "OneDrive")
             if isinstance(raw_bytes, bytes) and raw_bytes:
                 first_byte = raw_bytes[0]
-                if first_byte in (0x03, 0x07):
+                if (first_byte & 1) == 1:
                     return False, MetricStatus.HEALTHY, "Disabled via StartupApproved\\Run"
-                if first_byte in (0x02, 0x06):
-                    return True, MetricStatus.HEALTHY, "Enabled in HKCU Run and StartupApproved\\Run"
+                return True, MetricStatus.HEALTHY, "Enabled in HKCU Run and StartupApproved\\Run"
     except FileNotFoundError:
         return True, MetricStatus.HEALTHY, "Enabled in HKCU Run"
     except PermissionError:
@@ -414,7 +410,7 @@ def collect_memory_startup() -> CheckResult:
             alerts.append(
                 Alert(
                     alert_id="memory.ram_pressure",
-                    category=AlertCategory.HEALTH,
+                    category=AlertCategory.STABILITY,
                     severity=AlertSeverity.CRITICAL if ram_status == MetricStatus.CRITICAL else AlertSeverity.WARNING,
                     summary=f"Memory pressure observed ({ram_used_pct:.1f}% used, {ram_avail_gb:.2f} GB available)",
                     evidence=f"psutil.virtual_memory(): total={ram_total_gb} GB, available={ram_avail_gb} GB",
@@ -452,6 +448,20 @@ def collect_memory_startup() -> CheckResult:
                 Metric("memory.pagefile.used_percent", pf_used_pct, "%", pf_status, "psutil", pf_reason),
             ]
         )
+        if pf_status in (MetricStatus.WARNING, MetricStatus.CRITICAL):
+            alerts.append(
+                Alert(
+                    alert_id="memory.pagefile_pressure",
+                    category=AlertCategory.STABILITY,
+                    severity=AlertSeverity.CRITICAL if pf_status == MetricStatus.CRITICAL else AlertSeverity.WARNING,
+                    summary=f"High pagefile utilization observed ({pf_used_pct:.1f}% of {pf_total_gb:.2f} GB)",
+                    evidence=f"psutil.swap_memory(): total={pf_total_gb} GB, used_percent={pf_used_pct}%",
+                    confidence="high",
+                    fix_hint="Run `--why-slow` or open Task Manager (Ctrl+Shift+Esc) to identify memory-heavy apps driving swap usage.",
+                    blast_radius=BlastRadius.SAFE,
+                    dedup_key="memory.pagefile_pressure",
+                )
+            )
     except (OSError, RuntimeError) as exc:
         errors.append(f"psutil.swap_memory failed: {exc}")
         metrics.extend(
@@ -465,9 +475,20 @@ def collect_memory_startup() -> CheckResult:
     category_counts: Counter[str] = Counter()
     user_installed_names: set[str] = set()
 
-    hkcu_items, hkcu_status, hkcu_reason = _read_run_key(winreg.HKEY_CURRENT_USER, _RUN_SUBKEY)
-    hklm_items, hklm_status, hklm_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _RUN_SUBKEY)
-    wow_items, wow_status, wow_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _WOW64_RUN_SUBKEY)
+    hkcu_items_raw, hkcu_status, hkcu_reason = _read_run_key(winreg.HKEY_CURRENT_USER, _RUN_SUBKEY)
+    hklm_items_raw, hklm_status, hklm_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _RUN_SUBKEY)
+    wow_items_raw, wow_status, wow_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _WOW64_RUN_SUBKEY)
+
+    hkcu_disabled = _read_startup_approved_disabled(winreg.HKEY_CURRENT_USER, _STARTUP_APPROVED_RUN)
+    hklm_disabled = _read_startup_approved_disabled(winreg.HKEY_LOCAL_MACHINE, _STARTUP_APPROVED_RUN)
+    wow_disabled = _read_startup_approved_disabled(winreg.HKEY_LOCAL_MACHINE, _STARTUP_APPROVED_RUN32)
+    folder_disabled = _read_startup_approved_disabled(winreg.HKEY_CURRENT_USER, _STARTUP_APPROVED_FOLDER) | _read_startup_approved_disabled(
+        winreg.HKEY_LOCAL_MACHINE, _STARTUP_APPROVED_FOLDER
+    )
+
+    hkcu_items = [(n, c) for n, c in hkcu_items_raw if n.strip().lower() not in hkcu_disabled]
+    hklm_items = [(n, c) for n, c in hklm_items_raw if n.strip().lower() not in hklm_disabled]
+    wow_items = [(n, c) for n, c in wow_items_raw if n.strip().lower() not in wow_disabled]
 
     appdata = os.environ.get("APPDATA")
     progdata = os.environ.get("ProgramData") or os.environ.get("PROGRAMDATA")
@@ -481,8 +502,10 @@ def collect_memory_startup() -> CheckResult:
         if progdata
         else None
     )
-    user_folder_items, user_folder_status, user_folder_reason = _read_startup_folder(user_startup_dir)
-    common_folder_items, common_folder_status, common_folder_reason = _read_startup_folder(common_startup_dir)
+    user_folder_raw, user_folder_status, user_folder_reason = _read_startup_folder(user_startup_dir)
+    common_folder_raw, common_folder_status, common_folder_reason = _read_startup_folder(common_startup_dir)
+    user_folder_items = [(n, c) for n, c in user_folder_raw if n.strip().lower() not in folder_disabled]
+    common_folder_items = [(n, c) for n, c in common_folder_raw if n.strip().lower() not in folder_disabled]
 
     for source_name, items in (
         ("hkcu_run", hkcu_items),
@@ -500,7 +523,12 @@ def collect_memory_startup() -> CheckResult:
     logon_cmd = (
         "Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' -and "
         "($_.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }) } "
-        "| Select-Object TaskName, TaskPath, Author, State | ConvertTo-Json -Compress"
+        "| ForEach-Object { "
+        "$exec = ''; "
+        "if ($_.Actions) { $a = $_.Actions | Where-Object { $_.Execute } | Select-Object -First 1; "
+        "if ($a) { $exec = [string]$a.Execute } }; "
+        "[PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; Author=$_.Author; State=$_.State.ToString(); Execute=$exec } "
+        "} | ConvertTo-Json -Compress"
     )
     logon_data, logon_err = run_powershell_json(logon_cmd, expect_list=True)
     if logon_err is not None:
@@ -520,7 +548,9 @@ def collect_memory_startup() -> CheckResult:
         for task in logon_list:
             t_name = str(task.get("TaskName") or "")
             t_author = str(task.get("Author") or task.get("TaskPath") or "")
-            cat = categorize_startup_item(t_name, t_author, "logon_tasks")
+            t_exec = str(task.get("Execute") or "")
+            combined_meta = f"{t_author} {t_exec}".strip()
+            cat = categorize_startup_item(t_name, combined_meta, "logon_tasks")
             category_counts[cat] += 1
             if cat == "user_installed" and t_name.strip():
                 user_installed_names.add(f"Task:{t_name.strip()}")
@@ -630,7 +660,7 @@ def collect_memory_startup() -> CheckResult:
     metrics.extend(_collect_edge_settings())
 
     # 4. OneDrive auto-start
-    od_val, od_status, od_reason = _read_onedrive_startup_approved(hkcu_items, hkcu_status)
+    od_val, od_status, od_reason = _read_onedrive_startup_approved(hkcu_items_raw, hkcu_status)
     metrics.append(
         Metric(
             "startup.onedrive.autostart",

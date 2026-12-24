@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import psutil
 
-from src.collectors.hardware_smart import _collect_efi_free_mb
+from src.collectors.storage_hygiene import collect_efi_free_mb
 from src.collectors.os_servicing import (
     _CBS_REBOOT_KEY,
     _WU_REBOOT_KEY,
@@ -13,7 +13,13 @@ from src.collectors.os_servicing import (
 )
 from src.collectors.security_tasks import _collect_defender
 from src.config import MIN_FREE_GB, get_system_drive
-from src.models import MetricStatus
+from src.models import Metric, MetricStatus
+
+
+def _collect_efi_free_mb() -> tuple[Metric, str | None]:
+    """Thin adapter delegating to canonical storage_hygiene.collect_efi_free_mb()."""
+    metric, _alert, err = collect_efi_free_mb()
+    return metric, err
 
 _BYTES_PER_GB = float(1024**3)
 MIN_EFI_FREE_MB: float = 20.0
@@ -105,23 +111,65 @@ def run_preflight() -> PreflightReport:
             )
         )
 
-    # 3. No stuck pending reboot
-    cbs_val, _cbs_st, _ = _check_reg_key_exists(_CBS_REBOOT_KEY)
-    wu_val, _wu_st, _ = _check_reg_key_exists(_WU_REBOOT_KEY)
-    pfr_val, _pfr_st, _ = _check_pending_file_rename()
-    active_flags = [
+    # 3. No stuck OS servicing pending reboot (inspect registry check statuses; never silent PASS)
+    cbs_val, cbs_st, _ = _check_reg_key_exists(_CBS_REBOOT_KEY)
+    wu_val, wu_st, _ = _check_reg_key_exists(_WU_REBOOT_KEY)
+    pfr_val, pfr_st, _ = _check_pending_file_rename()
+
+    os_reboot_flags = [
         label
-        for label, flag in (("CBS", cbs_val), ("WindowsUpdate", wu_val), ("PendingFileRename", pfr_val))
+        for label, flag in (("CBS", cbs_val), ("WindowsUpdate", wu_val))
         if flag is True
     ]
-    if active_flags:
+    reboot_statuses = (
+        ("CBS", cbs_st),
+        ("WindowsUpdate", wu_st),
+        ("PendingFileRename", pfr_st),
+    )
+    denied_checks = [label for label, st in reboot_statuses if st == MetricStatus.PERMISSION_DENIED]
+    unavail_checks = [
+        label
+        for label, st in reboot_statuses
+        if st in (MetricStatus.UNAVAILABLE, MetricStatus.ERROR)
+    ]
+
+    if os_reboot_flags:
         checks.append(
             PreflightCheck(
                 "pending_reboot",
                 "Pending Reboot State",
                 "WARN",
-                f"Pending reboot indicator(s) active: {', '.join(active_flags)}",
+                f"OS servicing pending reboot indicator(s) active: {', '.join(os_reboot_flags)}",
                 "Perform a normal Restart before starting a major Windows Update.",
+            )
+        )
+    elif denied_checks:
+        checks.append(
+            PreflightCheck(
+                "pending_reboot",
+                "Pending Reboot State",
+                "ADMIN",
+                f"Registry access denied checking pending reboot ({', '.join(denied_checks)})",
+                "Re-run `--preflight` in an elevated terminal to verify pending reboot registry keys.",
+            )
+        )
+    elif unavail_checks:
+        checks.append(
+            PreflightCheck(
+                "pending_reboot",
+                "Pending Reboot State",
+                "WARN",
+                f"Unable to verify pending reboot registry state ({', '.join(unavail_checks)})",
+                "Perform a normal Restart before major Windows Updates if you recently installed updates.",
+            )
+        )
+    elif pfr_val is True:
+        checks.append(
+            PreflightCheck(
+                "pending_reboot",
+                "Pending Reboot State",
+                "PASS",
+                "No OS servicing reboot pending (benign app PendingFileRenameOperations present)",
             )
         )
     else:
@@ -191,18 +239,23 @@ def run_preflight() -> PreflightReport:
             )
         )
 
-    verdict = "FIX THIS FIRST" if any(c.status == "FAIL" for c in checks) else "SAFE TO UPDATE"
+    if any(c.status == "FAIL" for c in checks):
+        verdict = "FIX THIS FIRST"
+    elif any(c.status in ("WARN", "ADMIN") for c in checks):
+        verdict = "PROCEED WITH CAUTION"
+    else:
+        verdict = "SAFE TO UPDATE"
     return PreflightReport(checks=checks, verdict=verdict)
 
 
 def format_preflight_report(report: PreflightReport) -> str:
-    """Render a clean 5-row pre-flight status table with bold verdict and next steps."""
+    """Render a clean 5-row pre-flight status table with 3-tier verdict and next steps."""
     lines = ["Windows Update Pre-Flight Safety Check", "-" * 64]
     for check in report.checks:
         badge = f"[{check.status}]"
         lines.append(f"{badge:<7} {check.name:<30} | {check.detail}")
     lines.append("-" * 64)
-    lines.append(f"VERDICT: **{report.verdict}**")
+    lines.append(f"VERDICT: {report.verdict}")
 
     steps = [f"  - {c.name}: {c.next_step}" for c in report.checks if c.next_step]
     if steps:

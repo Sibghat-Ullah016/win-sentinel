@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import winreg
 from datetime import datetime, timezone
@@ -21,6 +22,30 @@ from src.models import (
 _CBS_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
 _WU_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
 _SESSION_MANAGER_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager"
+_KB_RE = re.compile(r"\b(KB\d{6,8})\b", re.IGNORECASE)
+_DEFENDER_DEF_MARKERS = (
+    "security intelligence update",
+    "definition update for microsoft defender",
+    "definition update for windows defender",
+    "kb2267602",
+)
+
+
+def _is_defender_definition_update(title: str) -> bool:
+    lowered = title.strip().lower()
+    if not lowered:
+        return False
+    return any(marker in lowered for marker in _DEFENDER_DEF_MARKERS)
+
+
+def _extract_update_key(title: str) -> str:
+    cleaned = " ".join(title.strip().split())
+    if not cleaned:
+        return ""
+    kb_match = _KB_RE.search(cleaned)
+    if kb_match:
+        return kb_match.group(1).upper()
+    return cleaned.lower()
 
 
 def _check_reg_key_exists(subkey: str) -> tuple[bool | None, MetricStatus, str]:
@@ -93,7 +118,10 @@ def _query_windows_update_events() -> tuple[list[dict[str, Any]] | None, str | N
         "throw } }; "
         "if ($all.Count -eq 0) { '[]' } else { "
         "$all | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { "
-        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
+        "$title = ''; "
+        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { "
+        "$title = [string]$_.Properties[0].Value }; "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); Title=$title } "
         "} | ConvertTo-Json -Compress }"
     )
     return run_powershell_json(cmd, expect_list=True)
@@ -104,7 +132,8 @@ def _query_structured_events(log_name: str, provider: str, extra_filter: str) ->
         "$start = (Get-Date).AddDays(-7); "
         f"$filter = @{{ LogName='{log_name}'; ProviderName='{provider}'; {extra_filter} StartTime=$start }}; "
         "try { "
-        "@(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop) | ForEach-Object { "
+        "@(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop) "
+        "| Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { "
         "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
         "} | ConvertTo-Json -Compress "
         "} catch { "
@@ -152,11 +181,25 @@ def collect_os_servicing() -> CheckResult:
     known_flags = [v for v in (cbs_val, wu_val, pfr_val) if isinstance(v, bool)]
     if known_flags:
         indicator_count = sum(1 for v in known_flags if v)
-        ind_status = MetricStatus.WARNING if indicator_count > 0 else MetricStatus.HEALTHY
-        ind_reason = (
-            f"{indicator_count} of {len(known_flags)} checked pending-reboot indicators active "
-            "(advisory signal only, not absolute proof)"
-        )
+        os_servicing_pending = (cbs_val is True) or (wu_val is True)
+        if os_servicing_pending:
+            ind_status = MetricStatus.WARNING
+            ind_reason = (
+                f"{indicator_count} of {len(known_flags)} checked pending-reboot indicators active "
+                "(advisory signal only, not absolute proof)"
+            )
+        elif pfr_val is True:
+            ind_status = MetricStatus.HEALTHY
+            ind_reason = (
+                "Only PendingFileRenameOperations active (routine app cleanup; no CBS/Windows Update reboot required "
+                "— advisory signal only, not absolute proof)"
+            )
+        else:
+            ind_status = MetricStatus.HEALTHY
+            ind_reason = (
+                f"0 of {len(known_flags)} checked pending-reboot indicators active "
+                "(advisory signal only, not absolute proof)"
+            )
         metrics.append(
             Metric(
                 "servicing.pending_reboot.indicator_count",
@@ -167,7 +210,7 @@ def collect_os_servicing() -> CheckResult:
                 ind_reason,
             )
         )
-        if indicator_count > 0:
+        if os_servicing_pending:
             alerts.append(
                 Alert(
                     alert_id="servicing.pending_reboot_indicators",
@@ -222,31 +265,53 @@ def collect_os_servicing() -> CheckResult:
         wu_failures = [e for e in all_wu if isinstance(e, dict) and e.get("Id") in (20, 25)]
         wu_successes = [e for e in all_wu if isinstance(e, dict) and e.get("Id") == 19]
 
-        fail_ts_pairs = [
-            (dt, raw)
-            for e in wu_failures
-            for dt, raw in (_parse_event_utc(e.get("TimeUtc")),)
-            if dt is not None
-        ]
-        succ_ts_pairs = [
-            (dt, raw)
-            for e in wu_successes
-            for dt, raw in (_parse_event_utc(e.get("TimeUtc")),)
-            if dt is not None
-        ]
-        latest_fail = max(fail_ts_pairs, key=lambda pair: pair[0]) if fail_ts_pairs else None
-        latest_succ = max(succ_ts_pairs, key=lambda pair: pair[0]) if succ_ts_pairs else None
+        fail_records: list[tuple[datetime, str, str, str]] = []
+        for e in wu_failures:
+            dt, raw = _parse_event_utc(e.get("TimeUtc"))
+            if dt is not None:
+                title = str(e.get("Title") or "").strip()
+                fail_records.append((dt, raw, title, _extract_update_key(title)))
+
+        succ_records: list[tuple[datetime, str, str, str]] = []
+        for e in wu_successes:
+            dt, raw = _parse_event_utc(e.get("TimeUtc"))
+            if dt is not None:
+                title = str(e.get("Title") or "").strip()
+                succ_records.append((dt, raw, title, _extract_update_key(title)))
+
+        latest_fail = max(fail_records, key=lambda rec: rec[0]) if fail_records else None
+        latest_succ = max(succ_records, key=lambda rec: rec[0]) if succ_records else None
 
         wu_count = len(wu_failures)
+
+        def _failure_is_resolved(fail_rec: tuple[datetime, str, str, str]) -> bool:
+            f_dt, _f_raw, f_title, f_key = fail_rec
+            f_is_def = _is_defender_definition_update(f_title)
+            for s_dt, _s_raw, s_title, s_key in succ_records:
+                if s_dt <= f_dt:
+                    continue
+                s_is_def = _is_defender_definition_update(s_title)
+                # Routine Defender Security Intelligence definition updates never resolve non-Defender OS failures
+                if s_is_def and not f_is_def:
+                    continue
+                if f_key and s_key:
+                    if f_key == s_key:
+                        return True
+                    continue
+                # Fallback when titles are absent (e.g., minimal event payloads)
+                if not f_key and not s_is_def:
+                    return True
+            return False
+
         is_resolved = (
             wu_count > 0
+            and bool(fail_records)
             and latest_fail is not None
             and latest_succ is not None
-            and latest_succ[0] > latest_fail[0]
+            and all(_failure_is_resolved(rec) for rec in fail_records)
         )
 
-        if is_resolved:
-            assert latest_fail is not None and latest_succ is not None
+        if is_resolved and latest_fail is not None and latest_succ is not None:
             metrics.append(
                 Metric(
                     "servicing.windows_update_failures.7d",

@@ -15,11 +15,12 @@ CRITICAL_FREE_PERCENT: float = 5.0
 PS_TIMEOUT_SEC: int = 15
 PS_MAX_OUTPUT_BYTES: int = 2_000_000
 
-# Rolling history retention
+# Rolling history & report retention
 MAX_HISTORY_RUNS: int = 4
+MAX_REPORT_FILES: int = 12
 
 # Bounded targeted filesystem scan caps (never full-disk)
-MAX_SCAN_DEPTH: int = 4
+MAX_SCAN_DEPTH: int = 6
 MAX_SCAN_FILES: int = 25_000
 
 # Sentinel-owned data directory (only allowed write target)

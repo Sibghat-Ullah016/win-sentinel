@@ -35,6 +35,11 @@ _AUDIO_PROVIDERS = frozenset(
     {"audiosrv", "audioendpointbuilder", "hdaudbus", "intcazaudaddservice", "rtkvhd64"}
 )
 _STORAGE_PROVIDERS = frozenset({"disk", "storahci", "stornvme"})
+_BOOT_TYPE_LABELS: dict[int, str] = {
+    0: "full_restart",
+    1: "hybrid_fast_startup",
+    2: "resume",
+}
 
 
 def _read_fast_startup() -> tuple[bool | None, MetricStatus, str]:
@@ -196,25 +201,36 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     )
     # Never pass unverified vendor provider names in FilterHashtable (Windows throws if a provider
     # such as nvlddmkm is absent on an AMD/Intel machine). Filter by System + Level 1..3 first,
-    # then match target ProviderName / Kernel-Power Id 41 in PowerShell Where-Object with a size bound.
+    # group by provider with per-provider -First 50 cap (preventing noisy audio/storage events from
+    # starving Kernel-Power 41 or WHEA), and also capture Kernel-Boot Event ID 27 boot type.
     event_cmd = (
         "$since = (Get-Date).AddDays(-7); "
         f"$targets = @({target_providers}); "
         "$filter = @{ LogName='System'; Level=@(1,2,3); StartTime=$since }; "
+        "$eventsOut = @(); "
         "try { "
         "$matched = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Where-Object { "
         "($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41) "
         "-or ($targets -contains $_.ProviderName) "
-        "} | Select-Object -First 200); "
-        "if ($matched.Count -eq 0) { '[]' } else { "
-        "$matched | Sort-Object TimeCreated -Descending | ForEach-Object { "
+        "}); "
+        "if ($matched.Count -gt 0) { "
+        "$eventsOut = @($matched | Group-Object ProviderName | ForEach-Object { "
+        "$_.Group | Sort-Object TimeCreated -Descending | Select-Object -First 50 "
+        "} | Sort-Object TimeCreated -Descending | ForEach-Object { "
         "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; Level=$_.Level; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
-        "} | ConvertTo-Json -Compress } "
+        "}) } "
         "} catch { "
-        "if ($_.FullyQualifiedErrorId -eq 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { '[]' } "
-        "else { throw } }"
+        "if ($_.FullyQualifiedErrorId -ne 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { throw } }; "
+        "$bootType = $null; "
+        "try { "
+        "$bootEv = Get-WinEvent -FilterHashtable @{ LogName='System'; Id=27 } -MaxEvents 20 -ErrorAction Stop "
+        "| Where-Object { $_.ProviderName -eq 'Microsoft-Windows-Kernel-Boot' } | Select-Object -First 1; "
+        "if ($bootEv -and $bootEv.Properties -and $bootEv.Properties.Count -gt 0 -and $null -ne $bootEv.Properties[0].Value) { "
+        "$bootType = $bootEv.Properties[0].Value } "
+        "} catch {}; "
+        "[PSCustomObject]@{ Events=$eventsOut; LastBootType=$bootType } | ConvertTo-Json -Depth 4 -Compress"
     )
-    events, err = run_powershell_json(event_cmd, expect_list=True)
+    raw_payload, err = run_powershell_json(event_cmd, expect_list=False)
     if err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -227,6 +243,7 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
             "stability.unexpected_shutdowns.7d",
             "stability.gpu_driver_resets.7d",
             "stability.audio_failures.7d",
+            "stability.storage_warnings.7d",
         ):
             metrics.append(
                 Metric(
@@ -239,6 +256,34 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
                 )
             )
         return metrics, alerts, errors
+
+    last_boot_raw: Any = None
+    if isinstance(raw_payload, dict):
+        raw_events = raw_payload.get("Events")
+        if isinstance(raw_events, dict):
+            events = [raw_events]
+        elif isinstance(raw_events, list):
+            events = [e for e in raw_events if isinstance(e, dict)]
+        else:
+            events = []
+        last_boot_raw = raw_payload.get("LastBootType")
+    elif isinstance(raw_payload, list):
+        events = [e for e in raw_payload if isinstance(e, dict)]
+    else:
+        events = []
+
+    if isinstance(last_boot_raw, (int, float)) and not isinstance(last_boot_raw, bool):
+        boot_label = _BOOT_TYPE_LABELS.get(int(last_boot_raw), f"code_{int(last_boot_raw)}")
+        metrics.append(
+            Metric(
+                "power.last_boot.type",
+                boot_label,
+                "mode",
+                MetricStatus.HEALTHY,
+                "eventlog:Kernel-Boot",
+                f"Kernel-Boot Event ID 27 boot type ({boot_label})",
+            )
+        )
 
     whea_events: list[dict[str, Any]] = []
     kp41_events: list[dict[str, Any]] = []
@@ -396,18 +441,21 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
             )
         )
 
-    if storage_events:
-        st_count = len(storage_events)
-        metrics.append(
-            Metric(
-                "stability.storage_warnings.7d",
-                st_count,
-                "events",
-                MetricStatus.WARNING,
-                "eventlog:System",
-                f"{st_count} storage driver warning/error event(s) in last 7 days (not by itself proof of SSD failure)",
-            )
+    # 5. Storage subsystem warning/error events (always emitted for consistent metric coverage)
+    st_count = len(storage_events)
+    metrics.append(
+        Metric(
+            "stability.storage_warnings.7d",
+            st_count,
+            "events",
+            MetricStatus.WARNING if st_count > 0 else MetricStatus.HEALTHY,
+            "eventlog:System",
+            f"{st_count} storage driver warning/error event(s) in last 7 days (not by itself proof of SSD failure)"
+            if st_count
+            else "",
         )
+    )
+    if st_count > 0:
         alerts.append(
             Alert(
                 alert_id="stability.storage_warnings_7d",

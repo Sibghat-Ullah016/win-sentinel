@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import base64
+import os
 import subprocess
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from src.analyzer import AnalysisReport
+from src.analyzer import AnalysisReport, SEVERITY_RANK
 from src.reporter import redact_text
+
+
+def _powershell_exe() -> str:
+    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
+    return str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
 
 
 def _as_dict(analysis: AnalysisReport | dict[str, Any]) -> dict[str, Any]:
@@ -16,7 +23,7 @@ def _as_dict(analysis: AnalysisReport | dict[str, Any]) -> dict[str, Any]:
 
 
 def should_notify(analysis: AnalysisReport | dict[str, Any]) -> bool:
-    """Return True only when an active warning/critical alert, drift, or new startup bloat exists."""
+    """Return True only when an active warning/critical alert, unsuppressed drift, or new startup bloat exists."""
     data = _as_dict(analysis)
     active = data.get("active_alerts", [])
     has_warn_or_crit = any(
@@ -24,9 +31,10 @@ def should_notify(analysis: AnalysisReport | dict[str, Any]) -> bool:
         for a in active
         if isinstance(a, dict)
     )
-    has_drift = bool(data.get("config_drift"))
+    drift_suppressed = bool(data.get("drift_suppressed_cooldown"))
+    has_unsuppressed_drift = bool(data.get("config_drift")) and not drift_suppressed
     has_bloat = bool(data.get("new_startup_items"))
-    return has_warn_or_crit or has_drift or has_bloat
+    return has_warn_or_crit or has_unsuppressed_drift or has_bloat
 
 
 def build_toast_payload(
@@ -35,22 +43,50 @@ def build_toast_payload(
 ) -> tuple[str, str, str]:
     """Build redacted, strictly XML-escaped `(title, body, toast_xml)` for Windows ToastNotificationManager."""
     data = _as_dict(analysis)
-    active = [a for a in data.get("active_alerts", []) if isinstance(a, dict)]
-    drifts = [d for d in data.get("config_drift", []) if isinstance(d, dict)]
+    raw_active = [a for a in data.get("active_alerts", []) if isinstance(a, dict)]
+    active = sorted(
+        raw_active,
+        key=lambda a: SEVERITY_RANK.get(str(a.get("severity") or "info").lower(), 0),
+        reverse=True,
+    )
+    raw_drifts = [d for d in data.get("config_drift", []) if isinstance(d, dict)]
+    drift_suppressed = bool(data.get("drift_suppressed_cooldown"))
     bloat = [str(b) for b in data.get("new_startup_items", [])]
 
-    issue_count = len(active) + len(drifts)
+    # Deduplicate new startup bloat so it is never double-counted across active_alerts and config_drift
+    has_bloat_alert = any(str(a.get("alert_id") or "") == "startup.new_bloat_added" for a in active)
+    effective_drifts = (
+        []
+        if drift_suppressed
+        else [
+            d
+            for d in raw_drifts
+            if not (has_bloat_alert and str(d.get("metric") or "") == "startup.user_installed.items")
+        ]
+    )
+
+    issue_count = len(active) + len(effective_drifts)
+    if issue_count == 0 and bloat:
+        issue_count = len(bloat)
+
     if active:
         top_summary = str(active[0].get("summary") or "Review active alerts")
     elif bloat:
         top_summary = f"New startup app(s): {', '.join(bloat[:2])}"
-    elif drifts:
-        top_summary = str(drifts[0].get("summary") or "Configuration drift detected")
+    elif effective_drifts:
+        top_summary = str(effective_drifts[0].get("summary") or "Configuration drift detected")
+    elif raw_drifts:
+        top_summary = str(raw_drifts[0].get("summary") or "Configuration drift detected")
     else:
         top_summary = "System check requires attention"
 
+    report_hint = (
+        report_name
+        if ("\\" in report_name or "/" in report_name)
+        else f"data\\reports\\{report_name}"
+    )
     raw_title = f"win-sentinel: {max(1, issue_count)} item(s) need attention"
-    raw_body = f"{top_summary} | Report: {report_name}"
+    raw_body = f"{top_summary} | Report: {report_hint}"
 
     safe_title = xml_escape(redact_text(raw_title), {'"': "&quot;", "'": "&apos;"})
     safe_body = xml_escape(redact_text(raw_body), {'"': "&quot;", "'": "&apos;"})
@@ -86,13 +122,16 @@ def send_windows_toast(
         "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast);"
     )
+    ps_exe = _powershell_exe()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        completed = subprocess.run(  # noqa: S603 — full-path Windows PowerShell with base64-encoded XML and shell=False
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             timeout=10,
             check=False,
             shell=False,
+            creationflags=creationflags,
         )
         return completed.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
