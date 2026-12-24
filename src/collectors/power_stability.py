@@ -187,21 +187,25 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    providers = (
-        "'Microsoft-Windows-WHEA-Logger','Microsoft-Windows-Kernel-Power',"
+    error_providers = (
+        "'Microsoft-Windows-WHEA-Logger',"
         "'Display','amdwddmg','nvlddmkm','igfx','igfxn','amdkmdag',"
         "'Audiosrv','AudioEndpointBuilder','HDAudBus','IntcAzAudAddService','RTKVHD64'"
     )
     event_cmd = (
         "$start = (Get-Date).AddDays(-7); "
-        f"$filter = @{{ LogName='System'; ProviderName=@({providers}); StartTime=$start }}; "
-        "try { "
-        "@(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop) | ForEach-Object { "
-        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
-        "} | ConvertTo-Json -Compress "
-        "} catch { "
-        "if ($_.FullyQualifiedErrorId -eq 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { '[]' } "
-        "else { throw } }"
+        "$all = @(); "
+        f"$f1 = @{{ LogName='System'; ProviderName=@({error_providers}); Level=@(1,2,3); StartTime=$start }}; "
+        "$f2 = @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$start }; "
+        "foreach ($f in @($f1, $f2)) { "
+        "try { $all += @(Get-WinEvent -FilterHashtable $f -ErrorAction Stop) } "
+        "catch { "
+        "if ($_.FullyQualifiedErrorId -ne 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { throw } "
+        "} }; "
+        "if ($all.Count -eq 0) { '[]' } else { "
+        "$all | Sort-Object TimeCreated -Descending | ForEach-Object { "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; Level=$_.Level; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
+        "} | ConvertTo-Json -Compress }"
     )
     events, err = run_powershell_json(event_cmd, expect_list=True)
     if err is not None:
@@ -237,6 +241,14 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     for ev in events or []:
         prov = str(ev.get("Provider") or "").strip().lower()
         ev_id = ev.get("Id")
+        ev_level = ev.get("Level")
+        if (
+            isinstance(ev_level, int)
+            and not isinstance(ev_level, bool)
+            and ev_level > 3
+            and not (prov == "microsoft-windows-kernel-power" and ev_id == 41)
+        ):
+            continue
         if prov == "microsoft-windows-whea-logger":
             whea_events.append(ev)
         elif prov == "microsoft-windows-kernel-power" and ev_id == 41:

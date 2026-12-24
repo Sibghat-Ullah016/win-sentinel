@@ -46,6 +46,24 @@ def get_system_drive(env: Mapping[str, str] | None = None) -> str:
     return cleaned.upper()
 
 
+def _safe_local_dir(raw: str | None) -> Path | None:
+    """Validate that an env-provided path is a non-root, non-UNC absolute local directory."""
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith(("\\\\", "//")):
+        return None
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        return None
+    if candidate.drive.startswith("\\\\"):
+        return None
+    # Reject bare drive roots like C:\ or D:\
+    if candidate.parent == candidate:
+        return None
+    return candidate
+
+
 def _dedupe_paths(candidates: list[Path]) -> tuple[Path, ...]:
     seen: set[str] = set()
     unique: list[Path] = []
@@ -63,49 +81,48 @@ def get_allowlisted_culprit_targets(
     """Build explicitly allowlisted storage culprit paths from environment variables."""
     source_env = os.environ if env is None else env
     system_drive = get_system_drive(source_env)
-    user_profile = source_env.get("USERPROFILE")
-    local_app_data = source_env.get("LOCALAPPDATA")
-    app_data = source_env.get("APPDATA")
+    user_profile = _safe_local_dir(source_env.get("USERPROFILE"))
+    local_app_data = _safe_local_dir(source_env.get("LOCALAPPDATA"))
+    app_data = _safe_local_dir(source_env.get("APPDATA"))
 
     downloads_paths: list[Path] = []
-    if user_profile:
-        downloads_paths.append(Path(user_profile) / "Downloads")
+    if user_profile is not None:
+        downloads_paths.append(user_profile / "Downloads")
 
     temp_paths: list[Path] = []
     for temp_var in ("TEMP", "TMP"):
-        temp_val = source_env.get(temp_var)
-        if temp_val:
-            temp_paths.append(Path(temp_val))
-    if not temp_paths and local_app_data:
-        temp_paths.append(Path(local_app_data) / "Temp")
+        temp_path = _safe_local_dir(source_env.get(temp_var))
+        if temp_path is not None:
+            temp_paths.append(temp_path)
+    if not temp_paths and local_app_data is not None:
+        temp_paths.append(local_app_data / "Temp")
 
     pip_paths: list[Path] = []
-    pip_override = source_env.get("PIP_CACHE_DIR")
-    if pip_override:
-        pip_paths.append(Path(pip_override))
-    elif local_app_data:
-        pip_paths.append(Path(local_app_data) / "pip" / "Cache")
+    pip_override = _safe_local_dir(source_env.get("PIP_CACHE_DIR"))
+    if pip_override is not None:
+        pip_paths.append(pip_override)
+    elif local_app_data is not None:
+        pip_paths.append(local_app_data / "pip" / "Cache")
 
     npm_paths: list[Path] = []
-    npm_override = source_env.get("npm_config_cache")
-    if npm_override:
-        npm_paths.append(Path(npm_override))
+    npm_override = _safe_local_dir(source_env.get("npm_config_cache"))
+    if npm_override is not None:
+        npm_paths.append(npm_override)
     else:
-        if local_app_data:
-            npm_paths.append(Path(local_app_data) / "npm-cache")
-        if app_data:
-            npm_paths.append(Path(app_data) / "npm-cache")
+        if local_app_data is not None:
+            npm_paths.append(local_app_data / "npm-cache")
+        if app_data is not None:
+            npm_paths.append(app_data / "npm-cache")
 
     windows_old_paths: list[Path] = [Path(f"{system_drive}\\Windows.old")]
 
     wsl_paths: list[Path] = []
-    if local_app_data:
-        base_local = Path(local_app_data)
+    if local_app_data is not None:
         wsl_paths.extend(
             [
-                base_local / "wsl",
-                base_local / "Docker" / "wsl",
-                base_local / "Packages",
+                local_app_data / "wsl",
+                local_app_data / "Docker" / "wsl",
+                local_app_data / "Packages",
             ]
         )
 

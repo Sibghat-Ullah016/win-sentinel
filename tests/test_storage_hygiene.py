@@ -74,6 +74,22 @@ class TestVolumeThresholds:
             else:
                 assert alerts[0].severity == AlertSeverity.WARNING
 
+    def test_tiny_oem_partition_under_10gb_does_not_trigger_false_critical_alert(self) -> None:
+        # 4 GB OEM recovery partition with 2 GB free (50% free) must NOT trigger < 10 GB critical
+        partitions = [FakePartition("R:\\", "R:\\", "NTFS", "rw,fixed")]
+        usage = _make_usage(total_gb=4.0, free_gb=2.0)
+
+        with (
+            patch("src.collectors.storage_hygiene.psutil.disk_partitions", return_value=partitions),
+            patch("src.collectors.storage_hygiene.psutil.disk_usage", return_value=usage),
+        ):
+            metrics, alerts, errors = storage_hygiene._collect_volumes()
+
+        assert errors == []
+        assert alerts == []
+        free_gb_metric = next(m for m in metrics if m.name == "storage.volume.r.free_gb")
+        assert free_gb_metric.status == MetricStatus.HEALTHY
+
 
 class TestPartitionStyleAndEfi:
     def test_gpt_with_unmounted_efi_never_mounts_and_marks_unavailable(self) -> None:
@@ -294,6 +310,84 @@ class TestBoundedCulpritScan:
         assert metrics[0].name == "storage.culprit.wsl_vhdx.size_gb"
         assert metrics[0].status == MetricStatus.HEALTHY
         assert "does not equal live virtual filesystem usage" in metrics[0].reason.lower()
+
+    def test_scan_directory_bounded_checks_lstat_before_exists_and_blocks_ancestor_reparse(
+        self, tmp_path: Path
+    ) -> None:
+        import stat
+
+        ancestor = tmp_path / "junction_parent"
+        target_root = ancestor / "cache"
+        target_root.mkdir(parents=True)
+        (target_root / "payload.bin").write_bytes(b"x" * 2048)
+
+        real_lstat = os.lstat
+
+        def fake_lstat_root(path: os.PathLike[str] | str):
+            st = real_lstat(path)
+            if Path(path) == target_root:
+                mock_st = MagicMock(wraps=st)
+                mock_st.st_mode = st.st_mode
+                mock_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                return mock_st
+            return st
+
+        # Even if Path.exists were False (broken symlink), lstat must catch reparse first
+        with (
+            patch("src.collectors.storage_hygiene.os.lstat", side_effect=fake_lstat_root),
+            patch.object(Path, "exists", side_effect=AssertionError("exists() must not be called before lstat()")),
+        ):
+            root_stats = storage_hygiene.scan_directory_bounded(target_root)
+
+        assert root_stats.skipped_reparse == 1
+        assert root_stats.total_bytes == 0
+
+        # Ancestor symlink/junction must also block scanning target_root
+        def fake_lstat_ancestor(path: os.PathLike[str] | str):
+            st = real_lstat(path)
+            if Path(path) == ancestor:
+                mock_st = MagicMock(wraps=st)
+                mock_st.st_mode = st.st_mode
+                mock_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                mock_st.st_reparse_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+                return mock_st
+            return st
+
+        with patch("src.collectors.storage_hygiene.os.lstat", side_effect=fake_lstat_ancestor):
+            anc_stats = storage_hygiene.scan_directory_bounded(target_root)
+
+        assert anc_stats.skipped_reparse == 1
+        assert anc_stats.total_bytes == 0
+
+    def test_config_rejects_unc_and_drive_root_env_overrides(self) -> None:
+        from src.config import get_allowlisted_culprit_targets
+
+        targets = get_allowlisted_culprit_targets(
+            env={
+                "SystemDrive": "C:",
+                "USERPROFILE": r"C:\Users\demo",
+                "LOCALAPPDATA": r"C:\Users\demo\AppData\Local",
+                "TEMP": r"\\evil-server\share\temp",
+                "TMP": r"C:\\",
+                "PIP_CACHE_DIR": r"\\fileserver\pip",
+                "npm_config_cache": r"D:\\",
+            }
+        )
+        by_key = {t.key: t for t in targets}
+        for key in ("temp", "pip_cache", "npm_cache"):
+            for p in by_key[key].paths:
+                assert not str(p).startswith("\\\\")
+                assert p.parent != p
+
+    def test_partition_query_uses_shared_access_denied_detection(self) -> None:
+        with patch(
+            "src.collectors.storage_hygiene.run_powershell_json",
+            return_value=(None, "exit_code_1:Unable to set proper privileges. Access was denied."),
+        ):
+            metrics, _errors = storage_hygiene._collect_partition_and_efi()
+
+        style = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
+        assert style.status == MetricStatus.PERMISSION_DENIED
 
 
 class TestCliZeroBaselineMutation:

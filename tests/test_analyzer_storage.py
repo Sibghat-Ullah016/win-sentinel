@@ -379,6 +379,34 @@ class TestBaselineSafetyAndTrends:
         assert "startup.total_count" in by_metric
         assert by_metric["startup.total_count"].delta == 3.0
 
+    def test_trends_skip_unavailable_earliest_snapshot_and_handle_max_history_one(self) -> None:
+        h1_unavail = _make_snapshot(
+            collected_at="2026-12-01T10:00:00Z",
+            battery_health=(None, "permission_denied"),
+            c_free_gb=(None, "permission_denied"),
+        )
+        h2 = _make_snapshot(
+            collected_at="2026-12-08T10:00:00Z",
+            battery_health=(90.0, "healthy"),
+            c_free_gb=(80.0, "healthy"),
+        )
+        current = _make_snapshot(
+            collected_at="2026-12-15T10:00:00Z",
+            battery_health=(85.0, "healthy"),
+            c_free_gb=(74.0, "healthy"),
+        )
+
+        report = analyze_snapshot(current, history=[h1_unavail, h2])
+        by_metric = {t.metric: t for t in report.trends}
+        assert "hardware.battery.health_percent" in by_metric
+        assert by_metric["hardware.battery.health_percent"].delta == -5.0
+        assert "storage.volume.c.free_gb" in by_metric
+        assert by_metric["storage.volume.c.free_gb"].delta == -6.0
+
+        with patch("src.analyzer.MAX_HISTORY_RUNS", 1):
+            single_report = analyze_snapshot(current, history=[h1_unavail, h2])
+        assert single_report.trends == []
+
 
 class TestAlertCooldownAndEscalation:
     def test_suppresses_unchanged_repeat_within_7_days_but_surfaces_escalation(self) -> None:
@@ -443,6 +471,90 @@ class TestAlertCooldownAndEscalation:
         alerts_state = report.updated_state["alerts"]
         assert alerts_state["stability.gpu_driver_resets_7d"]["last_surfaced_at"] == three_days_ago
         assert alerts_state["stability.unexpected_shutdowns_7d"]["last_severity"] == "critical"
+
+    def test_cooldown_handles_null_alerts_schema_mismatch_clock_skew_pruning_and_deescalation(self) -> None:
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        now_iso = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+        future_iso = (now + timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        two_days_ago = (now - timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        warn_alert = {
+            "alert_id": "storage.c_low_space",
+            "category": "health",
+            "severity": "warning",
+            "summary": "Low space",
+            "evidence": "psutil",
+            "confidence": "high",
+            "fix_hint": "",
+            "blast_radius": "safe",
+            "dedup_key": "storage.c_low_space",
+        }
+        crit_alert = dict(warn_alert, severity="critical")
+
+        # 1. state with alerts: None must not crash
+        snap_warn = _make_snapshot(collected_at=now_iso, alerts=[warn_alert])
+        rep_null = analyze_snapshot(snap_warn, state={"schema_version": 1, "alerts": None}, now_utc=now)
+        assert len(rep_null.active_alerts) == 1
+
+        # 2. Incompatible state schema_version must ignore stale cooldown entries
+        stale_schema_state = {
+            "schema_version": 99,
+            "alerts": {
+                "storage.c_low_space": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "warning",
+                }
+            },
+        }
+        rep_schema = analyze_snapshot(snap_warn, state=stale_schema_state, now_utc=now)
+        assert len(rep_schema.active_alerts) == 1
+        assert rep_schema.suppressed_cooldown_alerts == []
+
+        # 3. Negative clock skew (last_surfaced_at in future) must NOT suppress alerts
+        future_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.c_low_space": {
+                    "last_seen_at": future_iso,
+                    "last_surfaced_at": future_iso,
+                    "last_severity": "warning",
+                }
+            },
+        }
+        rep_skew = analyze_snapshot(snap_warn, state=future_state, now_utc=now)
+        assert len(rep_skew.active_alerts) == 1
+        assert rep_skew.suppressed_cooldown_alerts == []
+
+        # 4. Resolved alerts are pruned from updated_state
+        snap_clean = _make_snapshot(collected_at=now_iso, alerts=[])
+        prior_crit_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.c_low_space": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "critical",
+                }
+            },
+        }
+        rep_resolved = analyze_snapshot(snap_clean, state=prior_crit_state, now_utc=now)
+        assert "storage.c_low_space" not in rep_resolved.updated_state["alerts"]
+
+        # 5. De-escalation (critical -> warning) updates last_severity so re-escalation to critical surfaces
+        rep_deesc = analyze_snapshot(snap_warn, state=prior_crit_state, now_utc=now)
+        assert len(rep_deesc.suppressed_cooldown_alerts) == 1
+        assert rep_deesc.updated_state["alerts"]["storage.c_low_space"]["last_severity"] == "warning"
+
+        snap_reesc = _make_snapshot(
+            collected_at=(now + timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            alerts=[crit_alert],
+        )
+        rep_reesc = analyze_snapshot(
+            snap_reesc, state=rep_deesc.updated_state, now_utc=now + timedelta(days=1)
+        )
+        assert len(rep_reesc.active_alerts) == 1
+        assert rep_reesc.active_alerts[0]["escalated_from"] == "warning"
 
 
 class TestCliInitAndRunLifecycle:

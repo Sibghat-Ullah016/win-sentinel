@@ -140,6 +140,59 @@ class TestRedactionEngine:
         wifi_metric = redacted["collectors"][0]["metrics"][0]
         assert wifi_metric["value"] == "23.40.0.4"
 
+    def test_redacts_spaced_and_short_usernames_ipv6_edge_cases_quoted_serials_and_env_secrets(
+        self,
+    ) -> None:
+        raw = (
+            r"Path1 C:\Users\John Doe\Downloads Path2 C:\Users\Jane Smith\AppData\Local "
+            "IPv6 ::1 and ::ffff:10.0.0.1 and 2001:db8:: "
+            'SerialNumber="SN123456789" '
+            "cmd --api_key=abc12345 API_KEY=xyz98765 "
+            "host WORKSTATION-99.corp.local"
+        )
+        redacted = redact_text(
+            raw,
+            username="John Doe",
+            computer_name="WORKSTATION-99",
+            extra_tokens=("WORKSTATION-99.corp.local", "CORP"),
+        )
+        assert "John" not in redacted
+        assert "Doe" not in redacted
+        assert "Jane" not in redacted
+        assert "Smith" not in redacted
+        assert r"C:\Users\<USER>\Downloads" in redacted
+        assert r"C:\Users\<USER>\AppData\Local" in redacted
+        assert "::1" not in redacted
+        assert "2001:db8::" not in redacted
+        assert "10.0.0.1" not in redacted
+        assert "SN123456789" not in redacted
+        assert "abc12345" not in redacted
+        assert "xyz98765" not in redacted
+        assert "corp.local" not in redacted
+
+        short_redacted = redact_text("User li ran task", username="li", computer_name="PC")
+        assert " li " not in short_redacted
+        assert "<USER>" in short_redacted
+
+    def test_redact_payload_preserves_version_strings_in_drift_observations(self) -> None:
+        analysis_dict = {
+            "config_drift": [
+                {
+                    "metric": "hardware.driver.wifi.version",
+                    "label": "Wi-Fi Driver Version",
+                    "baseline_value": "23.40.0.4",
+                    "current_value": "23.50.0.1",
+                    "summary": "Wi-Fi Driver Version changed from '23.40.0.4' to '23.50.0.1'",
+                }
+            ]
+        }
+        redacted = redact_payload(analysis_dict, username="alice_dev", computer_name="WORKSTATION-99")
+        drift = redacted["config_drift"][0]
+        assert drift["baseline_value"] == "23.40.0.4"
+        assert drift["current_value"] == "23.50.0.1"
+        assert "23.40.0.4" in drift["summary"]
+        assert "23.50.0.1" in drift["summary"]
+
 
 class TestRedactedZipBundle:
     def test_export_bundle_contains_only_allowlisted_redacted_files_and_valid_manifest(
@@ -258,10 +311,37 @@ class TestCliPhase4Features:
         assert not (data_dir / "state.json").exists()
         assert str(out_zip) in capsys.readouterr().out
 
-    def test_markdown_renderer_exported_cleanly(self) -> None:
+    def test_bundle_cli_never_mutates_corrupt_baseline_or_history(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / "data"
+        (data_dir / "history").mkdir(parents=True)
+        corrupt_baseline = data_dir / "baseline.json"
+        corrupt_baseline.write_text("{corrupt", encoding="utf-8")
+        corrupt_hist = data_dir / "history" / "snapshot_20261224T000000_000000Z_00.json"
+        corrupt_hist.write_text("{corrupt", encoding="utf-8")
+        out_zip = tmp_path / "bundle_ro.zip"
+
+        fake_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[Metric("storage.volume.c.free_gb", 50.0, "GB", MetricStatus.HEALTHY, "psutil")],
+        )
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            rc = main(["--bundle", "--data-dir", str(data_dir), "--out", str(out_zip)])
+
+        assert rc == 0
+        assert corrupt_baseline.exists()
+        assert corrupt_hist.exists()
+        assert list(data_dir.glob("*.corrupt.bak")) == []
+        assert list((data_dir / "history").glob("*.corrupt.bak")) == []
+
+    def test_markdown_renderer_escapes_pipes_and_newlines_in_metric_values(self) -> None:
         snapshot = _sample_xss_and_sensitive_snapshot()
+        snapshot["collectors"][0]["metrics"][0]["value"] = "Plan A | Line1\nLine2"
         md = render_markdown_report(snapshot, analysis=analyze_snapshot(snapshot))
         assert "# win-sentinel Audit Report" in md
+        rows = [line for line in md.splitlines() if "`hardware.driver.wifi.version`" in line]
+        assert len(rows) == 1
+        assert "Plan A \\| Line1 Line2" in rows[0]
 
 
 class TestSchedulerScriptSyntax:
@@ -285,3 +365,52 @@ class TestSchedulerScriptSyntax:
         )
         assert completed.returncode == 0, completed.stderr or completed.stdout
         assert "PARSE_OK" in completed.stdout
+
+    def test_register_task_ps1_rejects_wildcard_task_name_and_invalid_time(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "register_task.ps1"
+
+        wildcard_proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-Unregister",
+                "-TaskName",
+                "*",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert wildcard_proc.returncode != 0
+
+        bad_time_proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-Register",
+                "-Time",
+                "99:99",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert bad_time_proc.returncode != 0
+
+        script_text = script_path.read_text(encoding="utf-8")
+        assert "WindowsIdentity]::GetCurrent().Name" in script_text
+        assert "InvariantCulture" in script_text

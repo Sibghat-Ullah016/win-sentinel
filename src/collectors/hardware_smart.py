@@ -29,7 +29,13 @@ def _disk_slug(device_id: Any, fallback_idx: int) -> str:
 def _error_status(err: str) -> MetricStatus:
     if is_access_denied_error(err):
         return MetricStatus.PERMISSION_DENIED
-    if "not supported" in err.lower() or "invalid class" in err.lower():
+    lowered = err.lower()
+    if (
+        "not supported" in lowered
+        or "notsupported" in lowered
+        or "invalid class" in lowered
+        or "invalidclass" in lowered
+    ):
         return MetricStatus.UNSUPPORTED
     return MetricStatus.UNAVAILABLE
 
@@ -75,12 +81,19 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
     rel_cmd = (
         "Get-PhysicalDisk | ForEach-Object { "
         "$d = $_; "
-        "$c = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; "
+        "try { "
+        "$c = $_ | Get-StorageReliabilityCounter -ErrorAction Stop; "
         "if ($c) { [PSCustomObject]@{ "
         "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
         "Wear=$c.Wear; Temperature=$c.Temperature; "
         "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
-        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected "
+        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
+        "Error=$null; Category=$null "
+        "} } "
+        "} catch { "
+        "[PSCustomObject]@{ "
+        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+        "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() "
         "} } } | ConvertTo-Json -Compress"
     )
     counters, rel_err = run_powershell_json(rel_cmd, expect_list=True)
@@ -133,11 +146,19 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
         )
 
         counter = counter_map.get(str(disk.get("DeviceId", "")).strip())
+        disk_rel_err: str | None = None
+        if isinstance(counter, dict) and (counter.get("Error") or counter.get("Category")):
+            parts = [str(counter.get("Category") or "").strip(), str(counter.get("Error") or "").strip()]
+            disk_rel_err = ": ".join(p for p in parts if p)
+            errors.append(f"Get-StorageReliabilityCounter (disk {slug}) failed: {disk_rel_err}")
+            counter = None
+
         if counter is None:
-            counter_status = _error_status(rel_err) if rel_err else MetricStatus.UNAVAILABLE
+            effective_err = disk_rel_err or rel_err
+            counter_status = _error_status(effective_err) if effective_err else MetricStatus.UNAVAILABLE
             counter_reason = (
-                f"Storage reliability counters unavailable: {rel_err}"
-                if rel_err
+                f"Storage reliability counters unavailable: {effective_err}"
+                if effective_err
                 else "Storage reliability counters not exposed by drive/controller (not evidence of failure)"
             )
             metrics.extend(
@@ -255,12 +276,16 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
         # Uncorrected read/write errors
         read_unc = counter.get("ReadErrorsUncorrected")
         write_unc = counter.get("WriteErrorsUncorrected")
-        if isinstance(read_unc, (int, float)) or isinstance(write_unc, (int, float)):
-            total_unc = int(read_unc or 0) + int(write_unc or 0)
+        has_read_unc = isinstance(read_unc, (int, float)) and not isinstance(read_unc, bool)
+        has_write_unc = isinstance(write_unc, (int, float)) and not isinstance(write_unc, bool)
+        if has_read_unc or has_write_unc:
+            r_val = int(read_unc) if has_read_unc else 0
+            w_val = int(write_unc) if has_write_unc else 0
+            total_unc = r_val + w_val
             if total_unc > 0:
                 err_status = MetricStatus.WARNING
                 err_reason = (
-                    f"Uncorrected disk errors observed (read={read_unc or 0}, write={write_unc or 0})"
+                    f"Uncorrected disk errors observed (read={r_val}, write={w_val})"
                 )
                 alerts.append(
                     Alert(
@@ -311,8 +336,28 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
     try:
         batt = psutil.sensors_battery()
     except OSError as exc:
-        batt = None
         errors.append(f"psutil.sensors_battery failed: {exc}")
+        metrics.extend(
+            [
+                Metric(
+                    "hardware.battery.current_charge_percent",
+                    None,
+                    "%",
+                    MetricStatus.ERROR,
+                    "psutil",
+                    f"Battery sensor query failed: {exc}",
+                ),
+                Metric(
+                    "hardware.battery.health_percent",
+                    None,
+                    "%",
+                    MetricStatus.ERROR,
+                    "psutil",
+                    f"Battery sensor query failed: {exc}",
+                ),
+            ]
+        )
+        return metrics, alerts, errors
 
     if batt is None:
         metrics.extend(
@@ -374,15 +419,42 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
         )
         return metrics, alerts, errors
 
-    design_cap = static_data[0].get("DesignedCapacity") if static_data else None
-    full_cap = full_data[0].get("FullChargedCapacity") if full_data else None
+    def _is_pos_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
 
-    if (
-        isinstance(design_cap, (int, float))
-        and isinstance(full_cap, (int, float))
-        and design_cap > 0
-        and full_cap > 0
-    ):
+    design_cap: float | None = None
+    full_cap: float | None = None
+    static_rows = [r for r in (static_data or []) if isinstance(r, dict)]
+    full_rows = [r for r in (full_data or []) if isinstance(r, dict)]
+
+    static_by_inst = {
+        str(r.get("InstanceName")).strip().lower(): r.get("DesignedCapacity")
+        for r in static_rows
+        if r.get("InstanceName")
+    }
+    full_by_inst = {
+        str(r.get("InstanceName")).strip().lower(): r.get("FullChargedCapacity")
+        for r in full_rows
+        if r.get("InstanceName")
+    }
+    shared_instances = [k for k in static_by_inst if k in full_by_inst]
+    if shared_instances:
+        matched_pairs = [
+            (float(static_by_inst[k]), float(full_by_inst[k]))
+            for k in shared_instances
+            if _is_pos_num(static_by_inst[k]) and _is_pos_num(full_by_inst[k])
+        ]
+        if matched_pairs:
+            design_cap = sum(d for d, _ in matched_pairs)
+            full_cap = sum(f for _, f in matched_pairs)
+    elif static_rows and full_rows:
+        raw_d = static_rows[0].get("DesignedCapacity")
+        raw_f = full_rows[0].get("FullChargedCapacity")
+        if _is_pos_num(raw_d) and _is_pos_num(raw_f):
+            design_cap = float(raw_d)
+            full_cap = float(raw_f)
+
+    if design_cap is not None and full_cap is not None:
         health_pct = round((float(full_cap) / float(design_cap)) * 100.0, 1)
         if health_pct > 115.0 or health_pct <= 0.0:
             metrics.append(
@@ -547,8 +619,11 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
 
     drv_cmd = (
         "Get-CimInstance -ClassName Win32_PnPSignedDriver "
-        "| Where-Object { $_.DeviceClass -in @('Display','Net','MEDIA') -and $_.DriverVersion } "
-        "| Select-Object DeviceClass, DeviceName, DriverVersion | ConvertTo-Json -Compress"
+        "-Filter \"DeviceClass='Display' OR DeviceClass='Net' OR DeviceClass='MEDIA'\" "
+        "| Where-Object { $_.DriverVersion } "
+        "| Select-Object DeviceClass, DeviceName, DriverVersion "
+        "| Sort-Object DeviceClass, DeviceName, DriverVersion "
+        "| ConvertTo-Json -Compress"
     )
     drv_data, drv_err = run_powershell_json(drv_cmd, expect_list=True)
     if drv_err is not None:
@@ -567,7 +642,14 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
             )
         return metrics, errors
 
-    rows = drv_data or []
+    rows = sorted(
+        (r for r in (drv_data or []) if isinstance(r, dict)),
+        key=lambda r: (
+            str(r.get("DeviceClass") or "").lower(),
+            str(r.get("DeviceName") or "").lower(),
+            str(r.get("DriverVersion") or "").lower(),
+        ),
+    )
     gpu = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "display"), None)
     wifi = next(
         (
@@ -656,11 +738,11 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
     sb_cmd = (
         "$res = $null; "
         "try { $v = Confirm-SecureBootUEFI; "
-        "$res = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null } } "
+        "$res = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } } "
         "catch [System.PlatformNotSupportedException] { "
-        "$res = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message } } "
+        "$res = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } } "
         "catch { "
-        "$res = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message } }; "
+        "$res = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } }; "
         "$res | ConvertTo-Json -Compress"
     )
     sb_data, sb_err = run_powershell_json(sb_cmd, expect_list=False)
@@ -680,6 +762,8 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
         supported = sb_data.get("Supported")
         enabled = sb_data.get("Enabled")
         inner_err = str(sb_data.get("Error") or "")
+        exc_type = str(sb_data.get("ExceptionType") or "")
+        combined_sb_err = f"{exc_type}: {inner_err}".strip(": ")
 
         if supported is False:
             metrics.append(
@@ -709,9 +793,9 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
                     "hardware.secure_boot.enabled",
                     None,
                     "bool",
-                    _error_status(inner_err) if inner_err else MetricStatus.UNAVAILABLE,
+                    _error_status(combined_sb_err) if combined_sb_err else MetricStatus.UNAVAILABLE,
                     "powershell:Confirm-SecureBootUEFI",
-                    inner_err or "Secure Boot state unavailable",
+                    inner_err or exc_type or "Secure Boot state unavailable",
                 )
             )
 
