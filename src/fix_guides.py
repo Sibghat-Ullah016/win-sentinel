@@ -164,6 +164,30 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Orphaned tasks should always be reviewed by a human before disabling; never auto-delete tasks.",
     ),
+    "startup.new_bloat_added": FixGuide(
+        alert_id="startup.new_bloat_added",
+        title="New Third-Party Startup Item Detected",
+        fix_hint=(
+            "Open Startup Settings (ms-settings:startupapps) and review newly added third-party apps "
+            "to disable any you do not need at sign-in."
+        ),
+        blast_radius=BlastRadius.SAFE,
+        explanation="Tracking newly added third-party startup entries helps prevent silent login slowdown.",
+    ),
+    "servicing.windows_update_resolved": FixGuide(
+        alert_id="servicing.windows_update_resolved",
+        title="Windows Update Failure Resolved",
+        fix_hint="No action needed; a subsequent Windows Update installation succeeded.",
+        blast_radius=BlastRadius.SAFE,
+        explanation="A later Event ID 19 success timestamp superseded the earlier failure.",
+    ),
+    "stability.storage_warnings_7d": FixGuide(
+        alert_id="stability.storage_warnings_7d",
+        title="Storage Subsystem Warning Events",
+        fix_hint="Correlate Event Viewer storage events (129/153) with SSD reliability counters and ensure backups are current.",
+        blast_radius=BlastRadius.BACKUP_FIRST,
+        explanation="Storage reset/retry events alone are not proof of physical SSD failure, but warrant correlation with drive counters.",
+    ),
 }
 
 _CATEGORY_FALLBACKS: dict[AlertCategory, FixGuide] = {

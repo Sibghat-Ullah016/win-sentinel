@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import winreg
 from collections import Counter
@@ -68,6 +69,36 @@ _OEM_TOKENS = (
     "igfx",
 )
 _STARTUP_FOLDER_PATH_MARKER = "\\microsoft\\windows\\start menu\\programs\\startup"
+_LNK_UTF16_PATH_RE = re.compile(r"([A-Za-z]:\\[^\x00\"*?<>|\r\n]{3,260}\.(?:exe|com|bat|cmd|ps1|vbs|msc))", re.IGNORECASE)
+_LNK_ASCII_PATH_RE = re.compile(rb"([A-Za-z]:\\[^\x00\"*?<>|\r\n]{3,260}\.(?:exe|com|bat|cmd|ps1|vbs|msc))", re.IGNORECASE)
+_MAX_LNK_BYTES = 131_072
+
+
+def _resolve_lnk_target(lnk_path: Path) -> str:
+    """Safely extract an executable target path from a Windows .lnk ShellLink without executing it."""
+    try:
+        raw = lnk_path.read_bytes()
+    except (PermissionError, OSError):
+        return ""
+    if not raw or len(raw) > _MAX_LNK_BYTES:
+        return ""
+
+    # Check UTF-16LE embedded target paths first (common for Unicode / Program Files paths)
+    for offset in (0, 1):
+        try:
+            decoded = raw[offset : len(raw) - ((len(raw) - offset) % 2)].decode("utf-16-le", errors="ignore")
+        except ValueError:
+            continue
+        match = _LNK_UTF16_PATH_RE.search(decoded)
+        if match:
+            return match.group(1).strip()
+
+    # Fall back to ASCII/ANSI LinkInfo path strings
+    ascii_match = _LNK_ASCII_PATH_RE.search(raw)
+    if ascii_match:
+        return ascii_match.group(1).decode("latin-1", errors="ignore").strip()
+
+    return ""
 
 
 def categorize_startup_item(
@@ -82,9 +113,13 @@ def categorize_startup_item(
 
     is_startup_folder = source in ("folder_user", "folder_common")
     if is_startup_folder:
-        # Startup folder entries live under ...\Microsoft\Windows\Start Menu\Programs\Startup\,
-        # so classify publisher from the shortcut/file name rather than the Windows folder path.
-        target_text = name.lower()
+        # Startup folder entries live under ...\Microsoft\Windows\Start Menu\Programs\Startup\.
+        # Only inspect the shortcut/file name and any resolved target outside the Startup folder.
+        cleaned_cmd = command.lower().replace(_STARTUP_FOLDER_PATH_MARKER, "")
+        if _STARTUP_FOLDER_PATH_MARKER in command.lower():
+            target_text = name.lower()
+        else:
+            target_text = f"{name} {cleaned_cmd}".lower()
     else:
         cleaned_cmd = command.lower().replace(_STARTUP_FOLDER_PATH_MARKER, "")
         target_text = f"{name} {cleaned_cmd}".lower()
@@ -136,7 +171,12 @@ def _read_startup_folder(folder: Path | None) -> tuple[list[tuple[str, str]], Me
             for entry in entries:
                 if entry.name.lower() == "desktop.ini":
                     continue
-                items.append((entry.name, entry.path))
+                resolved_target = (
+                    _resolve_lnk_target(Path(entry.path))
+                    if entry.name.lower().endswith(".lnk")
+                    else ""
+                )
+                items.append((entry.name, resolved_target or entry.path))
         return items, MetricStatus.HEALTHY, ""
     except PermissionError:
         return [], MetricStatus.PERMISSION_DENIED, f"Access denied listing {folder}"
@@ -423,6 +463,7 @@ def collect_memory_startup() -> CheckResult:
 
     # 2. Startup sources categorized by source + conservative publisher bucket
     category_counts: Counter[str] = Counter()
+    user_installed_names: set[str] = set()
 
     hkcu_items, hkcu_status, hkcu_reason = _read_run_key(winreg.HKEY_CURRENT_USER, _RUN_SUBKEY)
     hklm_items, hklm_status, hklm_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _RUN_SUBKEY)
@@ -451,7 +492,10 @@ def collect_memory_startup() -> CheckResult:
         ("folder_common", common_folder_items),
     ):
         for item_name, item_cmd in items:
-            category_counts[categorize_startup_item(item_name, item_cmd, source_name)] += 1
+            cat = categorize_startup_item(item_name, item_cmd, source_name)
+            category_counts[cat] += 1
+            if cat == "user_installed" and item_name.strip():
+                user_installed_names.add(item_name.strip())
 
     logon_cmd = (
         "Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' -and "
@@ -476,12 +520,20 @@ def collect_memory_startup() -> CheckResult:
         for task in logon_list:
             t_name = str(task.get("TaskName") or "")
             t_author = str(task.get("Author") or task.get("TaskPath") or "")
-            category_counts[categorize_startup_item(t_name, t_author, "logon_tasks")] += 1
+            cat = categorize_startup_item(t_name, t_author, "logon_tasks")
+            category_counts[cat] += 1
+            if cat == "user_installed" and t_name.strip():
+                user_installed_names.add(f"Task:{t_name.strip()}")
 
     uwp_items, uwp_status, uwp_reason = _collect_uwp_startup_tasks()
     for pkg_name, cmd_meta in uwp_items:
         is_policy = cmd_meta.endswith("state=6")
-        category_counts[categorize_startup_item(pkg_name, cmd_meta, "uwp_tasks", is_policy=is_policy)] += 1
+        cat = categorize_startup_item(pkg_name, cmd_meta, "uwp_tasks", is_policy=is_policy)
+        category_counts[cat] += 1
+        if cat == "user_installed" and pkg_name.strip():
+            user_installed_names.add(pkg_name.strip())
+
+    sorted_user_installed = sorted(user_installed_names, key=str.lower)
 
     metrics.extend(
         [
@@ -554,6 +606,22 @@ def collect_memory_startup() -> CheckResult:
                 MetricStatus.HEALTHY,
                 "aggregated",
                 "Conservative publisher/source categorization (no bloat heuristics)",
+            ),
+            Metric(
+                "startup.user_installed.count",
+                len(sorted_user_installed),
+                "count",
+                MetricStatus.HEALTHY,
+                "aggregated",
+                "Distinct user-installed startup entries and logon tasks",
+            ),
+            Metric(
+                "startup.user_installed.items",
+                "; ".join(sorted_user_installed),
+                "list",
+                MetricStatus.HEALTHY,
+                "aggregated",
+                f"{len(sorted_user_installed)} user-installed startup item(s) tracked for new bloat detection",
             ),
         ]
     )

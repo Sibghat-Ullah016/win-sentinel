@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import sys
 import time
+import webbrowser
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +36,9 @@ from src.config import (
 from src.models import AlertSeverity, CheckResult, ModuleStatus, SCHEMA_VERSION, utc_now_iso
 from src.reporter import (
     atomic_write_text,
+    compute_verdict,
     export_redacted_bundle,
+    format_local_short_timestamp,
     render_html_report,
     render_markdown_report,
 )
@@ -157,6 +161,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="output_json",
         help="Output raw JSON snapshot and analysis instead of Markdown summary (ignored in --dry-run).",
     )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        dest="open_report",
+        default=False,
+        help="Open the generated HTML report in the default browser after --run.",
+    )
     return parser
 
 
@@ -199,11 +210,19 @@ def format_dry_run(data_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def _is_running_as_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return False
+
+
 def _build_snapshot(mode: str, results: list[CheckResult]) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "collected_at": utc_now_iso(),
         "mode": mode,
+        "is_admin": _is_running_as_admin(),
         "collectors": [res.to_dict() for res in results],
     }
 
@@ -216,18 +235,48 @@ def _next_report_paths(
     reports_dir: Path,
     now_local: datetime | None = None,
 ) -> tuple[Path, Path]:
-    """Return readable local 12-hour report paths (sentinel_report_YYYY-MM-DD_HH-MM-AM/PM)."""
+    """Return readable local 12-hour report paths (`sentinel_report_YYYY-MM-DD_hh-mm-AM/PM`).
+
+    If a report already exists in the same minute, appends seconds (`_ss`), falling back
+    to `_02`, `_03`, ... if two runs occur within the same second.
+    """
     dt = now_local if now_local is not None else datetime.now().astimezone()
-    stamp = dt.strftime("%Y-%m-%d_%I-%M-%p")
-    base = f"sentinel_report_{stamp}"
+    base = f"sentinel_report_{dt.strftime('%Y-%m-%d_%I-%M-%p')}"
     md_path = reports_dir / f"{base}.md"
     html_path = reports_dir / f"{base}.html"
+    if not (md_path.exists() or html_path.exists()):
+        return md_path, html_path
+
+    sec_base = f"{base}_{dt.strftime('%S')}"
+    md_path = reports_dir / f"{sec_base}.md"
+    html_path = reports_dir / f"{sec_base}.html"
     counter = 2
     while md_path.exists() or html_path.exists():
-        md_path = reports_dir / f"{base}_{counter:02d}.md"
-        html_path = reports_dir / f"{base}_{counter:02d}.html"
+        md_path = reports_dir / f"{sec_base}_{counter:02d}.md"
+        html_path = reports_dir / f"{sec_base}_{counter:02d}.html"
         counter += 1
     return md_path, html_path
+
+
+def _format_run_terminal_summary(
+    snapshot: dict[str, Any],
+    analysis: Any,
+    md_path: Path,
+    html_path: Path,
+) -> str:
+    verdict_label, _cls, _summary = compute_verdict(snapshot, analysis)
+    local_time = format_local_short_timestamp(snapshot.get("collected_at"))
+    cov = analysis.coverage
+    drift_labels = ", ".join(d.label for d in analysis.config_drift[:4])
+    drift_detail = f" ({drift_labels})" if drift_labels else ""
+    lines = [
+        f"win-sentinel | Verdict: {verdict_label} | {local_time}",
+        f"Health Assessment: {analysis.health.status} | Stability Assessment: {analysis.stability.status} | Coverage: {cov.collectors_completed}/{cov.collectors_total} collectors, {cov.metrics_available}/{cov.metrics_total} metrics",
+        f"Configuration Drift: {len(analysis.config_drift)}{drift_detail} | Active Alerts: {len(analysis.active_alerts)} | New Startup Bloat: {len(analysis.new_startup_items)}",
+        f"HTML Report: {html_path} | Markdown: {md_path.name}",
+        "Tip: Open the HTML report in your browser (or pass --open) for full interactive details.",
+    ]
+    return "\n".join(lines)
 
 
 def _load_history_payloads(
@@ -366,7 +415,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
-            print(render_markdown_report(snapshot, notes=notes, analysis=analysis))
+            print(_format_run_terminal_summary(snapshot, analysis, md_path, html_path))
+
+        if args.open_report:
+            webbrowser.open(html_path.resolve().as_uri())
         return 0
 
     if args.bundle:

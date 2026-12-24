@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import ctypes
 import re
+import shutil
+import tempfile
 import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 import psutil
 
-from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
 from src.models import (
     Alert,
     AlertCategory,
@@ -18,6 +23,9 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+
+_EFI_GPT_GUID = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
+_BYTES_PER_MB = float(1024**2)
 
 
 def _disk_slug(device_id: Any, fallback_idx: int) -> str:
@@ -328,6 +336,87 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
     return metrics, alerts, errors
 
 
+def _strip_xml_ns(tag: str) -> str:
+    if "}" in tag:
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | None, str | None]:
+    """Fallback battery health parser via `powercfg /batteryreport /xml` with guaranteed temp cleanup.
+
+    Never reads, stores, or logs battery serial numbers or computer names from the XML.
+    """
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ws_batt_"))
+    xml_path = tmp_dir / "battery_report.xml"
+    try:
+        _out, err = run_command_text(
+            ["powercfg", "/batteryreport", "/xml", "/output", str(xml_path)]
+        )
+        if err is not None:
+            return None, None, None, f"powercfg /batteryreport failed: {err}"
+        if not xml_path.exists():
+            return None, None, None, "powercfg /batteryreport produced no XML output"
+
+        try:
+            tree = ET.parse(xml_path)
+            root = tree.getroot()
+        except (ET.ParseError, OSError) as exc:
+            return None, None, None, f"Failed to parse batteryreport XML: {exc}"
+
+        total_design = 0.0
+        total_full = 0.0
+        cycle_values: list[int] = []
+
+        for elem in root.iter():
+            if _strip_xml_ns(elem.tag) != "Battery":
+                continue
+            b_design: float | None = None
+            b_full: float | None = None
+            for child in elem:
+                child_name = _strip_xml_ns(child.tag)
+                text = (child.text or "").strip()
+                if not text:
+                    continue
+                if child_name == "DesignCapacity":
+                    try:
+                        val = float(text)
+                        if val > 0:
+                            b_design = val
+                    except ValueError:
+                        pass
+                elif child_name == "FullChargeCapacity":
+                    try:
+                        val = float(text)
+                        if val > 0:
+                            b_full = val
+                    except ValueError:
+                        pass
+                elif child_name == "CycleCount":
+                    try:
+                        cyc = int(text)
+                        if cyc >= 0:
+                            cycle_values.append(cyc)
+                    except ValueError:
+                        pass
+            if b_design is not None and b_full is not None:
+                total_design += b_design
+                total_full += b_full
+
+        if total_design <= 0 or total_full <= 0:
+            return None, None, None, "Battery capacities missing or non-positive in batteryreport XML"
+
+        cycle_count = sum(cycle_values) if cycle_values else None
+        return total_design, total_full, cycle_count, None
+    finally:
+        try:
+            if xml_path.exists():
+                xml_path.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
@@ -368,7 +457,7 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
                     "%",
                     MetricStatus.UNSUPPORTED,
                     "psutil",
-                    "No battery detected on this system",
+                    "not_applicable: No battery detected on this system",
                 ),
                 Metric(
                     "hardware.battery.health_percent",
@@ -376,7 +465,7 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
                     "%",
                     MetricStatus.UNSUPPORTED,
                     "wmi:root\\wmi",
-                    "No battery detected on this system",
+                    "not_applicable: No battery detected on this system",
                 ),
             ]
         )
@@ -404,118 +493,384 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
     static_data, static_err = run_powershell_json(static_cmd, expect_list=True)
     full_data, full_err = run_powershell_json(full_cmd, expect_list=True)
 
-    if static_err or full_err:
-        combined_err = static_err or full_err or "WMI battery query failed"
-        errors.append(f"Battery WMI health query failed: {combined_err}")
-        metrics.append(
-            Metric(
-                "hardware.battery.health_percent",
-                None,
-                "%",
-                _error_status(combined_err),
-                "wmi:root\\wmi",
-                f"Unable to read battery design/full capacity: {combined_err}",
-            )
-        )
-        return metrics, alerts, errors
-
     def _is_pos_num(val: Any) -> bool:
         return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
 
     design_cap: float | None = None
     full_cap: float | None = None
-    static_rows = [r for r in (static_data or []) if isinstance(r, dict)]
-    full_rows = [r for r in (full_data or []) if isinstance(r, dict)]
+    cycle_count: int | None = None
+    source_label = "wmi:root\\wmi"
+    wmi_err: str | None = static_err or full_err
 
-    static_by_inst = {
-        str(r.get("InstanceName")).strip().lower(): r.get("DesignedCapacity")
-        for r in static_rows
-        if r.get("InstanceName")
-    }
-    full_by_inst = {
-        str(r.get("InstanceName")).strip().lower(): r.get("FullChargedCapacity")
-        for r in full_rows
-        if r.get("InstanceName")
-    }
-    shared_instances = [k for k in static_by_inst if k in full_by_inst]
-    if shared_instances:
-        matched_pairs = [
-            (float(static_by_inst[k]), float(full_by_inst[k]))
-            for k in shared_instances
-            if _is_pos_num(static_by_inst[k]) and _is_pos_num(full_by_inst[k])
-        ]
-        if matched_pairs:
-            design_cap = sum(d for d, _ in matched_pairs)
-            full_cap = sum(f for _, f in matched_pairs)
-    elif static_rows and full_rows:
-        raw_d = static_rows[0].get("DesignedCapacity")
-        raw_f = full_rows[0].get("FullChargedCapacity")
-        if _is_pos_num(raw_d) and _is_pos_num(raw_f):
-            design_cap = float(raw_d)
-            full_cap = float(raw_f)
+    if not wmi_err:
+        static_rows = [r for r in (static_data or []) if isinstance(r, dict)]
+        full_rows = [r for r in (full_data or []) if isinstance(r, dict)]
 
-    if design_cap is not None and full_cap is not None:
-        health_pct = round((float(full_cap) / float(design_cap)) * 100.0, 1)
-        if health_pct > 115.0 or health_pct <= 0.0:
+        static_by_inst = {
+            str(r.get("InstanceName")).strip().lower(): r.get("DesignedCapacity")
+            for r in static_rows
+            if r.get("InstanceName")
+        }
+        full_by_inst = {
+            str(r.get("InstanceName")).strip().lower(): r.get("FullChargedCapacity")
+            for r in full_rows
+            if r.get("InstanceName")
+        }
+        shared_instances = [k for k in static_by_inst if k in full_by_inst]
+        if shared_instances:
+            matched_pairs = [
+                (float(static_by_inst[k]), float(full_by_inst[k]))
+                for k in shared_instances
+                if _is_pos_num(static_by_inst[k]) and _is_pos_num(full_by_inst[k])
+            ]
+            if matched_pairs:
+                design_cap = sum(d for d, _ in matched_pairs)
+                full_cap = sum(f for _, f in matched_pairs)
+        elif static_rows and full_rows:
+            raw_d = static_rows[0].get("DesignedCapacity")
+            raw_f = full_rows[0].get("FullChargedCapacity")
+            if _is_pos_num(raw_d) and _is_pos_num(raw_f):
+                design_cap = float(raw_d)
+                full_cap = float(raw_f)
+
+    # Fallback to powercfg /batteryreport /xml when root\wmi fails or exposes no valid capacity
+    if design_cap is None or full_cap is None:
+        fb_design, fb_full, fb_cycles, fb_err = _collect_battery_via_powercfg()
+        if fb_err is None and fb_design is not None and fb_full is not None:
+            design_cap = fb_design
+            full_cap = fb_full
+            cycle_count = fb_cycles
+            source_label = "powercfg:batteryreport_xml"
+        else:
+            combined_err = wmi_err or fb_err or "Battery health unavailable"
+            if wmi_err:
+                errors.append(f"Battery WMI health query failed: {wmi_err}")
+            if fb_err:
+                errors.append(f"Battery XML fallback failed: {fb_err}")
             metrics.append(
                 Metric(
                     "hardware.battery.health_percent",
                     None,
                     "%",
-                    MetricStatus.UNAVAILABLE,
-                    "wmi:root\\wmi",
-                    f"Battery capacity values appear unit-incompatible (full={full_cap}, design={design_cap})",
+                    _error_status(combined_err),
+                    source_label,
+                    f"Unable to read battery design/full capacity: {combined_err}",
                 )
             )
             return metrics, alerts, errors
 
-        if health_pct < 60.0:
-            b_status = MetricStatus.CRITICAL
-            b_reason = f"Significant battery wear ({health_pct:.1f}% of design capacity)"
-        elif health_pct < 80.0:
-            b_status = MetricStatus.WARNING
-            b_reason = f"Moderate battery wear ({health_pct:.1f}% of design capacity)"
-        else:
-            b_status = MetricStatus.HEALTHY
-            b_reason = f"Full={int(full_cap)} / Design={int(design_cap)}"
-
-        metrics.append(
-            Metric(
-                "hardware.battery.health_percent",
-                health_pct,
-                "%",
-                b_status,
-                "wmi:root\\wmi",
-                b_reason,
-            )
-        )
-        if b_status in (MetricStatus.WARNING, MetricStatus.CRITICAL):
-            alerts.append(
-                Alert(
-                    alert_id="hardware.battery_degraded",
-                    category=AlertCategory.HEALTH,
-                    severity=AlertSeverity.CRITICAL if b_status == MetricStatus.CRITICAL else AlertSeverity.WARNING,
-                    summary=f"Battery capacity degraded to {health_pct:.1f}% of design capacity",
-                    evidence=f"root\\wmi: FullChargedCapacity={full_cap}, DesignedCapacity={design_cap}",
-                    confidence="high",
-                    fix_hint="Run `powercfg /batteryreport` manually to inspect full cycle history and consider battery calibration or replacement.",
-                    blast_radius=BlastRadius.SAFE,
-                    dedup_key="hardware.battery_degraded",
-                )
-            )
-    else:
+    health_pct = round((float(full_cap) / float(design_cap)) * 100.0, 1)
+    if health_pct > 115.0 or health_pct <= 0.0:
         metrics.append(
             Metric(
                 "hardware.battery.health_percent",
                 None,
                 "%",
                 MetricStatus.UNAVAILABLE,
-                "wmi:root\\wmi",
-                "Battery design or full-charge capacity missing or non-positive",
+                source_label,
+                f"Battery capacity values appear unit-incompatible (full={full_cap}, design={design_cap})",
+            )
+        )
+        return metrics, alerts, errors
+
+    if health_pct < 60.0:
+        b_status = MetricStatus.CRITICAL
+        b_reason = f"Significant battery wear ({health_pct:.1f}% of design capacity)"
+    elif health_pct < 80.0:
+        b_status = MetricStatus.WARNING
+        b_reason = f"Moderate battery wear ({health_pct:.1f}% of design capacity)"
+    else:
+        b_status = MetricStatus.HEALTHY
+        b_reason = f"Full={int(full_cap)} / Design={int(design_cap)}"
+
+    metrics.append(
+        Metric(
+            "hardware.battery.health_percent",
+            health_pct,
+            "%",
+            b_status,
+            source_label,
+            b_reason,
+        )
+    )
+    if cycle_count is not None:
+        metrics.append(
+            Metric(
+                "hardware.battery.cycle_count",
+                cycle_count,
+                "cycles",
+                MetricStatus.HEALTHY,
+                source_label,
+                f"{cycle_count} reported charge cycles",
+            )
+        )
+    if b_status in (MetricStatus.WARNING, MetricStatus.CRITICAL):
+        alerts.append(
+            Alert(
+                alert_id="hardware.battery_degraded",
+                category=AlertCategory.HEALTH,
+                severity=AlertSeverity.CRITICAL if b_status == MetricStatus.CRITICAL else AlertSeverity.WARNING,
+                summary=f"Battery capacity degraded to {health_pct:.1f}% of design capacity",
+                evidence=f"{source_label}: FullChargedCapacity={full_cap}, DesignedCapacity={design_cap}",
+                confidence="high",
+                fix_hint="Run `powercfg /batteryreport` manually to inspect full cycle history and consider battery calibration or replacement.",
+                blast_radius=BlastRadius.SAFE,
+                dedup_key="hardware.battery_degraded",
             )
         )
 
     return metrics, alerts, errors
+
+
+def _get_volume_free_bytes(volume_path: str) -> tuple[int | None, int]:
+    """Query free bytes on a Windows volume GUID path via Win32 GetDiskFreeSpaceExW (no mounting)."""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        free_avail = ctypes.c_ulonglong(0)
+        total_bytes = ctypes.c_ulonglong(0)
+        total_free = ctypes.c_ulonglong(0)
+        ok = kernel32.GetDiskFreeSpaceExW(
+            ctypes.c_wchar_p(volume_path),
+            ctypes.byref(free_avail),
+            ctypes.byref(total_bytes),
+            ctypes.byref(total_free),
+        )
+        if not ok:
+            return None, int(ctypes.get_last_error())
+        return int(free_avail.value), 0
+    except (AttributeError, OSError):
+        return None, -1
+
+
+def _collect_efi_free_mb() -> tuple[Metric, str | None]:
+    """Read EFI System Partition free MB directly via \\\\?\\Volume{...}\\ without mounting."""
+    disk_cmd = (
+        "Get-Disk | Select-Object Number, PartitionStyle, IsBoot, IsSystem "
+        "| ConvertTo-Json -Compress"
+    )
+    disks, disk_err = run_powershell_json(disk_cmd, expect_list=True)
+    if disk_err is not None:
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                _error_status(disk_err),
+                "cim:Get-Disk",
+                f"Unable to query system disk for EFI check: {disk_err}",
+            ),
+            f"EFI disk query failed: {disk_err}",
+        )
+
+    sys_disk = next((d for d in (disks or []) if d.get("IsSystem") or d.get("IsBoot")), None)
+    if sys_disk is None and disks:
+        sys_disk = disks[0]
+    if sys_disk is None:
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                MetricStatus.UNAVAILABLE,
+                "cim:Get-Disk",
+                "No system disk returned for EFI inspection",
+            ),
+            None,
+        )
+
+    style = str(sys_disk.get("PartitionStyle") or "").strip().upper()
+    if style == "MBR":
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                MetricStatus.UNSUPPORTED,
+                "cim:Get-Disk",
+                "not_applicable: System disk uses MBR partition style (no EFI System Partition)",
+            ),
+            None,
+        )
+
+    efi_cmd = (
+        f"Get-Partition | Where-Object {{ $_.GptType -eq '{_EFI_GPT_GUID}' }} "
+        "| Select-Object DiskNumber, PartitionNumber, Size, AccessPaths "
+        "| ConvertTo-Json -Compress"
+    )
+    efi_parts, efi_err = run_powershell_json(efi_cmd, expect_list=True)
+    if efi_err is not None:
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                _error_status(efi_err),
+                "cim:Get-Partition",
+                f"Unable to query EFI partition metadata: {efi_err}",
+            ),
+            f"EFI partition query failed: {efi_err}",
+        )
+
+    if not efi_parts:
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                MetricStatus.UNSUPPORTED,
+                "cim:Get-Partition",
+                "not_applicable: No GPT EFI System Partition present",
+            ),
+            None,
+        )
+
+    disk_num = sys_disk.get("Number")
+    efi_part = next((p for p in efi_parts if p.get("DiskNumber") == disk_num), efi_parts[0])
+    raw_paths = efi_part.get("AccessPaths") or []
+    if isinstance(raw_paths, str):
+        raw_paths = [raw_paths]
+    vol_path = next(
+        (str(p) for p in raw_paths if isinstance(p, str) and p.lower().startswith("\\\\?\\volume{")),
+        None,
+    )
+    if not vol_path:
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                MetricStatus.UNAVAILABLE,
+                "cim:Get-Partition",
+                "EFI Volume GUID path unavailable (never mounted per read-only policy)",
+            ),
+            None,
+        )
+
+    free_bytes, win_err = _get_volume_free_bytes(vol_path)
+    if free_bytes is None:
+        if win_err == 5:
+            return (
+                Metric(
+                    "hardware.efi_partition.free_mb",
+                    None,
+                    "MB",
+                    MetricStatus.PERMISSION_DENIED,
+                    "win32:GetDiskFreeSpaceExW",
+                    "Access denied reading EFI volume free space without elevation (Win32 error 5)",
+                ),
+                None,
+            )
+        return (
+            Metric(
+                "hardware.efi_partition.free_mb",
+                None,
+                "MB",
+                MetricStatus.UNAVAILABLE,
+                "win32:GetDiskFreeSpaceExW",
+                f"Unable to query EFI volume free space (Win32 error {win_err})",
+            ),
+            None,
+        )
+
+    free_mb = round(free_bytes / _BYTES_PER_MB, 1)
+    if free_mb < 15.0:
+        efi_status = MetricStatus.CRITICAL
+        efi_reason = f"EFI System Partition critically low ({free_mb:.1f} MB free)"
+    elif free_mb < 35.0:
+        efi_status = MetricStatus.WARNING
+        efi_reason = f"EFI System Partition low ({free_mb:.1f} MB free)"
+    else:
+        efi_status = MetricStatus.HEALTHY
+        efi_reason = "Queried directly via volume GUID path (unmounted)"
+    return (
+        Metric(
+            "hardware.efi_partition.free_mb",
+            free_mb,
+            "MB",
+            efi_status,
+            "win32:GetDiskFreeSpaceExW",
+            efi_reason,
+        ),
+        None,
+    )
+
+
+def _collect_cpu_throttling() -> tuple[Metric, str | None]:
+    """Zero-driver CPU performance/frequency throttling check via Windows perf counters."""
+    cmd = (
+        "Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation "
+        "-Filter \"Name='_Total'\" -ErrorAction Stop "
+        "| Select-Object Name, PercentProcessorPerformance, PercentofMaximumFrequency "
+        "| ConvertTo-Json -Compress"
+    )
+    data, err = run_powershell_json(cmd, expect_list=False)
+    if err is not None:
+        return (
+            Metric(
+                "hardware.cpu.performance_percent",
+                None,
+                "%",
+                _error_status(err),
+                "cim:ProcessorInformation",
+                f"CPU performance counter unavailable: {err}",
+            ),
+            None,
+        )
+
+    if not isinstance(data, dict):
+        return (
+            Metric(
+                "hardware.cpu.performance_percent",
+                None,
+                "%",
+                MetricStatus.UNAVAILABLE,
+                "cim:ProcessorInformation",
+                "CPU performance counter returned no data",
+            ),
+            None,
+        )
+
+    perf = data.get("PercentProcessorPerformance")
+    max_freq = data.get("PercentofMaximumFrequency")
+    if max_freq is None:
+        max_freq = data.get("PercentOfMaximumFrequency")
+
+    if not (isinstance(perf, (int, float)) and not isinstance(perf, bool) and perf >= 0):
+        return (
+            Metric(
+                "hardware.cpu.performance_percent",
+                None,
+                "%",
+                MetricStatus.UNAVAILABLE,
+                "cim:ProcessorInformation",
+                "PercentProcessorPerformance not exposed by platform",
+            ),
+            None,
+        )
+
+    perf_int = int(round(float(perf)))
+    freq_note = (
+        f", max_freq={int(round(float(max_freq)))}%"
+        if isinstance(max_freq, (int, float)) and not isinstance(max_freq, bool)
+        else ""
+    )
+    if perf_int < 60:
+        status = MetricStatus.WARNING
+        reason = f"Possible CPU frequency/power throttling observed ({perf_int}%{freq_note})"
+    else:
+        status = MetricStatus.HEALTHY
+        reason = f"Zero-driver CPU performance counter ({perf_int}%{freq_note})"
+    return (
+        Metric(
+            "hardware.cpu.performance_percent",
+            perf_int,
+            "%",
+            status,
+            "cim:ProcessorInformation",
+            reason,
+        ),
+        None,
+    )
 
 
 def _collect_thermal() -> tuple[Metric, str | None]:
@@ -664,6 +1019,9 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
         "wireguard",
         "zerotier",
         "tailscale",
+        "npcap",
+        "vmware",
+        "virtualbox",
     )
     wireless_tokens = (
         "wi-fi",
@@ -696,7 +1054,7 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
             for r in physical_net
             if any(tok in str(r.get("DeviceName", "")).lower() for tok in wireless_tokens)
         ),
-        physical_net[0] if physical_net else None,
+        None,
     )
     audio = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "media"), None)
 
@@ -710,6 +1068,17 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
                     MetricStatus.HEALTHY,
                     "cim:Win32_PnPSignedDriver",
                     f"{row.get('DeviceName', key)} (compared against local baseline only)",
+                )
+            )
+        elif key == "wifi":
+            metrics.append(
+                Metric(
+                    "hardware.driver.wifi.version",
+                    None,
+                    "version",
+                    MetricStatus.UNSUPPORTED,
+                    "cim:Win32_PnPSignedDriver",
+                    "not_applicable: No physical Wi-Fi adapter detected",
                 )
             )
         else:
@@ -859,6 +1228,16 @@ def collect_hardware_smart() -> CheckResult:
     metrics.append(thermal_metric)
     if thermal_err:
         errors.append(thermal_err)
+
+    cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
+    metrics.append(cpu_throttle_metric)
+    if cpu_throttle_err:
+        errors.append(cpu_throttle_err)
+
+    efi_metric, efi_err = _collect_efi_free_mb()
+    metrics.append(efi_metric)
+    if efi_err:
+        errors.append(efi_err)
 
     bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
     metrics.extend(bios_drv_metrics)

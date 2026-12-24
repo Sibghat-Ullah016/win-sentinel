@@ -407,6 +407,82 @@ class TestBaselineSafetyAndTrends:
             single_report = analyze_snapshot(current, history=[h1_unavail, h2])
         assert single_report.trends == []
 
+    def test_new_bloat_watchdog_detects_added_startup_items_and_skips_init_and_first_run(self) -> None:
+        def _with_startup_items(snap: dict, items: str, mode: str = "run") -> dict:
+            snap["mode"] = mode
+            snap["collectors"][0]["metrics"].append(
+                {
+                    "name": "startup.user_installed.items",
+                    "value": items,
+                    "unit": "list",
+                    "status": "healthy",
+                    "source": "aggregated",
+                    "reason": "",
+                }
+            )
+            return snap
+
+        base = _with_startup_items(_make_snapshot(), "Obsidian; KDE Connect.lnk")
+        curr = _with_startup_items(
+            _make_snapshot(),
+            r"Obsidian; KDE Connect.lnk; C:\Users\alice_dev\AppData\ShadyUpdater.exe",
+        )
+
+        # First run (no baseline, no history) -> NO false new bloat alert
+        first_rep = analyze_snapshot(curr)
+        assert first_rep.new_startup_items == []
+        assert not any(a["alert_id"] == "startup.new_bloat_added" for a in first_rep.active_alerts)
+
+        # --init mode -> NO false new bloat alert even if baseline provided
+        init_snap = _with_startup_items(_make_snapshot(), "Obsidian; NewApp", mode="init")
+        init_rep = analyze_snapshot(init_snap, baseline=base)
+        assert init_rep.new_startup_items == []
+
+        # Subsequent --run -> detects exact newly added item, redacted
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            run_rep = analyze_snapshot(curr, baseline=base)
+
+        assert len(run_rep.new_startup_items) == 1
+        assert "ShadyUpdater.exe" in run_rep.new_startup_items[0]
+        assert "alice_dev" not in run_rep.new_startup_items[0]
+        assert any(d.metric == "startup.user_installed.items" for d in run_rep.config_drift)
+        bloat_alert = next(a for a in run_rep.active_alerts if a["alert_id"] == "startup.new_bloat_added")
+        assert bloat_alert["severity"] == "info"
+        assert "ShadyUpdater.exe" in bloat_alert["summary"]
+
+    def test_resolved_windows_update_alert_routed_to_resolved_and_does_not_penalize_stability(
+        self,
+    ) -> None:
+        snap = _make_snapshot()
+        snap["collectors"][4]["metrics"].append(
+            {
+                "name": "servicing.windows_update_failures.7d",
+                "value": 1,
+                "unit": "events",
+                "status": "healthy",
+                "source": "eventlog:WindowsUpdateClient",
+                "reason": "Resolved by later Event ID 19 at 2026-12-23T14:30:00Z",
+            }
+        )
+        snap["collectors"][4]["alerts"].append(
+            {
+                "alert_id": "servicing.windows_update_resolved",
+                "category": "config",
+                "severity": "info",
+                "summary": "Windows Update failure(s) resolved by later successful install",
+                "evidence": "Latest Event ID 19 (2026-12-23T14:30:00Z) > failure (2026-12-22T09:00:00Z)",
+                "confidence": "high",
+                "fix_hint": "No action needed.",
+                "blast_radius": "safe",
+                "dedup_key": "servicing.windows_update_resolved",
+            }
+        )
+        report = analyze_snapshot(snap)
+        assert report.stability.status == "stable"
+        assert report.stability.penalty_points == 0
+        assert not any(a["alert_id"] == "servicing.windows_update_resolved" for a in report.active_alerts)
+        assert any(a["alert_id"] == "servicing.windows_update_resolved" for a in report.resolved_alerts)
+
 
 class TestAlertCooldownAndEscalation:
     def test_suppresses_unchanged_repeat_within_7_days_but_surfaces_escalation(self) -> None:
