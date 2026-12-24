@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import json
+import os
+from collections import namedtuple
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.collectors import storage_hygiene
+from src.config import CulpritTarget
+from src.main import main, render_markdown_summary
+from src.models import AlertSeverity, MetricStatus, ModuleStatus
+
+FakePartition = namedtuple("FakePartition", ["device", "mountpoint", "fstype", "opts"])
+FakeUsage = namedtuple("FakeUsage", ["total", "used", "free", "percent"])
+
+GB = 1024**3
+
+
+def _make_usage(total_gb: float, free_gb: float) -> FakeUsage:
+    total = int(total_gb * GB)
+    free = int(free_gb * GB)
+    used = total - free
+    percent = round((used / total) * 100.0, 1) if total else 0.0
+    return FakeUsage(total=total, used=used, free=free, percent=percent)
+
+
+class TestVolumeThresholds:
+    @pytest.mark.parametrize(
+        ("total_gb", "free_gb", "expected_status", "expected_phrases"),
+        [
+            (256.0, 80.0, MetricStatus.HEALTHY, []),
+            # 20 GB / 100 GB = 20% (>= 15%) -> absolute GB rule only
+            (100.0, 20.0, MetricStatus.WARNING, ["25.0 GB", "absolute"]),
+            # 40 GB / 500 GB = 8% (>= 25 GB) -> percentage rule only
+            (500.0, 40.0, MetricStatus.WARNING, ["15.0%", "percentage"]),
+            # 12 GB / 256 GB = 4.7% -> both rules (and critical < 5%)
+            (256.0, 12.0, MetricStatus.CRITICAL, ["25.0 GB", "15.0%"]),
+        ],
+    )
+    def test_volume_threshold_rules_and_triggered_reason(
+        self,
+        total_gb: float,
+        free_gb: float,
+        expected_status: MetricStatus,
+        expected_phrases: list[str],
+    ) -> None:
+        partitions = [FakePartition("C:\\", "C:\\", "NTFS", "rw,fixed")]
+        usage = _make_usage(total_gb, free_gb)
+
+        with (
+            patch("src.collectors.storage_hygiene.psutil.disk_partitions", return_value=partitions),
+            patch("src.collectors.storage_hygiene.psutil.disk_usage", return_value=usage),
+        ):
+            metrics, alerts, errors = storage_hygiene._collect_volumes()
+
+        assert errors == []
+        free_gb_metric = next(m for m in metrics if m.name == "storage.volume.c.free_gb")
+        free_pct_metric = next(m for m in metrics if m.name == "storage.volume.c.free_percent")
+        assert free_gb_metric.status == expected_status
+        assert free_pct_metric.status == expected_status
+
+        if expected_status == MetricStatus.HEALTHY:
+            assert alerts == []
+        else:
+            assert len(alerts) == 1
+            for phrase in expected_phrases:
+                assert phrase.lower() in free_gb_metric.reason.lower()
+                assert phrase.lower() in alerts[0].evidence.lower()
+            if expected_status == MetricStatus.CRITICAL:
+                assert alerts[0].severity == AlertSeverity.CRITICAL
+            else:
+                assert alerts[0].severity == AlertSeverity.WARNING
+
+
+class TestPartitionStyleAndEfi:
+    def test_gpt_with_unmounted_efi_never_mounts_and_marks_unavailable(self) -> None:
+        disk_payload = [
+            {
+                "Number": 0,
+                "FriendlyName": "NVMe SSD",
+                "PartitionStyle": "GPT",
+                "IsBoot": True,
+                "IsSystem": True,
+            }
+        ]
+        efi_payload = [
+            {
+                "DiskNumber": 0,
+                "PartitionNumber": 1,
+                "Size": 260 * 1024 * 1024,
+                "DriveLetter": None,
+            }
+        ]
+
+        with patch(
+            "src.collectors.storage_hygiene.run_powershell_json",
+            side_effect=[(disk_payload, None), (efi_payload, None)],
+        ) as mock_ps:
+            metrics, errors = storage_hygiene._collect_partition_and_efi()
+
+        assert errors == []
+        style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
+        efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
+        assert style_metric.value == "GPT"
+        assert style_metric.status == MetricStatus.HEALTHY
+        assert efi_metric.value is None
+        assert efi_metric.status == MetricStatus.UNAVAILABLE
+        assert "unmounted" in efi_metric.reason.lower()
+
+        # Verify no mutating mount commands were ever passed to PowerShell
+        for call in mock_ps.call_args_list:
+            cmd = call.args[0].lower()
+            assert "mountvol" not in cmd
+            assert "set-partition" not in cmd
+            assert "add-partitionaccesspath" not in cmd
+
+    def test_mbr_marks_efi_unsupported(self) -> None:
+        disk_payload = [
+            {
+                "Number": 0,
+                "FriendlyName": "Legacy HDD",
+                "PartitionStyle": "MBR",
+                "IsBoot": True,
+                "IsSystem": True,
+            }
+        ]
+
+        with patch(
+            "src.collectors.storage_hygiene.run_powershell_json",
+            return_value=(disk_payload, None),
+        ):
+            metrics, errors = storage_hygiene._collect_partition_and_efi()
+
+        assert errors == []
+        style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
+        efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
+        assert style_metric.value == "MBR"
+        assert efi_metric.status == MetricStatus.UNSUPPORTED
+
+    def test_cim_resource_unavailable_maps_to_permission_denied(self) -> None:
+        cim_error = (
+            'exit_code_1:Exception calling "ProcessRecord": '
+            '"Access to a CIM resource was not available to the client."'
+        )
+        with patch(
+            "src.collectors.storage_hygiene.run_powershell_json",
+            return_value=(None, cim_error),
+        ):
+            metrics, errors = storage_hygiene._collect_partition_and_efi()
+
+        assert len(errors) == 1
+        style_metric = next(m for m in metrics if m.name == "storage.system_disk.partition_style")
+        efi_metric = next(m for m in metrics if m.name == "storage.efi_partition.free_mb")
+        assert style_metric.status == MetricStatus.PERMISSION_DENIED
+        assert efi_metric.status == MetricStatus.PERMISSION_DENIED
+
+
+class TestStorageSenseRegistry:
+    def test_storage_sense_missing_key_reports_unavailable(self) -> None:
+        with patch("src.collectors.storage_hygiene.winreg.OpenKey", side_effect=FileNotFoundError):
+            metric = storage_hygiene._collect_storage_sense()
+
+        assert metric.name == "storage.storage_sense.enabled"
+        assert metric.value is None
+        assert metric.status == MetricStatus.UNAVAILABLE
+
+    def test_storage_sense_enabled_reports_true(self) -> None:
+        mock_key = MagicMock()
+        mock_key.__enter__.return_value = mock_key
+        with (
+            patch("src.collectors.storage_hygiene.winreg.OpenKey", return_value=mock_key),
+            patch("src.collectors.storage_hygiene.winreg.QueryValueEx", return_value=(1, 4)),
+        ):
+            metric = storage_hygiene._collect_storage_sense()
+
+        assert metric.value is True
+        assert metric.status == MetricStatus.HEALTHY
+
+
+class TestBoundedCulpritScan:
+    def test_skips_reparse_points_and_symlinks(self, tmp_path: Path) -> None:
+        import stat
+
+        scan_root = tmp_path / "downloads"
+        scan_root.mkdir()
+        real_file = scan_root / "installer.bin"
+        real_file.write_bytes(b"x" * 1024)
+
+        reparse_dir = scan_root / "linked_junction"
+        reparse_dir.mkdir()
+        (reparse_dir / "inside_junction.bin").write_bytes(b"y" * 50_000)
+
+        symlink_file = scan_root / "symlinked_file.bin"
+        symlink_file.write_bytes(b"z" * 20_000)
+
+        real_scandir = os.scandir
+
+        class _WrappedEntry:
+            def __init__(self, inner: os.DirEntry[str]) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_symlink(self) -> bool:
+                if Path(self.path) == symlink_file:
+                    return True
+                return self._inner.is_symlink()
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                st = self._inner.stat(follow_symlinks=follow_symlinks)
+                if Path(self.path) == reparse_dir:
+                    mock_st = MagicMock(wraps=st)
+                    mock_st.st_mode = st.st_mode
+                    mock_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                    return mock_st
+                return st
+
+        class _WrappedScandir:
+            def __init__(self, path: os.PathLike[str] | str) -> None:
+                self._ctx = real_scandir(path)
+
+            def __enter__(self):
+                entries = self._ctx.__enter__()
+                return (_WrappedEntry(e) for e in entries)
+
+            def __exit__(self, *args):
+                return self._ctx.__exit__(*args)
+
+        with patch("src.collectors.storage_hygiene.os.scandir", side_effect=_WrappedScandir):
+            stats = storage_hygiene.scan_directory_bounded(scan_root)
+
+        assert stats.exists is True
+        assert stats.total_bytes == 1024
+        assert stats.file_count == 1
+        assert stats.skipped_reparse == 2
+
+    def test_enforces_depth_and_file_caps_and_handles_access_denied(self, tmp_path: Path) -> None:
+        root = tmp_path / "cache"
+        deep = root / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (root / "f1.bin").write_bytes(b"1" * 100)
+        (root / "a" / "f2.bin").write_bytes(b"2" * 200)
+        (deep / "too_deep.bin").write_bytes(b"3" * 9999)
+
+        depth_stats = storage_hygiene.scan_directory_bounded(root, max_depth=1, max_files=100)
+        assert depth_stats.hit_depth_cap is True
+        assert depth_stats.total_bytes == 300
+
+        file_cap_stats = storage_hygiene.scan_directory_bounded(root, max_depth=4, max_files=1)
+        assert file_cap_stats.hit_file_cap is True
+        assert file_cap_stats.file_count == 1
+
+        locked_dir = root / "locked"
+        locked_dir.mkdir()
+        real_scandir = os.scandir
+
+        def fake_scandir(path: os.PathLike[str] | str):
+            if Path(path) == locked_dir:
+                raise PermissionError("Access denied")
+            return real_scandir(path)
+
+        with patch("src.collectors.storage_hygiene.os.scandir", side_effect=fake_scandir):
+            perm_stats = storage_hygiene.scan_directory_bounded(root, max_depth=4, max_files=100)
+
+        assert perm_stats.skipped_access_denied == 1
+
+    def test_wsl_vhdx_target_includes_virtual_fs_caveat(self, tmp_path: Path) -> None:
+        wsl_dir = tmp_path / "wsl"
+        wsl_dir.mkdir()
+        (wsl_dir / "ext4.vhdx").write_bytes(b"0" * 4096)
+        (wsl_dir / "ignored.txt").write_bytes(b"1" * 8192)
+
+        targets = [
+            CulpritTarget(
+                key="wsl_vhdx",
+                label="WSL Virtual Disks (.vhdx)",
+                paths=(wsl_dir,),
+                match_extensions=(".vhdx",),
+                note="Host .vhdx file size does not equal live virtual filesystem usage.",
+            )
+        ]
+
+        metrics = storage_hygiene._collect_culprit_targets(targets)
+        assert len(metrics) == 1
+        assert metrics[0].name == "storage.culprit.wsl_vhdx.size_gb"
+        assert metrics[0].status == MetricStatus.HEALTHY
+        assert "does not equal live virtual filesystem usage" in metrics[0].reason.lower()
+
+
+class TestCliZeroBaselineMutation:
+    def test_dry_run_prints_plan_without_running_collectors_or_writing_files(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+
+        with patch("src.main.collect_storage_hygiene") as mock_collector:
+            rc = main(["--dry-run", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        mock_collector.assert_not_called()
+        assert not data_dir.exists()
+        out = capsys.readouterr().out
+        assert "storage_hygiene" in out
+        assert "25.0 GB" in out
+        assert "15.0%" in out
+
+    def test_portable_audit_never_creates_or_modifies_baseline_or_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        baseline_file = data_dir / "baseline.json"
+        original_baseline = {"schema_version": 1, "marker": "do-not-touch"}
+        baseline_file.write_text(json.dumps(original_baseline), encoding="utf-8")
+
+        fake_result = storage_hygiene.CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            duration_ms=10,
+            requires_admin=False,
+            metrics=[],
+            alerts=[],
+            errors=[],
+        )
+
+        with patch("src.main.collect_storage_hygiene", return_value=fake_result):
+            rc = main(["--portable-audit", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        assert json.loads(baseline_file.read_text(encoding="utf-8")) == original_baseline
+        assert not (data_dir / "state.json").exists()
+        assert not (data_dir / "history").exists()
+        out = capsys.readouterr().out
+        assert "# win-sentinel" in out
+        assert "storage_hygiene" in out
+
+    def test_markdown_summary_sanitizes_multiline_reasons_in_table_rows(self) -> None:
+        snapshot = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T00:00:00Z",
+            "mode": "portable_audit",
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "partial",
+                    "duration_ms": 5,
+                    "metrics": [
+                        {
+                            "name": "storage.system_disk.partition_style",
+                            "value": None,
+                            "unit": "style",
+                            "status": "permission_denied",
+                            "source": "cim:Get-Disk",
+                            "reason": "Line one\r\nLine two | piped",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                }
+            ],
+        }
+
+        md = render_markdown_summary(snapshot)
+        metric_rows = [line for line in md.splitlines() if "`storage.system_disk.partition_style`" in line]
+        assert len(metric_rows) == 1
+        assert "Line one Line two \\| piped" in metric_rows[0]
