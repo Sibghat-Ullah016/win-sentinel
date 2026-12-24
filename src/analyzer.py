@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from src.config import MAX_HISTORY_RUNS
+from src.fix_guides import enrich_alert_with_fix_guide
+from src.models import SCHEMA_VERSION, utc_now_iso
+
+COOLDOWN_DAYS: int = 7
+AVAILABLE_METRIC_STATUSES: frozenset[str] = frozenset({"healthy", "warning", "critical"})
+UNAVAILABLE_METRIC_STATUSES: frozenset[str] = frozenset(
+    {"unavailable", "unsupported", "permission_denied", "error"}
+)
+SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "critical": 2}
+
+_DRIFT_METRICS: tuple[tuple[str, str], ...] = (
+    ("power.fast_startup.enabled", "Fast Startup"),
+    ("power.pcie_aspm.ac", "PCIe ASPM (AC)"),
+    ("power.pcie_aspm.dc", "PCIe ASPM (DC)"),
+    ("power.active_plan", "Active Power Plan"),
+    ("startup.edge.background_mode", "Edge Background Mode"),
+    ("startup.edge.startup_boost", "Edge Startup Boost"),
+    ("startup.onedrive.autostart", "OneDrive Auto-Start"),
+    ("startup.hkcu_run.count", "HKCU Run Startup Entries"),
+    ("startup.hklm_run.count", "HKLM Run Startup Entries"),
+    ("startup.hklm_wow64_run.count", "HKLM WOW64 Run Startup Entries"),
+    ("startup.folder_user.count", "User Startup Folder Entries"),
+    ("startup.folder_common.count", "Common Startup Folder Entries"),
+    ("startup.logon_tasks.count", "Logon Scheduled Tasks"),
+    ("startup.uwp_tasks.count", "UWP Startup Tasks"),
+    ("hardware.bios.version", "BIOS Version"),
+    ("hardware.driver.gpu.version", "GPU Driver Version"),
+    ("hardware.driver.wifi.version", "Wi-Fi Driver Version"),
+    ("hardware.driver.audio.version", "Audio Driver Version"),
+    ("hardware.tpm.ready", "TPM Ready State"),
+    ("hardware.secure_boot.enabled", "Secure Boot State"),
+    ("security.defender.realtime_protection", "Defender Real-Time Protection"),
+    ("security.defender.tamper_protection", "Defender Tamper Protection"),
+    ("storage.storage_sense.enabled", "Storage Sense"),
+)
+
+_STARTUP_COUNT_METRICS: tuple[str, ...] = (
+    "startup.hkcu_run.count",
+    "startup.hklm_run.count",
+    "startup.hklm_wow64_run.count",
+    "startup.folder_user.count",
+    "startup.folder_common.count",
+    "startup.logon_tasks.count",
+    "startup.uwp_tasks.count",
+)
+
+
+@dataclass
+class CoverageSummary:
+    collectors_completed: int
+    collectors_total: int
+    metrics_available: int
+    metrics_total: int
+    unavailable_domains: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "collectors_completed": self.collectors_completed,
+            "collectors_total": self.collectors_total,
+            "metrics_available": self.metrics_available,
+            "metrics_total": self.metrics_total,
+            "unavailable_domains": list(self.unavailable_domains),
+        }
+
+
+@dataclass
+class DomainAssessment:
+    status: str
+    reasons: list[str] = field(default_factory=list)
+    penalty_points: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "reasons": list(self.reasons),
+            "penalty_points": self.penalty_points,
+        }
+
+
+@dataclass
+class DriftObservation:
+    metric: str
+    label: str
+    baseline_value: Any
+    current_value: Any
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "label": self.label,
+            "baseline_value": self.baseline_value,
+            "current_value": self.current_value,
+            "summary": self.summary,
+        }
+
+
+@dataclass
+class TrendObservation:
+    metric: str
+    direction: str
+    delta: float
+    unit: str
+    snapshots_compared: int
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "direction": self.direction,
+            "delta": self.delta,
+            "unit": self.unit,
+            "snapshots_compared": self.snapshots_compared,
+            "summary": self.summary,
+        }
+
+
+@dataclass
+class AnalysisReport:
+    schema_version: int
+    analyzed_at: str
+    coverage: CoverageSummary
+    health: DomainAssessment
+    stability: DomainAssessment
+    config_drift: list[DriftObservation]
+    baseline_status: str
+    baseline_note: str
+    trends: list[TrendObservation]
+    active_alerts: list[dict[str, Any]]
+    suppressed_cooldown_alerts: list[dict[str, Any]]
+    updated_state: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "analyzed_at": self.analyzed_at,
+            "coverage": self.coverage.to_dict(),
+            "health": self.health.to_dict(),
+            "stability": self.stability.to_dict(),
+            "config_drift": [d.to_dict() for d in self.config_drift],
+            "baseline_status": self.baseline_status,
+            "baseline_note": self.baseline_note,
+            "trends": [t.to_dict() for t in self.trends],
+            "active_alerts": list(self.active_alerts),
+            "suppressed_cooldown_alerts": list(self.suppressed_cooldown_alerts),
+        }
+
+
+def _index_metrics(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for collector in snapshot.get("collectors", []):
+        for metric in collector.get("metrics", []):
+            name = metric.get("name")
+            if isinstance(name, str):
+                indexed[name] = metric
+    return indexed
+
+
+def _is_available(metric: dict[str, Any] | None) -> bool:
+    if not isinstance(metric, dict):
+        return False
+    return (
+        str(metric.get("status") or "") in AVAILABLE_METRIC_STATUSES
+        and metric.get("value") is not None
+    )
+
+
+def _as_number(metric: dict[str, Any] | None) -> float | None:
+    if not _is_available(metric):
+        return None
+    assert metric is not None
+    val = metric.get("value")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _compute_coverage(snapshot: dict[str, Any]) -> CoverageSummary:
+    collectors = snapshot.get("collectors", [])
+    collectors_total = len(collectors)
+    collectors_completed = sum(
+        1 for c in collectors if str(c.get("status") or "") in ("ok", "partial")
+    )
+
+    metrics_total = 0
+    metrics_available = 0
+    unavailable_domains: list[str] = []
+
+    for collector in collectors:
+        mod = str(collector.get("module") or "unknown")
+        mod_status = str(collector.get("status") or "")
+        metrics = collector.get("metrics", [])
+        metrics_total += len(metrics)
+
+        unavail_counts: Counter[str] = Counter()
+        for metric in metrics:
+            m_status = str(metric.get("status") or "")
+            if m_status in AVAILABLE_METRIC_STATUSES:
+                metrics_available += 1
+            elif m_status in UNAVAILABLE_METRIC_STATUSES:
+                unavail_counts[m_status] += 1
+
+        if mod_status in ("error", "skipped_admin"):
+            unavailable_domains.append(f"{mod}: collector {mod_status}")
+        elif unavail_counts:
+            breakdown = ", ".join(f"{cnt} {st}" for st, cnt in sorted(unavail_counts.items()))
+            unavailable_domains.append(f"{mod}: {breakdown}")
+
+    return CoverageSummary(
+        collectors_completed=collectors_completed,
+        collectors_total=collectors_total,
+        metrics_available=metrics_available,
+        metrics_total=metrics_total,
+        unavailable_domains=unavailable_domains,
+    )
+
+
+def _assess_health(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
+    critical_reasons: list[str] = []
+    warning_reasons: list[str] = []
+
+    core_disk_metrics = [
+        m
+        for name, m in metrics.items()
+        if (name.startswith("hardware.disk.") and name.endswith(".health_status"))
+        or name == "hardware.disk.health_status"
+    ]
+    core_disk_available = any(_is_available(m) for m in core_disk_metrics)
+
+    def _is_health_metric(name: str) -> bool:
+        if name.startswith("hardware.disk."):
+            return True
+        if name in (
+            "hardware.battery.health_percent",
+            "hardware.thermal.max_celsius",
+            "security.defender.realtime_protection",
+        ):
+            return True
+        if name.startswith("storage.volume.") and (
+            name.endswith(".free_gb") or name.endswith(".free_percent")
+        ):
+            return True
+        return False
+
+    seen_volumes: set[str] = set()
+    for name, metric in sorted(metrics.items()):
+        if not _is_health_metric(name):
+            continue
+        status = str(metric.get("status") or "")
+        if status not in ("warning", "critical"):
+            continue
+
+        # Deduplicate volume free_gb + free_percent into one clean health reason per volume
+        if name.startswith("storage.volume."):
+            parts = name.split(".")
+            if len(parts) >= 3:
+                vol_key = parts[2]
+                if vol_key in seen_volumes:
+                    continue
+                seen_volumes.add(vol_key)
+
+        reason = str(metric.get("reason") or f"{name} is {status} ({metric.get('value')})")
+        if status == "critical":
+            critical_reasons.append(f"{name}: {reason}")
+        else:
+            warning_reasons.append(f"{name}: {reason}")
+
+    if critical_reasons:
+        return DomainAssessment(status="critical", reasons=critical_reasons + warning_reasons)
+    if warning_reasons:
+        return DomainAssessment(status="warning", reasons=warning_reasons)
+
+    if not core_disk_available:
+        return DomainAssessment(
+            status="insufficient_data",
+            reasons=[
+                "Core storage reliability metrics are unavailable or permission_denied; "
+                "hardware health cannot be certified healthy."
+            ],
+        )
+
+    return DomainAssessment(
+        status="healthy",
+        reasons=["Verified storage reliability and hardware diagnostics show no warnings."],
+    )
+
+
+def _assess_stability(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
+    core_specs = (
+        ("stability.whea_errors.7d", 10, 30, "WHEA-Logger hardware error report(s) in last 7 days"),
+        (
+            "stability.unexpected_shutdowns.7d",
+            15,
+            30,
+            "unexpected shutdown(s) (Kernel-Power 41 — evidence only, not proof of overheating)",
+        ),
+        ("stability.gpu_driver_resets.7d", 5, 20, "display/GPU driver reset(s) in last 7 days"),
+        ("stability.audio_failures.7d", 5, 15, "audio subsystem failure(s) in last 7 days"),
+    )
+    servicing_specs = (
+        ("servicing.windows_update_failures.7d", 3, 10, "Windows Update failure(s) in last 7 days"),
+        ("servicing.cbs_errors.7d", 3, 10, "CBS/servicing error(s) in last 7 days"),
+    )
+
+    core_available = 0
+    penalty_points = 0
+    reasons: list[str] = []
+
+    for metric_name, per_event, cap, label in core_specs:
+        val = _as_number(metrics.get(metric_name))
+        if val is None:
+            continue
+        core_available += 1
+        count = int(val)
+        if count > 0:
+            pts = min(count * per_event, cap)
+            penalty_points += pts
+            reasons.append(f"{count} {label} (+{pts} capped/{cap})")
+
+    if core_available == 0:
+        return DomainAssessment(
+            status="insufficient_data",
+            reasons=[
+                "7-day System Event Log stability metrics are unavailable or permission_denied."
+            ],
+            penalty_points=0,
+        )
+
+    for metric_name, per_event, cap, label in servicing_specs:
+        val = _as_number(metrics.get(metric_name))
+        if val is None:
+            continue
+        count = int(val)
+        if count > 0:
+            pts = min(count * per_event, cap)
+            penalty_points += pts
+            reasons.append(f"{count} {label} (+{pts} capped/{cap})")
+
+    if penalty_points >= 30:
+        return DomainAssessment(status="unstable", reasons=reasons, penalty_points=penalty_points)
+    if penalty_points > 0:
+        return DomainAssessment(status="watch", reasons=reasons, penalty_points=penalty_points)
+
+    if core_available < len(core_specs):
+        return DomainAssessment(
+            status="insufficient_data",
+            reasons=[
+                f"Only {core_available}/{len(core_specs)} core 7-day stability event categories were accessible."
+            ],
+            penalty_points=0,
+        )
+
+    return DomainAssessment(
+        status="stable",
+        reasons=["No unexpected shutdowns, WHEA errors, or driver resets observed in last 7 days."],
+        penalty_points=0,
+    )
+
+
+def _compare_baseline(
+    snapshot: dict[str, Any],
+    baseline: dict[str, Any] | None,
+) -> tuple[list[DriftObservation], str, str]:
+    if baseline is None:
+        return [], "no_baseline", "No baseline.json present; run `--init` to establish a baseline."
+
+    current_ver = snapshot.get("schema_version", SCHEMA_VERSION)
+    base_ver = baseline.get("schema_version")
+    if base_ver != current_ver:
+        return (
+            [],
+            "schema_mismatch",
+            f"Baseline schema_version ({base_ver}) does not match current ({current_ver}); "
+            "skipping drift comparison. Re-run `--init` to refresh baseline.",
+        )
+
+    base_metrics = _index_metrics(baseline)
+    curr_metrics = _index_metrics(snapshot)
+    drifts: list[DriftObservation] = []
+
+    for metric_name, label in _DRIFT_METRICS:
+        base_m = base_metrics.get(metric_name)
+        curr_m = curr_metrics.get(metric_name)
+        # Never treat missing/unavailable/permission_denied metrics as 0 or drift
+        if not (_is_available(base_m) and _is_available(curr_m)):
+            continue
+        assert base_m is not None and curr_m is not None
+        b_val = base_m["value"]
+        c_val = curr_m["value"]
+        if b_val != c_val:
+            drifts.append(
+                DriftObservation(
+                    metric=metric_name,
+                    label=label,
+                    baseline_value=b_val,
+                    current_value=c_val,
+                    summary=f"{label} changed from {b_val!r} to {c_val!r}",
+                )
+            )
+
+    baseline_ts = baseline.get("collected_at", "unknown time")
+    note = f"Compared against baseline from {baseline_ts}."
+    return drifts, "compared", note
+
+
+def _compute_trends(
+    snapshot: dict[str, Any],
+    history: Sequence[dict[str, Any]],
+) -> list[TrendObservation]:
+    current_ver = snapshot.get("schema_version", SCHEMA_VERSION)
+    compatible_history = [
+        h for h in history if isinstance(h, dict) and h.get("schema_version") == current_ver
+    ]
+    window = compatible_history[-(MAX_HISTORY_RUNS - 1) :] + [snapshot]
+    if len(window) < 2:
+        return []
+
+    earliest = _index_metrics(window[0])
+    current = _index_metrics(window[-1])
+    n_snaps = len(window)
+    trends: list[TrendObservation] = []
+
+    # 1. Fixed volume free GB shifts (>= 1.0 GB delta)
+    for name in sorted(current):
+        if not (name.startswith("storage.volume.") and name.endswith(".free_gb")):
+            continue
+        start_val = _as_number(earliest.get(name))
+        end_val = _as_number(current.get(name))
+        if start_val is None or end_val is None:
+            continue
+        delta = round(end_val - start_val, 2)
+        if abs(delta) >= 1.0:
+            drive = name.split(".")[2].upper()
+            direction = "increased" if delta > 0 else "decreased"
+            trends.append(
+                TrendObservation(
+                    metric=name,
+                    direction=direction,
+                    delta=delta,
+                    unit="GB",
+                    snapshots_compared=n_snaps,
+                    summary=(
+                        f"{drive}: free space {direction} by {abs(delta):.2f} GB "
+                        f"({start_val:.2f} -> {end_val:.2f} GB; observed change across last {n_snaps} snapshots)"
+                    ),
+                )
+            )
+
+    # 2. Physical RAM utilization shifts (>= 5.0% delta)
+    ram_start = _as_number(earliest.get("memory.ram.used_percent"))
+    ram_end = _as_number(current.get("memory.ram.used_percent"))
+    if ram_start is not None and ram_end is not None:
+        ram_delta = round(ram_end - ram_start, 1)
+        if abs(ram_delta) >= 5.0:
+            direction = "increased" if ram_delta > 0 else "decreased"
+            trends.append(
+                TrendObservation(
+                    metric="memory.ram.used_percent",
+                    direction=direction,
+                    delta=ram_delta,
+                    unit="%",
+                    snapshots_compared=n_snaps,
+                    summary=(
+                        f"RAM utilization {direction} by {abs(ram_delta):.1f}% "
+                        f"({ram_start:.1f}% -> {ram_end:.1f}%; observed change across last {n_snaps} snapshots)"
+                    ),
+                )
+            )
+
+    # 3. Battery health % shifts (>= 1.0% delta)
+    batt_start = _as_number(earliest.get("hardware.battery.health_percent"))
+    batt_end = _as_number(current.get("hardware.battery.health_percent"))
+    if batt_start is not None and batt_end is not None:
+        batt_delta = round(batt_end - batt_start, 1)
+        if abs(batt_delta) >= 1.0:
+            direction = "increased" if batt_delta > 0 else "decreased"
+            trends.append(
+                TrendObservation(
+                    metric="hardware.battery.health_percent",
+                    direction=direction,
+                    delta=batt_delta,
+                    unit="%",
+                    snapshots_compared=n_snaps,
+                    summary=(
+                        f"Battery health {direction} by {abs(batt_delta):.1f}% "
+                        f"({batt_start:.1f}% -> {batt_end:.1f}%; observed change across last {n_snaps} snapshots)"
+                    ),
+                )
+            )
+
+    # 4. Aggregate startup entries across shared available sources only
+    shared_startup_start = 0
+    shared_startup_end = 0
+    shared_sources = 0
+    for name in _STARTUP_COUNT_METRICS:
+        s_val = _as_number(earliest.get(name))
+        e_val = _as_number(current.get(name))
+        if s_val is not None and e_val is not None:
+            shared_startup_start += int(s_val)
+            shared_startup_end += int(e_val)
+            shared_sources += 1
+
+    if shared_sources > 0:
+        startup_delta = float(shared_startup_end - shared_startup_start)
+        if abs(startup_delta) >= 1.0:
+            direction = "increased" if startup_delta > 0 else "decreased"
+            trends.append(
+                TrendObservation(
+                    metric="startup.total_count",
+                    direction=direction,
+                    delta=startup_delta,
+                    unit="count",
+                    snapshots_compared=n_snaps,
+                    summary=(
+                        f"Startup entries {direction} by {int(abs(startup_delta))} "
+                        f"({shared_startup_start} -> {shared_startup_end}; "
+                        f"observed change across last {n_snaps} snapshots)"
+                    ),
+                )
+            )
+
+    return trends
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _apply_alert_cooldown(
+    snapshot: dict[str, Any],
+    state: dict[str, Any] | None,
+    now_utc: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    # Deduplicate current snapshot alerts by dedup_key (retain highest severity)
+    deduped: dict[str, dict[str, Any]] = {}
+    for collector in snapshot.get("collectors", []):
+        for raw_alert in collector.get("alerts", []):
+            key = str(raw_alert.get("dedup_key") or raw_alert.get("alert_id") or "")
+            if not key:
+                continue
+            enriched = enrich_alert_with_fix_guide(raw_alert)
+            existing = deduped.get(key)
+            if existing is None or SEVERITY_RANK.get(
+                str(enriched.get("severity", "info")), 0
+            ) > SEVERITY_RANK.get(str(existing.get("severity", "info")), 0):
+                deduped[key] = enriched
+
+    now_iso = now_utc.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    prior_alerts = dict((state or {}).get("alerts", {}))
+    updated_alerts: dict[str, Any] = {k: dict(v) for k, v in prior_alerts.items() if isinstance(v, dict)}
+
+    active_alerts: list[dict[str, Any]] = []
+    suppressed_alerts: list[dict[str, Any]] = []
+    cooldown_window = timedelta(days=COOLDOWN_DAYS)
+
+    for key, alert in deduped.items():
+        curr_sev = str(alert.get("severity") or "info").lower()
+        curr_rank = SEVERITY_RANK.get(curr_sev, 0)
+        prev_record = updated_alerts.get(key)
+
+        if isinstance(prev_record, dict):
+            last_surfaced_dt = _parse_iso_utc(prev_record.get("last_surfaced_at"))
+            last_sev = str(prev_record.get("last_severity") or "info").lower()
+            last_rank = SEVERITY_RANK.get(last_sev, 0)
+
+            within_cooldown = (
+                last_surfaced_dt is not None and (now_utc - last_surfaced_dt) < cooldown_window
+            )
+            escalated = curr_rank > last_rank
+
+            if within_cooldown and not escalated:
+                suppressed = dict(alert)
+                suppressed["suppressed_cooldown"] = True
+                suppressed["cooldown_reason"] = (
+                    f"Unchanged repeat alert within {COOLDOWN_DAYS}-day cooldown "
+                    f"(last surfaced {prev_record.get('last_surfaced_at')})"
+                )
+                suppressed_alerts.append(suppressed)
+                updated_alerts[key] = {
+                    "last_seen_at": now_iso,
+                    "last_surfaced_at": prev_record.get("last_surfaced_at"),
+                    "last_severity": last_sev,
+                }
+                continue
+
+            if within_cooldown and escalated:
+                alert = dict(alert)
+                alert["escalated_from"] = last_sev
+
+        active_alerts.append(alert)
+        updated_alerts[key] = {
+            "last_seen_at": now_iso,
+            "last_surfaced_at": now_iso,
+            "last_severity": curr_sev,
+        }
+
+    new_state = dict(state or {})
+    new_state["schema_version"] = SCHEMA_VERSION
+    new_state["alerts"] = updated_alerts
+    return active_alerts, suppressed_alerts, new_state
+
+
+def analyze_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    baseline: dict[str, Any] | None = None,
+    history: Sequence[dict[str, Any]] = (),
+    state: dict[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> AnalysisReport:
+    """Analyze a collected snapshot into separated Health, Stability, Drift, Trends, and Cooldown Alerts."""
+    effective_now = (
+        now_utc
+        or _parse_iso_utc(snapshot.get("collected_at"))
+        or datetime.now(timezone.utc)
+    )
+    metrics = _index_metrics(snapshot)
+    coverage = _compute_coverage(snapshot)
+    health = _assess_health(metrics)
+    stability = _assess_stability(metrics)
+    config_drift, baseline_status, baseline_note = _compare_baseline(snapshot, baseline)
+    trends = _compute_trends(snapshot, history)
+    active_alerts, suppressed_alerts, updated_state = _apply_alert_cooldown(
+        snapshot, state, effective_now
+    )
+
+    return AnalysisReport(
+        schema_version=SCHEMA_VERSION,
+        analyzed_at=utc_now_iso(),
+        coverage=coverage,
+        health=health,
+        stability=stability,
+        config_drift=config_drift,
+        baseline_status=baseline_status,
+        baseline_note=baseline_note,
+        trends=trends,
+        active_alerts=active_alerts,
+        suppressed_cooldown_alerts=suppressed_alerts,
+        updated_state=updated_state,
+    )
