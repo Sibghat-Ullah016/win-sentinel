@@ -66,6 +66,38 @@ _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _ISO_UTC_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"
 )
+_INLINE_BACKTICK_RE = re.compile(r"`([^`\r\n]+)`")
+_COMMON_WORD_SAFELIST: frozenset[str] = frozenset(
+    {
+        "admin",
+        "user",
+        "pc",
+        "hp",
+        "dell",
+        "asus",
+        "acer",
+        "lenovo",
+        "intel",
+        "amd",
+        "pro",
+        "home",
+        "work",
+        "dev",
+    }
+)
+_PERMISSION_DENIED_LABELS: tuple[tuple[str, str], ...] = (
+    (".wear_percent", "SSD Wear %"),
+    (".temperature_c", "SSD Temp"),
+    (".read_errors_uncorrected", "SSD Error Counters"),
+    (".write_errors_uncorrected", "SSD Error Counters"),
+    ("hardware.secure_boot.enabled", "Secure Boot"),
+    ("hardware.tpm.ready", "TPM Status"),
+    ("storage.efi_partition.free_mb", "EFI Free MB"),
+    ("hardware.efi_partition.free_mb", "EFI Free MB"),
+    ("security.defender.", "Microsoft Defender"),
+    ("stability.", "System Event Logs"),
+    ("servicing.", "OS Servicing Logs"),
+)
 
 
 def _local_tzinfo() -> tzinfo | None:
@@ -138,11 +170,13 @@ def compute_verdict(
     health_st = str(analysis_dict.get("health", {}).get("status") or "insufficient_data")
     stab_st = str(analysis_dict.get("stability", {}).get("status") or "insufficient_data")
     active_alerts = analysis_dict.get("active_alerts", [])
+    suppressed_alerts = analysis_dict.get("suppressed_cooldown_alerts", [])
+    all_alerts = [*active_alerts, *suppressed_alerts]
     drifts = analysis_dict.get("config_drift", [])
     new_bloat = analysis_dict.get("new_startup_items", [])
 
     has_crit = health_st == "critical" or stab_st == "unstable" or any(
-        str(a.get("severity") or "").lower() == "critical" for a in active_alerts
+        str(a.get("severity") or "").lower() == "critical" for a in all_alerts
     )
     if has_crit:
         return (
@@ -154,7 +188,7 @@ def compute_verdict(
     has_warn = (
         health_st == "warning"
         or stab_st == "watch"
-        or any(str(a.get("severity") or "").lower() == "warning" for a in active_alerts)
+        or any(str(a.get("severity") or "").lower() == "warning" for a in all_alerts)
         or bool(drifts)
         or bool(new_bloat)
     )
@@ -181,6 +215,11 @@ def compute_verdict(
 
 def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
+
+
+def _format_inline_code_html(text: str) -> str:
+    """HTML-escape text first, then render inline Markdown backticks as <code>...</code>."""
+    return _INLINE_BACKTICK_RE.sub(r"<code>\1</code>", _esc(text))
 
 
 def _esc_md_cell(value: Any) -> str:
@@ -228,10 +267,31 @@ def _resolve_identity(
     return users, hosts
 
 
-def _replace_literal_token(text: str, token: str, placeholder: str) -> str:
+def _replace_literal_token(
+    text: str,
+    token: str,
+    placeholder: str,
+    *,
+    honor_safelist: bool = True,
+) -> str:
     cleaned = token.strip()
     if len(cleaned) < 2:
         return text
+    if honor_safelist and cleaned.lower() in _COMMON_WORD_SAFELIST:
+        # Common words (admin, user, hp, etc.) are only redacted in explicit identity/domain contexts
+        # and user paths (handled by _WIN_USER_PATH_* / _POSIX_USER_PATH_* regexes), never prose.
+        id_pat = re.compile(
+            rf"(?i)(\b(?:host|hostname|computer|machine|user|username|account)\s*[:=]\s*)"
+            rf"{re.escape(cleaned)}(?![A-Za-z0-9_.-])"
+        )
+        out = id_pat.sub(rf"\1{placeholder}", text)
+        if placeholder == "<USER>":
+            dom_pat = re.compile(
+                rf"(?<=[A-Za-z0-9_-]\\){re.escape(cleaned)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            out = dom_pat.sub(placeholder, out)
+        return out
     if len(cleaned) == 2:
         pattern = re.compile(
             rf"(?<![A-Za-z0-9_]){re.escape(cleaned)}(?![A-Za-z0-9_])",
@@ -269,11 +329,11 @@ def redact_text(
     # like "C:\Users\John Doe\Downloads" do not lose their first word and leak surnames.
     extra_sorted = sorted((t.strip() for t in extra_tokens if t and t.strip()), key=len, reverse=True)
     for tok in extra_sorted:
-        out = _replace_literal_token(out, tok, "<REDACTED>")
+        out = _replace_literal_token(out, tok, "<REDACTED>", honor_safelist=False)
     for user in users:
-        out = _replace_literal_token(out, user, "<USER>")
+        out = _replace_literal_token(out, user, "<USER>", honor_safelist=True)
     for host in hosts:
-        out = _replace_literal_token(out, host, "<HOST>")
+        out = _replace_literal_token(out, host, "<HOST>", honor_safelist=True)
 
     out = _WIN_USER_PATH_DIR_RE.sub(r"\1<USER>", out)
     out = _WIN_USER_PATH_RE.sub(r"\1<USER>", out)
@@ -296,6 +356,7 @@ def redact_payload(
     username: str | None = None,
     computer_name: str | None = None,
     extra_tokens: Sequence[str] = (),
+    strict_ipv4: bool = False,
 ) -> Any:
     """Return a deep redacted copy of a JSON-like payload without mutating the input."""
     def _walk(node: Any, *, key_hint: str = "", preserve_version_ip: bool = False) -> Any:
@@ -315,15 +376,28 @@ def redact_payload(
         if isinstance(node, list):
             return [_walk(item) for item in node]
         if isinstance(node, dict):
+            metric_name = str(node.get("name") or "").lower()
+            metric_source = str(node.get("source") or "").lower()
+            alert_id = str(node.get("alert_id") or "").lower()
             is_version_metric = (
                 str(node.get("unit") or "").lower() == "version"
-                or str(node.get("name") or "").lower().endswith(".version")
+                or metric_name.endswith(".version")
+            )
+            is_driver_metric = is_version_metric or "driver" in metric_name or "driver" in metric_source
+            is_driver_alert = bool(alert_id) and (
+                "driver" in alert_id
+                or "gpu" in alert_id
+                or "audio" in alert_id
+                or "bios" in alert_id
             )
             is_version_drift = str(node.get("metric") or "").lower().endswith(".version")
             result: dict[str, Any] = {}
             for k, v in node.items():
-                preserve = (is_version_metric and k == "value") or (
-                    is_version_drift and k in ("baseline_value", "current_value", "summary")
+                preserve = (
+                    (is_version_metric and k == "value")
+                    or (is_version_drift and k in ("baseline_value", "current_value", "summary"))
+                    or (not strict_ipv4 and is_driver_metric and k == "reason")
+                    or (not strict_ipv4 and is_driver_alert and k in ("evidence", "summary"))
                 )
                 result[k] = _walk(
                     v,
@@ -349,7 +423,9 @@ def _format_metric_value(value: Any, unit: str) -> str:
         return "—"
     if isinstance(value, bool):
         return "yes" if value else "no"
-    if unit in ("bool", "style", "status", "mode", "scheme", "summary", "version", ""):
+    if unit == "timestamp":
+        return _format_embedded_timestamps(str(value))
+    if unit in ("bool", "style", "status", "mode", "scheme", "summary", "version", "list", "count", ""):
         return str(value)
     return f"{value} {unit}"
 
@@ -366,13 +442,16 @@ def _render_alert_bullets(
             if alert.get("escalated_from")
             else ""
         )
+        summary_text = _format_embedded_timestamps(str(alert["summary"]))
+        evidence_text = _format_embedded_timestamps(str(alert["evidence"]))
         lines.append(
             f"- **[{str(alert['severity']).upper()}] `{alert['alert_id']}`** "
-            f"({alert['category']}, blast radius: `{alert['blast_radius']}`{esc_tag}): {alert['summary']}"
+            f"({alert['category']}, blast radius: `{alert['blast_radius']}`{esc_tag}): {summary_text}"
         )
-        lines.append(f"  - Evidence: {alert['evidence']}")
+        lines.append(f"  - Evidence: {evidence_text}")
         if show_cooldown and alert.get("cooldown_reason"):
-            lines.append(f"  - Cooldown: {alert['cooldown_reason']}")
+            cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
+            lines.append(f"  - Cooldown: {cd_text}")
         lines.append(f"  - Manual fix hint: {alert['fix_hint']}")
         if alert.get("fix_explanation"):
             lines.append(f"  - Context: {alert['fix_explanation']}")
@@ -476,6 +555,11 @@ def render_markdown_report(
             lines.extend(["", "## Suppressed Cooldown Alerts (7-Day Window)"])
             lines.extend(_render_alert_bullets(suppressed, show_cooldown=True))
 
+        resolved = analysis_dict.get("resolved_alerts", [])
+        if resolved:
+            lines.extend(["", "## Resolved Alerts"])
+            lines.extend(_render_alert_bullets(resolved))
+
     for collector in snapshot["collectors"]:
         lines.extend(
             [
@@ -488,7 +572,7 @@ def render_markdown_report(
         )
         for metric in collector["metrics"]:
             val_str = _esc_md_cell(_format_metric_value(metric["value"], metric["unit"]))
-            reason = _esc_md_cell(metric["reason"])
+            reason = _esc_md_cell(_format_embedded_timestamps(str(metric["reason"])))
             name_cell = _esc_md_cell(metric["name"])
             status_cell = _esc_md_cell(metric["status"])
             source_cell = _esc_md_cell(metric["source"])
@@ -618,6 +702,26 @@ h3 { font-size: 0.98rem; }
   padding: 12px 14px;
   font-weight: 500;
 }
+.empty-state-warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-weight: 500;
+}
+.diag-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+.diag-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 0.88rem;
+}
 .badge {
   display: inline-block;
   padding: 2px 9px;
@@ -645,6 +749,15 @@ details.accordion > summary {
   gap: 8px;
 }
 details.accordion > summary::-webkit-details-marker { display: none; }
+details.accordion > summary > span:first-child::before {
+  content: "\\25B8 ";
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--muted);
+}
+details.accordion[open] > summary > span:first-child::before {
+  content: "\\25BE ";
+}
 details.accordion[open] > summary { border-bottom: 1px solid var(--border); }
 .accordion-body { padding: 12px 18px 16px 18px; }
 .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -657,6 +770,11 @@ ul { margin: 8px 0; padding-left: 20px; }
 @media (max-width: 640px) {
   body { padding: 12px; }
   .card { padding: 14px; }
+}
+@media print {
+  body { background: #ffffff; color: #000000; padding: 0; }
+  .card, .kpi-tile { box-shadow: none; break-inside: avoid; }
+  details.accordion { break-inside: avoid; }
 }
 """
 
@@ -710,6 +828,43 @@ def _index_snapshot_metrics(snapshot: dict[str, Any]) -> dict[str, dict[str, Any
     return indexed
 
 
+def _status_severity_rank(status: str) -> int:
+    low = status.lower()
+    if low == "critical":
+        return 3
+    if low == "warning":
+        return 2
+    if low == "healthy":
+        return 1
+    if low == "permission_denied":
+        return 0
+    return -1
+
+
+def _collect_permission_denied_labels(collectors_list: Sequence[dict[str, Any]]) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for collector in collectors_list:
+        for metric in collector.get("metrics", []):
+            if str(metric.get("status") or "") != "permission_denied":
+                continue
+            m_name = str(metric.get("name") or "")
+            mapped = ""
+            for pattern, friendly in _PERMISSION_DENIED_LABELS:
+                if (
+                    (pattern.startswith(".") and m_name.endswith(pattern))
+                    or (pattern.endswith(".") and m_name.startswith(pattern))
+                    or m_name == pattern
+                ):
+                    mapped = friendly
+                    break
+            label = mapped or m_name or "Restricted Telemetry"
+            if label not in seen:
+                seen.add(label)
+                labels.append(label)
+    return labels
+
+
 def _build_kpi_tiles(
     snapshot: dict[str, Any],
     analysis_dict: dict[str, Any] | None,
@@ -717,9 +872,9 @@ def _build_kpi_tiles(
     """Build 6 compact KPI tiles: `(title, primary_val, subtext, badge_cls)`."""
     metrics = _index_snapshot_metrics(snapshot)
 
-    # 1. Disk Free (C: / D:)
-    vol_parts: list[str] = []
-    vol_cls = "badge-muted"
+    # 1. Disk Free (C: / D:) — compute worst status across free_gb + free_percent per volume,
+    # and highlight the worst-status volume in the primary badge so healthy volumes are never miscolored.
+    vol_entries: list[tuple[int, str, str, str]] = []  # (rank, slug, display_str, badge_cls)
     for name in sorted(metrics):
         if name.startswith("storage.volume.") and name.endswith(".free_gb"):
             slug = name.split(".")[2].upper()
@@ -727,44 +882,90 @@ def _build_kpi_tiles(
             m_pct = metrics.get(f"storage.volume.{slug.lower()}.free_percent")
             if m_gb.get("value") is not None:
                 pct_str = f" ({m_pct['value']}%)" if m_pct and m_pct.get("value") is not None else ""
-                vol_parts.append(f"{slug}: {m_gb['value']} GB{pct_str}")
-                st = str(m_gb.get("status") or "")
-                if st == "critical":
-                    vol_cls = "badge-crit"
-                elif st == "warning" and vol_cls != "badge-crit":
-                    vol_cls = "badge-warn"
-                elif vol_cls == "badge-muted":
-                    vol_cls = "badge-ok"
-    disk_val = vol_parts[0] if vol_parts else "N/A"
-    disk_sub = " · ".join(vol_parts[1:3]) if len(vol_parts) > 1 else "System volume free space"
+                disp = f"{slug}: {m_gb['value']} GB{pct_str}"
+                gb_st = str(m_gb.get("status") or "")
+                pct_st = str(m_pct.get("status") or "") if isinstance(m_pct, dict) else ""
+                worst_st = gb_st if _status_severity_rank(gb_st) >= _status_severity_rank(pct_st) else pct_st
+                rank = _status_severity_rank(worst_st)
+                cls = (
+                    "badge-crit"
+                    if worst_st == "critical"
+                    else ("badge-warn" if worst_st == "warning" else "badge-ok")
+                )
+                vol_entries.append((rank, slug, disp, cls))
 
-    # 2. SSD Health & Temp
-    disk_health_m = next(
-        (m for k, m in sorted(metrics.items()) if k.startswith("hardware.disk.") and k.endswith(".health_status")),
-        metrics.get("hardware.disk.health_status"),
-    )
-    disk_temp_m = next(
-        (m for k, m in sorted(metrics.items()) if k.startswith("hardware.disk.") and k.endswith(".temperature_c")),
-        None,
-    )
-    disk_wear_m = next(
-        (m for k, m in sorted(metrics.items()) if k.startswith("hardware.disk.") and k.endswith(".wear_percent")),
-        None,
-    )
-    if disk_health_m and disk_health_m.get("value") is not None:
-        ssd_val = str(disk_health_m["value"])
-        ssd_cls = _badge_class(str(disk_health_m.get("status") or ""))
-    elif disk_health_m and disk_health_m.get("status") == "permission_denied":
-        ssd_val = "Admin Needed"
-        ssd_cls = "badge-info"
+    if vol_entries:
+        # Pick highest-severity volume (tie-break: alphabetical drive letter, e.g. C:)
+        vol_entries_ordered = sorted(vol_entries, key=lambda e: (-e[0], e[1]))
+        primary_vol = vol_entries_ordered[0]
+        disk_val = primary_vol[2]
+        vol_cls = primary_vol[3]
+        other_vols = [e[2] for e in vol_entries_ordered[1:3]]
+        disk_sub = " · ".join(other_vols) if other_vols else "System volume free space"
+    else:
+        disk_val = "N/A"
+        vol_cls = "badge-muted"
+        disk_sub = "System volume free space"
+
+    # 2. SSD Health & Temp — aggregate worst status across ALL physical disks (never just Disk 0)
+    disk_health_metrics = [
+        (k, m)
+        for k, m in sorted(metrics.items())
+        if (k.startswith("hardware.disk.") and k.endswith(".health_status"))
+        or k == "hardware.disk.health_status"
+    ]
+    disk_temp_metrics = [
+        m
+        for k, m in sorted(metrics.items())
+        if k.startswith("hardware.disk.") and k.endswith(".temperature_c") and m.get("value") is not None
+    ]
+    disk_wear_metrics = [
+        m
+        for k, m in sorted(metrics.items())
+        if k.startswith("hardware.disk.") and k.endswith(".wear_percent") and m.get("value") is not None
+    ]
+
+    if disk_health_metrics:
+        worst_disk_key, worst_disk_m = max(
+            disk_health_metrics,
+            key=lambda item: _status_severity_rank(str(item[1].get("status") or "")),
+        )
+        worst_st = str(worst_disk_m.get("status") or "")
+        if worst_disk_m.get("value") is not None:
+            ssd_val = str(worst_disk_m["value"])
+            ssd_cls = _badge_class(worst_st)
+            if len(disk_health_metrics) > 1 and worst_st in ("warning", "critical"):
+                parts_k = worst_disk_key.split(".")
+                disk_id = parts_k[2] if len(parts_k) >= 4 else ""
+                if disk_id:
+                    ssd_val = f"Disk {disk_id}: {ssd_val}"
+        elif worst_st == "permission_denied":
+            ssd_val = "Admin Needed"
+            ssd_cls = "badge-info"
+        else:
+            ssd_val = "N/A"
+            ssd_cls = "badge-muted"
     else:
         ssd_val = "N/A"
         ssd_cls = "badge-muted"
+
+    # Escalate SSD tile badge if any physical disk has warning/critical temp or wear
+    for extra_m in (*disk_temp_metrics, *disk_wear_metrics):
+        extra_st = str(extra_m.get("status") or "")
+        if extra_st == "critical" and ssd_cls != "badge-crit":
+            ssd_cls = "badge-crit"
+        elif extra_st == "warning" and ssd_cls not in ("badge-crit", "badge-warn"):
+            ssd_cls = "badge-warn"
+
     ssd_sub_parts: list[str] = []
-    if disk_temp_m and disk_temp_m.get("value") is not None:
-        ssd_sub_parts.append(f"Temp: {disk_temp_m['value']} °C")
-    if disk_wear_m and disk_wear_m.get("value") is not None:
-        ssd_sub_parts.append(f"Wear: {disk_wear_m['value']}%")
+    if disk_temp_metrics:
+        max_temp_m = max(disk_temp_metrics, key=lambda m: float(m["value"]))
+        ssd_sub_parts.append(f"Temp: {max_temp_m['value']} °C")
+    if disk_wear_metrics:
+        max_wear_m = max(disk_wear_metrics, key=lambda m: float(m["value"]))
+        ssd_sub_parts.append(f"Wear: {max_wear_m['value']}%")
+    if len(disk_health_metrics) > 1:
+        ssd_sub_parts.append(f"{len(disk_health_metrics)} disks")
     ssd_sub = " · ".join(ssd_sub_parts) if ssd_sub_parts else "Reliability telemetry"
 
     # 3. Battery Health
@@ -803,8 +1004,9 @@ def _build_kpi_tiles(
     # 5. Startup Apps (user_installed)
     ui_m = metrics.get("startup.user_installed.count")
     if ui_m and ui_m.get("value") is not None:
-        startup_val = f"{ui_m['value']} apps"
-        startup_cls = "badge-ok" if int(ui_m["value"]) <= 10 else "badge-warn"
+        ui_count = int(ui_m["value"])
+        startup_val = f"{ui_count} app" if ui_count == 1 else f"{ui_count} apps"
+        startup_cls = "badge-ok" if ui_count <= 10 else "badge-warn"
         startup_sub = "User-installed startup entries"
     else:
         hkcu = metrics.get("startup.hkcu_run.count")
@@ -851,19 +1053,20 @@ def _render_html_alerts(alerts: Sequence[dict[str, Any]], *, show_cooldown: bool
         if alert.get("escalated_from"):
             esc_note = f' <span class="badge badge-crit">ESCALATED from {_esc(alert["escalated_from"])}</span>'
         evidence_text = _format_embedded_timestamps(str(alert.get("evidence", "")))
+        summary_text = _format_embedded_timestamps(str(alert.get("summary", "")))
         items.append('<div class="action-item">')
         items.append(
             f'<span class="badge {_badge_class(sev)}">{_esc(_pill_label(sev))}</span> '
             f'<code>{_esc(alert.get("alert_id", ""))}</code> '
             f'<span class="muted">({_esc(alert.get("category", ""))}, blast radius: '
             f'<code>{_esc(alert.get("blast_radius", ""))}</code>)</span>{esc_note}: '
-            f'<strong>{_esc(alert.get("summary", ""))}</strong>'
+            f'<strong>{_esc(summary_text)}</strong>'
         )
         items.append(f'<div class="muted">Evidence: {_esc(evidence_text)}</div>')
         if show_cooldown and alert.get("cooldown_reason"):
             cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
             items.append(f'<div class="muted">Cooldown: {_esc(cd_text)}</div>')
-        items.append(f'<div>Next step: {_esc(alert.get("fix_hint", ""))}</div>')
+        items.append(f'<div>Next step: {_format_inline_code_html(str(alert.get("fix_hint", "")))}</div>')
         if alert.get("fix_explanation"):
             items.append(f'<div class="muted">Context: {_esc(alert["fix_explanation"])}</div>')
         items.append("</div>")
@@ -895,11 +1098,6 @@ def render_html_report(
 
     collectors_list = safe_snapshot.get("collectors", [])
     total_duration_ms = sum(int(c.get("duration_ms") or 0) for c in collectors_list)
-    has_permission_denied = any(
-        str(m.get("status") or "") == "permission_denied"
-        for c in collectors_list
-        for m in c.get("metrics", [])
-    )
     is_admin = bool(safe_snapshot.get("is_admin", False))
     priv_label = "Admin Mode" if is_admin else "Standard Mode"
     priv_cls = "badge-ok" if is_admin else "badge-info"
@@ -937,26 +1135,35 @@ def render_html_report(
         "</div>",
     ]
 
-    if not is_admin and has_permission_denied:
+    denied_labels = _collect_permission_denied_labels(collectors_list)
+    if not is_admin and denied_labels:
+        formatted_labels = ", ".join(f"<strong>{_esc(lbl)}</strong>" for lbl in denied_labels)
         parts.append(
             '<div class="banner">'
-            "<strong>Standard Mode Notice:</strong> Some hardware telemetry requires elevation on Windows. "
-            "Re-run from an elevated terminal (Run as Administrator) when needed to unlock "
-            "<strong>SSD Wear %</strong>, <strong>SSD Temp</strong>, <strong>Secure Boot</strong>, and <strong>EFI Free MB</strong>."
+            "<strong>Standard Mode Notice:</strong> Some restricted telemetry returned access denied. "
+            f"Re-run from an elevated terminal (Run as Administrator) when needed to unlock {formatted_labels}."
             "</div>"
         )
 
     if safe_notes:
         parts.append("<ul>")
         for note in safe_notes:
-            parts.append(f"<li>{_esc(note)}</li>")
+            parts.append(f"<li>{_format_inline_code_html(note)}</li>")
         parts.append("</ul>")
     parts.append("</div>")
 
     # 2. Action Needed & Recent Changes (Immediately Visible)
     active_alerts = analysis_dict.get("active_alerts", []) if analysis_dict else []
-    drifts = analysis_dict.get("config_drift", []) if analysis_dict else []
+    suppressed = analysis_dict.get("suppressed_cooldown_alerts", []) if analysis_dict else []
+    raw_drifts = analysis_dict.get("config_drift", []) if analysis_dict else []
     new_bloat = analysis_dict.get("new_startup_items", []) if analysis_dict else []
+    has_bloat_alert = any(str(a.get("alert_id") or "") == "startup.new_bloat_added" for a in active_alerts)
+    drifts = [
+        d
+        for d in raw_drifts
+        if not ((has_bloat_alert or new_bloat) and str(d.get("metric") or "") == "startup.user_installed.items")
+    ]
+    show_standalone_bloat = bool(new_bloat) and not has_bloat_alert
     baseline_status = (analysis_dict or {}).get("baseline_status", "no_baseline")
     baseline_note_display = _format_embedded_timestamps(
         str((analysis_dict or {}).get("baseline_note", ""))
@@ -964,15 +1171,30 @@ def render_html_report(
 
     parts.append('<div class="card">')
     parts.append("<h2>Action Needed &amp; Recent Changes</h2>")
-    if not active_alerts and not drifts and not new_bloat:
-        parts.append(
-            '<div class="empty-state">Everything looks healthy &mdash; no active alerts, unexpected drift, or new startup bloat detected.</div>'
-        )
+    if not active_alerts and not drifts and not show_standalone_bloat:
+        if verdict_label == "All Good":
+            parts.append(
+                '<div class="empty-state">Everything looks healthy &mdash; no active alerts, unexpected drift, or new startup bloat detected.</div>'
+            )
+        elif suppressed:
+            parts.append(
+                '<div class="empty-state-warn">'
+                "No new alerts surfaced on this run, but repeat alert(s) remain active under 7-day cooldown &mdash; "
+                "expand <strong>Resolved &amp; Cooldown Items</strong> and review <strong>Diagnostic Summary &amp; Coverage</strong> below."
+                "</div>"
+            )
+        else:
+            parts.append(
+                '<div class="empty-state-warn">'
+                "No new alerts or drift surfaced on this run, but diagnostic status requires attention &mdash; "
+                "review <strong>Diagnostic Summary &amp; Coverage</strong> and technical details below."
+                "</div>"
+            )
     else:
         if active_alerts:
             parts.append("<h3>Active Alerts</h3>")
             parts.append(_render_html_alerts(active_alerts))
-        if new_bloat:
+        if show_standalone_bloat:
             parts.append("<h3>New Startup Bloat Detected</h3><ul>")
             for item in new_bloat:
                 parts.append(f"<li><code>{_esc(item)}</code></li>")
@@ -1006,6 +1228,44 @@ def render_html_report(
         )
     parts.append("</div>")
 
+    # 3b. Compact Diagnostic Summary & Coverage Bar (parity with Markdown)
+    if analysis_dict is not None:
+        health_d = analysis_dict.get("health", {})
+        stab_d = analysis_dict.get("stability", {})
+        cov_d = analysis_dict.get("coverage", {})
+        h_st = str(health_d.get("status") or "insufficient_data")
+        s_st = str(stab_d.get("status") or "insufficient_data")
+        s_pts = int(stab_d.get("penalty_points") or 0)
+        h_reasons = [str(r) for r in health_d.get("reasons", [])]
+        s_reasons = [str(r) for r in stab_d.get("reasons", [])]
+        unavail_doms = [str(d) for d in cov_d.get("unavailable_domains", [])]
+        parts.append('<div class="card">')
+        parts.append(
+            "<h2>Diagnostic Summary &amp; Coverage</h2>"
+            f'<div class="muted">Coverage: <code>{_esc(cov_d.get("collectors_completed", 0))}/{_esc(cov_d.get("collectors_total", 0))}</code> collectors &middot; '
+            f'<code>{_esc(cov_d.get("metrics_available", 0))}/{_esc(cov_d.get("metrics_total", 0))}</code> metrics available</div>'
+        )
+        parts.append('<div class="diag-bar">')
+        parts.append(
+            '<div class="diag-box">'
+            f'<div><strong>Health Assessment:</strong> <span class="badge {_badge_class(h_st)}">{_esc(h_st)}</span></div>'
+            + ("<ul>" + "".join(f"<li>{_esc(r)}</li>" for r in h_reasons) + "</ul>" if h_reasons else "")
+            + "</div>"
+        )
+        pts_note = f' <span class="muted">(penalty: {s_pts})</span>' if s_pts > 0 else ""
+        parts.append(
+            '<div class="diag-box">'
+            f'<div><strong>Stability Assessment:</strong> <span class="badge {_badge_class(s_st)}">{_esc(s_st)}</span>{pts_note}</div>'
+            + ("<ul>" + "".join(f"<li>{_esc(r)}</li>" for r in s_reasons) + "</ul>" if s_reasons else "")
+            + "</div>"
+        )
+        parts.append("</div>")
+        if unavail_doms:
+            parts.append(
+                f'<div class="muted" style="margin-top:8px;">Unavailable / restricted: {_esc(" · ".join(unavail_doms))}</div>'
+            )
+        parts.append("</div>")
+
     # Rolling short-term trends (when present)
     trends = analysis_dict.get("trends", []) if analysis_dict else []
     if trends:
@@ -1016,7 +1276,6 @@ def render_html_report(
 
     # 4. Resolved & Cooldown Items (Collapsed <details>)
     resolved_items = analysis_dict.get("resolved_alerts", []) if analysis_dict else []
-    suppressed = analysis_dict.get("suppressed_cooldown_alerts", []) if analysis_dict else []
     total_collapsed_items = len(resolved_items) + len(suppressed)
     if total_collapsed_items > 0:
         parts.append('<details class="card accordion">')
@@ -1144,10 +1403,16 @@ def export_redacted_bundle(
         snapshot,
         username=username,
         computer_name=computer_name,
+        strict_ipv4=True,
     )
     analysis_dict = _normalize_analysis(analysis)
     redacted_analysis = (
-        redact_payload(analysis_dict, username=username, computer_name=computer_name)
+        redact_payload(
+            analysis_dict,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=True,
+        )
         if analysis_dict is not None
         else None
     )

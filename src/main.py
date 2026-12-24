@@ -211,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
 def format_dry_run(data_dir: Path) -> str:
     targets = get_allowlisted_culprit_targets()
     lines = [
-        "# win-sentinel — Dry Run Plan (v1.1)",
+        "# win-sentinel — Dry Run Plan (v1.3)",
         "",
         f"## Planned Collectors ({len(PLANNED_COLLECTORS)})",
         *[f"- `{name}` (read-only)" for name in PLANNED_COLLECTORS],
@@ -220,7 +220,7 @@ def format_dry_run(data_dir: Path) -> str:
         f"- Volume warning thresholds: `< {MIN_FREE_GB:.1f} GB` OR `< {MIN_FREE_PERCENT:.1f}%` free",
         f"- Volume critical thresholds: `< {CRITICAL_FREE_GB:.1f} GB` OR `< {CRITICAL_FREE_PERCENT:.1f}%` free",
         f"- PowerShell timeout: `{PS_TIMEOUT_SEC}s` | max output: `{PS_MAX_OUTPUT_BYTES:,}` bytes",
-        f"- Rolling snapshot history: `{MAX_HISTORY_RUNS}` runs | alert cooldown: `7` days",
+        f"- Rolling retention: `{MAX_HISTORY_RUNS}` history snapshots, `{MAX_REPORT_FILES}` report pairs | alert/drift cooldown: `7` days",
         f"- Battery deferral guard (`--run`): defers if unplugged and `< {MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:.0f}%` (override with `--force`)",
         f"- Bounded culprit scan caps: depth `{MAX_SCAN_DEPTH}`, max files `{MAX_SCAN_FILES:,}` (symlinks/junctions skipped)",
         "",
@@ -235,7 +235,8 @@ def format_dry_run(data_dir: Path) -> str:
         [
             "",
             "## Write Boundaries",
-            "- Inspected Windows state (registry, volumes, partitions, event logs, services, tasks, files): **strictly read-only**",
+            "- Read-only diagnostics (`--dry-run`, `--portable-audit`, `--why-slow`, `--preflight`): **zero system modifications**",
+            "- Opt-in reversible utilities (`--fix-safe`, `--clean-preview`): default-No confirmation prompt (use `--dry-run` to preview only)",
             f"- Sentinel-owned write directory: `{data_dir}`",
             "- `--dry-run` writes: **none** (zero queries executed, zero files created)",
             "- `--portable-audit` writes: **none** (`baseline.json` and `state.json` never created or modified)",
@@ -310,6 +311,31 @@ def _format_run_terminal_summary(
         f"HTML Report: {html_path} | Markdown: {md_path.name}",
         "Tip: Open the HTML report in your browser (or pass --open) for full interactive details.",
     ]
+    return "\n".join(lines)
+
+
+def _format_init_terminal_summary(
+    snapshot: dict[str, Any],
+    analysis: Any,
+    baseline_path: Path,
+    prev_path: Path | None,
+    has_critical: bool,
+) -> str:
+    verdict_label, _cls, _summary = compute_verdict(snapshot, analysis)
+    local_time = format_local_short_timestamp(snapshot.get("collected_at"))
+    cov = analysis.coverage
+    lines = [
+        f"win-sentinel --init | Verdict: {verdict_label} | {local_time}",
+        f"Health Assessment: {analysis.health.status} | Stability Assessment: {analysis.stability.status} | Coverage: {cov.collectors_completed}/{cov.collectors_total} collectors, {cov.metrics_available}/{cov.metrics_total} metrics",
+        f"Baseline saved: {baseline_path}",
+    ]
+    if prev_path is not None:
+        lines.append(f"Previous baseline preserved: {prev_path}")
+    if has_critical:
+        lines.append(
+            "WARNING: Critical alert(s) or health issue(s) detected in this snapshot. "
+            "Review them before treating this baseline as a known-good reference."
+        )
     return "\n".join(lines)
 
 
@@ -540,27 +566,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = run_collectors()
         snapshot = _build_snapshot("init", results)
         analysis = analyze_snapshot(snapshot)
-        notes: list[str] = []
-        has_critical = any(
-            alert.severity == AlertSeverity.CRITICAL
-            for result in results
-            for alert in result.alerts
-        )
-        if has_critical:
-            notes.append(
-                "WARNING: Critical alert(s) detected in this snapshot. "
-                "Review them before treating this baseline as a known-good reference."
+        has_critical = (
+            analysis.health.status == "critical"
+            or analysis.stability.status == "unstable"
+            or any(
+                str(a.get("severity") or "").lower() == "critical"
+                for a in analysis.active_alerts
             )
+            or any(
+                alert.severity == AlertSeverity.CRITICAL
+                for result in results
+                for alert in result.alerts
+            )
+        )
 
         baseline_path, prev_path = save_baseline(snapshot, data_dir=data_dir)
-        notes.append(f"Baseline saved to `{baseline_path}`.")
-        if prev_path is not None:
-            notes.append(f"Previous baseline preserved at `{prev_path}`.")
 
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
-            print(render_markdown_report(snapshot, notes=notes, analysis=analysis))
+            print(
+                _format_init_terminal_summary(
+                    snapshot,
+                    analysis,
+                    baseline_path,
+                    prev_path,
+                    has_critical,
+                )
+            )
         return 0
 
     if args.run:

@@ -177,6 +177,312 @@ class TestHtmlXssProtection:
         assert "All Good" in healthy_html
         assert "Admin Mode" in healthy_html
 
+    def test_html_never_shows_green_healthy_box_when_critical_alert_in_cooldown(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        two_days_ago = (now - timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T12:00:00Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 120,
+                    "metrics": [
+                        {
+                            "name": "storage.efi_partition.free_mb",
+                            "value": 10.0,
+                            "unit": "MB",
+                            "status": "critical",
+                            "source": "win32:GetDiskFreeSpaceExW",
+                            "reason": "EFI System Partition critically low (10.0 MB free)",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "storage.efi_low_space",
+                            "category": "health",
+                            "severity": "critical",
+                            "summary": "EFI System Partition free space is low (10.0 MB free)",
+                            "evidence": "win32: EFI critically low",
+                            "confidence": "high",
+                            "fix_hint": "Inspect EFI boot files",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "storage.efi_low_space",
+                        }
+                    ],
+                    "errors": [],
+                },
+                {
+                    "module": "hardware_smart",
+                    "status": "ok",
+                    "duration_ms": 80,
+                    "metrics": [
+                        {
+                            "name": "hardware.disk.0.health_status",
+                            "value": "Healthy",
+                            "unit": "status",
+                            "status": "healthy",
+                            "source": "cim",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.efi_low_space": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "critical",
+                }
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        assert analysis.active_alerts == []
+        assert len(analysis.suppressed_cooldown_alerts) == 1
+
+        html_out = render_html_report(snap, analysis=analysis)
+        assert "Action Required" in html_out
+        assert "Everything looks healthy" not in html_out
+        assert 'class="empty-state"' not in html_out
+        assert "Diagnostic Summary" in html_out
+        assert "collectors" in html_out.lower()
+
+    def test_html_formats_units_pluralization_code_notes_chevrons_and_dynamic_admin_banner(
+        self,
+    ) -> None:
+        base_snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-20T12:00:00Z",
+            "mode": "init",
+            "collectors": [
+                {
+                    "module": "memory_startup",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [
+                        {
+                            "name": "startup.user_installed.count",
+                            "value": 0,
+                            "unit": "count",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": "",
+                        },
+                        {
+                            "name": "startup.user_installed.items",
+                            "value": "",
+                            "unit": "list",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": "",
+                        },
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                }
+            ],
+        }
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "memory_startup",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [
+                        {
+                            "name": "startup.user_installed.count",
+                            "value": 1,
+                            "unit": "count",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": "",
+                        },
+                        {
+                            "name": "startup.user_installed.items",
+                            "value": "KDE Connect.lnk",
+                            "unit": "list",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": "",
+                        },
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 40,
+                    "metrics": [
+                        {
+                            "name": "storage.efi_partition.free_mb",
+                            "value": 80.0,
+                            "unit": "MB",
+                            "status": "healthy",
+                            "source": "win32",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "hardware_smart",
+                    "status": "partial",
+                    "duration_ms": 60,
+                    "metrics": [
+                        {
+                            "name": "hardware.disk.0.health_status",
+                            "value": "Healthy",
+                            "unit": "status",
+                            "status": "healthy",
+                            "source": "cim",
+                            "reason": "",
+                        },
+                        {
+                            "name": "hardware.tpm.ready",
+                            "value": None,
+                            "unit": "bool",
+                            "status": "permission_denied",
+                            "source": "cim:Get-Tpm",
+                            "reason": "Administrator privileges required",
+                        },
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 30,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update.resolved_at",
+                            "value": "2026-12-24T11:20:59Z",
+                            "unit": "timestamp",
+                            "status": "healthy",
+                            "source": "eventlog",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_resolved",
+                            "category": "config",
+                            "severity": "info",
+                            "summary": "Windows Update failure resolved",
+                            "evidence": "Resolved at 2026-12-24T11:20:59Z",
+                            "confidence": "high",
+                            "fix_hint": "No action needed.",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_resolved",
+                        }
+                    ],
+                    "errors": [],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap, baseline=base_snap)
+        html_out = render_html_report(
+            snap,
+            notes=["Saved snapshot to `snapshot_1.json` and `<script>x</script>`"],
+            analysis=analysis,
+        )
+        md_out = render_markdown_report(snap, analysis=analysis)
+
+        # Units omitted for list, count, timestamp
+        assert "KDE Connect.lnk list" not in html_out
+        assert "KDE Connect.lnk list" not in md_out
+        assert "1 count" not in html_out
+        assert "1 count" not in md_out
+        assert "timestamp</td>" not in html_out
+
+        # Pluralization: "1 app" (never "1 apps")
+        assert ">1 app<" in html_out
+        assert "1 apps" not in html_out
+
+        # Inline backticks rendered as <code> AFTER html.escape
+        assert "<code>snapshot_1.json</code>" in html_out
+        assert "<code>&lt;script&gt;x&lt;/script&gt;</code>" in html_out
+        assert "<script>x</script>" not in html_out
+
+        # Pure-CSS disclosure chevrons + @media print
+        assert "\\25B8" in html_out and "\\25BE" in html_out
+        assert "@media print" in html_out
+
+        # Dynamic Standard Mode Notice banner: lists TPM Status, does NOT falsely claim EFI Free MB
+        banner_start = html_out.index("Standard Mode Notice:")
+        banner_end = html_out.index("</div>", banner_start)
+        banner_html = html_out[banner_start:banner_end]
+        assert "TPM Status" in banner_html
+        assert "EFI Free MB" not in banner_html
+
+        # Action Needed must NOT render duplicate New Startup Bloat sections (already in Active Alerts)
+        assert "<h3>New Startup Bloat Detected</h3>" not in html_out
+        assert "startup.user_installed.items" not in html_out.split("At-a-Glance Health")[0]
+
+        # Markdown parity: Resolved Alerts section included
+        assert "## Resolved Alerts" in md_out
+        assert "servicing.windows_update_resolved" in md_out
+
+    def test_kpi_ssd_tile_reflects_unhealthy_second_disk(self) -> None:
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T12:00:00Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [
+                        {"name": "storage.volume.c.free_gb", "value": 80.0, "unit": "GB", "status": "healthy", "source": "psutil", "reason": ""},
+                        {"name": "storage.volume.c.free_percent", "value": 45.0, "unit": "%", "status": "healthy", "source": "psutil", "reason": ""},
+                        {"name": "storage.volume.d.free_gb", "value": 6.0, "unit": "GB", "status": "critical", "source": "psutil", "reason": "D: low"},
+                        {"name": "storage.volume.d.free_percent", "value": 3.0, "unit": "%", "status": "critical", "source": "psutil", "reason": "D: low"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "hardware_smart",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {"name": "hardware.disk.0.health_status", "value": "Healthy", "unit": "status", "status": "healthy", "source": "cim", "reason": ""},
+                        {"name": "hardware.disk.0.temperature_c", "value": 38, "unit": "C", "status": "healthy", "source": "cim", "reason": ""},
+                        {"name": "hardware.disk.1.health_status", "value": "Unhealthy", "unit": "status", "status": "critical", "source": "cim", "reason": "Disk 1 failing"},
+                        {"name": "hardware.disk.1.temperature_c", "value": 71, "unit": "C", "status": "critical", "source": "cim", "reason": "Disk 1 hot"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        html_out = render_html_report(snap, analysis=analyze_snapshot(snap))
+        kpi_section = html_out.split('aria-label="At-a-Glance Health"')[1].split("Diagnostic Summary")[0]
+        # SSD Health tile must show Unhealthy + badge-crit (not green Healthy from Disk 0)
+        assert "Unhealthy" in kpi_section
+        assert "71 °C" in kpi_section
+        assert '<div class="kpi-label">SSD Health &amp; Temp</div><div class="kpi-value"><span class="badge badge-crit">' in kpi_section
+        # Disk Free tile highlights worst volume D: in the critical badge rather than miscoloring healthy C:
+        assert '<div class="kpi-label">Disk Free</div><div class="kpi-value"><span class="badge badge-crit">D: 6.0 GB' in kpi_section
+
 
 class TestRedactionEngine:
     def test_redacts_paths_usernames_hostnames_network_serials_and_secrets(self) -> None:
@@ -270,6 +576,149 @@ class TestRedactionEngine:
         assert drift["current_value"] == "23.50.0.1"
         assert "23.40.0.4" in drift["summary"]
         assert "23.50.0.1" in drift["summary"]
+
+    def test_redaction_does_not_mangle_common_words_like_admin_or_user_or_driver_versions(
+        self,
+    ) -> None:
+        prose = (
+            "Admin Mode: User checked HP laptop with AMD GPU at "
+            r"C:\Users\admin\Downloads and host=HP and ip=192.168.1.42"
+        )
+        redacted = redact_text(prose, username="admin", computer_name="HP")
+        # Common words in prose must NOT be mangled
+        assert "Admin Mode: User checked HP laptop with AMD GPU" in redacted
+        # Path and explicit identity fields and IP MUST still be redacted
+        assert r"C:\Users\<USER>\Downloads" in redacted
+        assert "host=<HOST>" in redacted
+        assert "192.168.1.42" not in redacted
+
+        # Driver versions in Metric.reason and Alert.evidence must be preserved in local redact_payload
+        payload = {
+            "collectors": [
+                {
+                    "module": "hardware_smart",
+                    "metrics": [
+                        {
+                            "name": "hardware.driver.gpu.version",
+                            "value": "31.0.120.4",
+                            "unit": "version",
+                            "status": "healthy",
+                            "source": "cim:Win32_PnPSignedDriver",
+                            "reason": r"AMD driver 31.0.120.4 loaded for C:\Users\alice_dev\AppData",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "stability.gpu_driver_resets_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "GPU driver 31.0.120.4 reset twice",
+                            "evidence": "amdkmdag driver version 31.0.120.4 reset on WORKSTATION-99",
+                            "fix_hint": "Update driver",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "stability.gpu_driver_resets_7d",
+                        },
+                        {
+                            "alert_id": "security.task_executable_missing",
+                            "category": "config",
+                            "severity": "warning",
+                            "summary": "Missing task",
+                            "evidence": "host=WORKSTATION-99 ip=10.20.30.40",
+                            "fix_hint": "Check task",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "security.task_executable_missing",
+                        },
+                    ],
+                }
+            ]
+        }
+        red = redact_payload(payload, username="alice_dev", computer_name="WORKSTATION-99")
+        m = red["collectors"][0]["metrics"][0]
+        assert "31.0.120.4" in m["reason"]
+        assert "alice_dev" not in m["reason"]
+        gpu_alert = red["collectors"][0]["alerts"][0]
+        assert "31.0.120.4" in gpu_alert["evidence"]
+        assert "WORKSTATION-99" not in gpu_alert["evidence"]
+        # Non-driver alert still strictly redacts IPv4
+        task_alert = red["collectors"][0]["alerts"][1]
+        assert "10.20.30.40" not in task_alert["evidence"]
+        assert "<REDACTED_IP>" in task_alert["evidence"]
+
+    def test_body_utc_timestamps_converted_to_local_12h_in_html_and_markdown(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        pkt = timezone(timedelta(hours=5))
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-24T12:00:00Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 1,
+                            "unit": "events",
+                            "status": "warning",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "Latest failure at 2026-12-24T11:20:59Z",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "1 Windows Update failure in last 7 days",
+                            "evidence": "WindowsUpdateClient last_failure=2026-12-24T11:20:59Z",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        },
+                        {
+                            "alert_id": "stability.gpu_driver_resets_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "2 GPU resets",
+                            "evidence": "Display 4101 at 2026-12-23T06:15:00Z",
+                            "confidence": "high",
+                            "fix_hint": "Check Event Viewer",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "stability.gpu_driver_resets_7d",
+                        },
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "stability.gpu_driver_resets_7d": {
+                    "last_seen_at": "2026-12-22T09:05:00Z",
+                    "last_surfaced_at": "2026-12-22T09:05:00Z",
+                    "last_severity": "warning",
+                }
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        with patch("src.reporter._local_tzinfo", return_value=pkt):
+            md_out = render_markdown_report(snap, analysis=analysis)
+            html_out = render_html_report(snap, analysis=analysis)
+
+        # 11:20:59Z + 5h = 04:20 PM; 09:05:00Z + 5h = 02:05 PM; 06:15:00Z + 5h = 11:15 AM
+        for rendered in (md_out, html_out):
+            assert "24 Dec 2026, 04:20 PM" in rendered
+            assert "22 Dec 2026, 02:05 PM" in rendered
+            assert "23 Dec 2026, 11:15 AM" in rendered
+        # Persisted snapshot JSON stays untouched UTC ISO-8601
+        assert snap["collectors"][0]["alerts"][0]["evidence"] == "WindowsUpdateClient last_failure=2026-12-24T11:20:59Z"
 
 
 class TestRedactedZipBundle:
