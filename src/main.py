@@ -5,10 +5,13 @@ import json
 import sys
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.analyzer import AnalysisReport, analyze_snapshot
+import psutil
+
+from src.analyzer import analyze_snapshot
 from src.collectors.hardware_smart import collect_hardware_smart
 from src.collectors.memory_startup import collect_memory_startup
 from src.collectors.os_servicing import collect_os_servicing
@@ -29,6 +32,12 @@ from src.config import (
     get_allowlisted_culprit_targets,
 )
 from src.models import AlertSeverity, CheckResult, ModuleStatus, SCHEMA_VERSION, utc_now_iso
+from src.reporter import (
+    atomic_write_text,
+    export_redacted_bundle,
+    render_html_report,
+    render_markdown_report,
+)
 from src.storage import (
     list_history_snapshots,
     load_baseline,
@@ -39,7 +48,11 @@ from src.storage import (
     save_state,
 )
 
+# Backwards-compatible alias for earlier tests/importers
+render_markdown_summary = render_markdown_report
+
 CollectorFn = Callable[[], CheckResult]
+MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN: float = 20.0
 
 PLANNED_COLLECTORS: tuple[str, ...] = (
     "memory_startup",
@@ -114,13 +127,29 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--run",
         action="store_true",
-        help="Run collectors against existing baseline, update rolling history and state.json.",
+        help="Run collectors against existing baseline, update rolling history/state, and write MD+HTML reports.",
+    )
+    mode.add_argument(
+        "--bundle",
+        action="store_true",
+        help="Export a redacted, allowlisted diagnostic ZIP bundle without modifying baseline or state.",
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=DEFAULT_DATA_DIR,
         help="Directory for Sentinel-owned persistent data (default: ./data).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional output ZIP file path for --bundle (default: data/bundles/win_sentinel_bundle_<timestamp>.zip).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Override the unplugged low-battery (< 20%%) deferral guard during --run.",
     )
     parser.add_argument(
         "--json",
@@ -144,6 +173,7 @@ def format_dry_run(data_dir: Path) -> str:
         f"- Volume critical thresholds: `< {CRITICAL_FREE_GB:.1f} GB` OR `< {CRITICAL_FREE_PERCENT:.1f}%` free",
         f"- PowerShell timeout: `{PS_TIMEOUT_SEC}s` | max output: `{PS_MAX_OUTPUT_BYTES:,}` bytes",
         f"- Rolling snapshot history: `{MAX_HISTORY_RUNS}` runs | alert cooldown: `7` days",
+        f"- Battery deferral guard (`--run`): defers if unplugged and `< {MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:.0f}%` (override with `--force`)",
         f"- Bounded culprit scan caps: depth `{MAX_SCAN_DEPTH}`, max files `{MAX_SCAN_FILES:,}` (symlinks/junctions skipped)",
         "",
         "## Allowlisted Culprit Targets",
@@ -162,155 +192,10 @@ def format_dry_run(data_dir: Path) -> str:
             "- `--dry-run` writes: **none** (zero queries executed, zero files created)",
             "- `--portable-audit` writes: **none** (`baseline.json` and `state.json` never created or modified)",
             f"- `--init` writes: `{data_dir / 'baseline.json'}` (backs up existing to `baseline.prev.json`)",
-            f"- `--run` writes: `{data_dir / 'history'}` (4-run rolling) and `{data_dir / 'state.json'}` (never modifies `baseline.json`)",
+            f"- `--run` writes: `{data_dir / 'history'}`, `{data_dir / 'reports'}` (`.md` + `.html`), and `{data_dir / 'state.json'}` (never modifies `baseline.json`)",
+            f"- `--bundle` writes: redacted ZIP archive to `{data_dir / 'bundles'}` (or `--out`) without modifying `baseline.json` or `state.json`",
         ]
     )
-    return "\n".join(lines)
-
-
-def _format_metric_value(value: Any, unit: str) -> str:
-    if value is None:
-        return "—"
-    if isinstance(value, bool):
-        return "yes" if value else "no"
-    if unit in ("bool", "style", "status", "mode", "scheme", "summary", "version", ""):
-        return str(value)
-    return f"{value} {unit}"
-
-
-def _render_alert_bullets(alerts: Sequence[dict[str, Any]], *, show_cooldown: bool = False) -> list[str]:
-    lines: list[str] = []
-    for alert in alerts:
-        esc_tag = (
-            f" · **ESCALATED from `{alert['escalated_from']}`**"
-            if alert.get("escalated_from")
-            else ""
-        )
-        lines.append(
-            f"- **[{str(alert['severity']).upper()}] `{alert['alert_id']}`** "
-            f"({alert['category']}, blast radius: `{alert['blast_radius']}`{esc_tag}): {alert['summary']}"
-        )
-        lines.append(f"  - Evidence: {alert['evidence']}")
-        if show_cooldown and alert.get("cooldown_reason"):
-            lines.append(f"  - Cooldown: {alert['cooldown_reason']}")
-        lines.append(f"  - Manual fix hint: {alert['fix_hint']}")
-        if alert.get("fix_explanation"):
-            lines.append(f"  - Context: {alert['fix_explanation']}")
-    return lines
-
-
-def render_markdown_summary(
-    snapshot: dict[str, Any],
-    notes: Sequence[str] = (),
-    analysis: AnalysisReport | None = None,
-) -> str:
-    if analysis is not None:
-        cov = analysis.coverage
-        coverage_line = (
-            f"`{cov.collectors_completed}/{cov.collectors_total}` collectors completed · "
-            f"`{cov.metrics_available}/{cov.metrics_total}` metrics available"
-        )
-    else:
-        total_metrics = sum(len(c["metrics"]) for c in snapshot["collectors"])
-        available_metrics = sum(
-            1
-            for c in snapshot["collectors"]
-            for m in c["metrics"]
-            if m["status"] in ("healthy", "warning", "critical")
-        )
-        completed_collectors = sum(
-            1 for c in snapshot["collectors"] if c["status"] in ("ok", "partial")
-        )
-        coverage_line = (
-            f"`{completed_collectors}/{len(snapshot['collectors'])}` collectors completed · "
-            f"`{available_metrics}/{total_metrics}` metrics available"
-        )
-
-    lines = [
-        f"# win-sentinel Audit Report (`{snapshot['mode']}`)",
-        "",
-        f"- **Collected (UTC):** `{snapshot['collected_at']}`",
-        f"- **Schema Version:** `{snapshot['schema_version']}`",
-        f"- **Collection Coverage:** {coverage_line}",
-    ]
-    for note in notes:
-        lines.append(f"- **Note:** {note}")
-
-    if analysis is not None:
-        lines.extend(
-            [
-                "",
-                "## Diagnostic Assessments",
-                f"- **Health Assessment:** `{analysis.health.status}`",
-                *[f"  - {r}" for r in analysis.health.reasons],
-                f"- **Stability Assessment:** `{analysis.stability.status}`"
-                + (
-                    f" (capped penalty: `{analysis.stability.penalty_points}`)"
-                    if analysis.stability.penalty_points > 0
-                    else ""
-                ),
-                *[f"  - {r}" for r in analysis.stability.reasons],
-            ]
-        )
-
-        if analysis.coverage.unavailable_domains:
-            lines.extend(["", "### Unavailable / Permission-Denied Coverage"])
-            for dom in analysis.coverage.unavailable_domains:
-                lines.append(f"- {dom}")
-
-        if snapshot["mode"] == "run" or analysis.baseline_status != "no_baseline":
-            lines.extend(["", f"## Configuration Drift Observations (`{analysis.baseline_status}`)"])
-            lines.append(f"- {analysis.baseline_note}")
-            if analysis.config_drift:
-                for drift in analysis.config_drift:
-                    lines.append(f"- **{drift.label}** (`{drift.metric}`): {drift.summary}")
-            elif analysis.baseline_status == "compared":
-                lines.append("- _No configuration drift detected against baseline._")
-
-        if analysis.trends:
-            lines.extend(["", "## Rolling Short-Term Trend Observations"])
-            for trend in analysis.trends:
-                lines.append(f"- {trend.summary}")
-
-        lines.extend(["", "## Active Alerts & Manual Fix Guides"])
-        if analysis.active_alerts:
-            lines.extend(_render_alert_bullets(analysis.active_alerts))
-        else:
-            lines.append("_No active alerts triggered._")
-
-        if analysis.suppressed_cooldown_alerts:
-            lines.extend(["", "## Suppressed Cooldown Alerts (7-Day Window)"])
-            lines.extend(_render_alert_bullets(analysis.suppressed_cooldown_alerts, show_cooldown=True))
-
-    for collector in snapshot["collectors"]:
-        lines.extend(
-            [
-                "",
-                f"## Collector: `{collector['module']}` (`{collector['status']}` · {collector['duration_ms']} ms)",
-                "",
-                "| Metric | Value | Status | Source | Notes |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
-        for metric in collector["metrics"]:
-            val_str = _format_metric_value(metric["value"], metric["unit"])
-            reason = " ".join(str(metric["reason"]).split()).replace("|", "\\|")
-            lines.append(
-                f"| `{metric['name']}` | {val_str} | `{metric['status']}` | `{metric['source']}` | {reason} |"
-            )
-
-        if analysis is None:
-            if collector["alerts"]:
-                lines.extend(["", "### Alerts"])
-                lines.extend(_render_alert_bullets(collector["alerts"]))
-            else:
-                lines.extend(["", "_No alerts triggered._"])
-
-        if collector["errors"]:
-            lines.extend(["", "### Collection Errors"])
-            for err in collector["errors"]:
-                lines.append(f"- {' '.join(str(err).split())}")
-
     return "\n".join(lines)
 
 
@@ -323,6 +208,10 @@ def _build_snapshot(mode: str, results: list[CheckResult]) -> dict[str, Any]:
     }
 
 
+def _utc_filename_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
 def _load_history_payloads(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     payloads: list[dict[str, Any]] = []
     recoveries: list[str] = []
@@ -333,6 +222,25 @@ def _load_history_payloads(data_dir: Path) -> tuple[list[dict[str, Any]], list[s
         elif isinstance(data, dict):
             payloads.append(data)
     return payloads, recoveries
+
+
+def _should_defer_for_battery(force: bool) -> tuple[bool, str]:
+    if force:
+        return False, ""
+    try:
+        batt = psutil.sensors_battery()
+    except OSError:
+        return False, ""
+    if batt is None:
+        return False, ""
+    if not batt.power_plugged and float(batt.percent) < MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:
+        return (
+            True,
+            f"Deferred scheduled run: system is unplugged on low battery "
+            f"(< {MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:.0f}%, currently {float(batt.percent):.1f}%). "
+            "Re-run with --force to override.",
+        )
+    return False, ""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -352,7 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
             print(
-                render_markdown_summary(
+                render_markdown_report(
                     snapshot,
                     notes=("Portable read-only audit; baseline.json and state.json were not touched.",),
                     analysis=analysis,
@@ -384,10 +292,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
-            print(render_markdown_summary(snapshot, notes=notes, analysis=analysis))
+            print(render_markdown_report(snapshot, notes=notes, analysis=analysis))
         return 0
 
     if args.run:
+        deferred, defer_msg = _should_defer_for_battery(force=args.force)
+        if deferred:
+            print(defer_msg)
+            return 0
+
         results = run_collectors()
         snapshot = _build_snapshot("run", results)
         notes = []
@@ -414,6 +327,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         history_path = save_history_snapshot(snapshot, data_dir=data_dir)
         notes.append(f"History snapshot saved to `{history_path.name}`.")
 
+        stamp = _utc_filename_stamp()
+        reports_dir = data_dir / "reports"
+        md_report = render_markdown_report(snapshot, notes=notes, analysis=analysis)
+        html_report = render_html_report(snapshot, notes=notes, analysis=analysis)
+        md_path = atomic_write_text(reports_dir / f"report_{stamp}.md", md_report + "\n")
+        html_path = atomic_write_text(reports_dir / f"report_{stamp}.html", html_report)
+        notes.append(f"Local reports written to `{md_path.name}` and `{html_path.name}`.")
+
         updated_state = dict(analysis.updated_state)
         updated_state["last_run_at"] = snapshot["collected_at"]
         updated_state["baseline_present"] = baseline is not None
@@ -423,7 +344,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
         else:
-            print(render_markdown_summary(snapshot, notes=notes, analysis=analysis))
+            print(render_markdown_report(snapshot, notes=notes, analysis=analysis))
+        return 0
+
+    if args.bundle:
+        prior_history, _recoveries = _load_history_payloads(data_dir=data_dir)
+        if prior_history:
+            snapshot = prior_history[-1]
+            history_for_trends = prior_history[:-1]
+            source_note = "Exported from latest snapshot in data/history/."
+        else:
+            results = run_collectors()
+            snapshot = _build_snapshot("bundle", results)
+            history_for_trends = []
+            source_note = "Collected fresh read-only snapshot for bundle export."
+
+        baseline, _baseline_rec = load_baseline(data_dir=data_dir)
+        analysis = analyze_snapshot(
+            snapshot,
+            baseline=baseline,
+            history=history_for_trends,
+        )
+        stamp = _utc_filename_stamp()
+        out_path = args.out if args.out is not None else (data_dir / "bundles" / f"win_sentinel_bundle_{stamp}.zip")
+        exported = export_redacted_bundle(snapshot, analysis, out_path)
+        print(f"Redacted diagnostic bundle written to: {exported}")
+        print(source_note)
         return 0
 
     return 2
