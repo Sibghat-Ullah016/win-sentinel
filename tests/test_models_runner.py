@@ -8,7 +8,12 @@ from unittest.mock import patch
 
 import pytest
 
-from src.collector_runner import run_powershell_json
+from src.collector_runner import (
+    is_access_denied_error,
+    run_command_text,
+    run_powershell_json,
+    summarize_powershell_stderr,
+)
 from src.config import MAX_HISTORY_RUNS
 from src.models import (
     Alert,
@@ -239,6 +244,42 @@ class TestCollectorRunner:
         assert error is not None
         assert "exit_code_1" in error
         assert "Access is denied." in error
+
+    def test_sanitizes_verbose_powershell_stderr_clutter(self) -> None:
+        verbose_stderr = (
+            'Exception calling "ProcessRecord" with "1" argument(s): '
+            '"Access to a CIM resource was not available to the client."\r\n'
+            "At line:251 char:5\r\n"
+            "+     $__cmdletization_objectModelWrapper.ProcessRecord($__cmdletizatio ...\r\n"
+            "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n"
+            "    + CategoryInfo          : PermissionDenied: (MSFT_Disk:ROOT/Microsoft/...) [Get-Disk], CimException\r\n"
+            "    + FullyQualifiedErrorId : Windows System Error 5,Get-Disk\r\n"
+        )
+        summary = summarize_powershell_stderr(verbose_stderr)
+        assert "\n" not in summary
+        assert "\r" not in summary
+        assert "At line:" not in summary
+        assert "CategoryInfo" not in summary
+        assert "FullyQualifiedErrorId" not in summary
+        assert "Access to a CIM resource was not available to the client." in summary
+        assert is_access_denied_error(summary) is True
+        assert is_access_denied_error("exit_code_1:Get-WinEvent : Attempted to perform an unauthorized operation.") is True
+        assert is_access_denied_error("Unable to set proper privileges. Access was denied.") is True
+
+    def test_run_command_text_uses_argument_list_and_caps_output(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=["powercfg", "/getactivescheme"],
+            returncode=0,
+            stdout=b"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n",
+            stderr=b"",
+        )
+        with patch("src.collector_runner.subprocess.run", return_value=completed) as mock_run:
+            text, err = run_command_text(["powercfg", "/getactivescheme"])
+
+        assert err is None
+        assert text is not None
+        assert "381b4222-f694-41f0-9685-ff5bb260df2e" in text
+        assert mock_run.call_args.kwargs.get("shell", False) is False
 
 
 class TestStorage:

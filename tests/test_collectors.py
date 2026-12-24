@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+import json
+import time
+from collections import namedtuple
+from pathlib import Path
+from unittest.mock import patch
+
+from src.collectors import (
+    hardware_smart,
+    memory_startup,
+    os_servicing,
+    power_stability,
+    security_tasks,
+)
+from src.main import PLANNED_COLLECTORS, main, run_collectors
+from src.models import (
+    AlertCategory,
+    AlertSeverity,
+    BlastRadius,
+    CheckResult,
+    MetricStatus,
+    ModuleStatus,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+HW_FIXTURES = json.loads((FIXTURES_DIR / "hardware_smart_payloads.json").read_text(encoding="utf-8"))
+EVT_FIXTURES = json.loads(
+    (FIXTURES_DIR / "events_and_tasks_payloads.json").read_text(encoding="utf-8")
+)
+
+FakeVirtualMemory = namedtuple("FakeVirtualMemory", ["total", "available", "percent", "used", "free"])
+FakeSwapMemory = namedtuple("FakeSwapMemory", ["total", "used", "free", "percent", "sin", "sout"])
+FakeBattery = namedtuple("FakeBattery", ["percent", "secsleft", "power_plugged"])
+
+GB = 1024**3
+
+
+class TestMemoryStartupCollector:
+    def test_categorizes_startup_conservatively_without_bloat_labels(self) -> None:
+        assert memory_startup.categorize_startup_item("SecurityHealth", "C:\\Windows\\System32\\SecurityHealthSystray.exe", "hklm_run") == "microsoft"
+        assert memory_startup.categorize_startup_item("RtkAudUService", "C:\\Program Files\\Realtek\\Audio.exe", "hklm_run") == "hardware_oem"
+        assert memory_startup.categorize_startup_item("Obsidian", "C:\\Users\\demo\\AppData\\Local\\Obsidian\\Obsidian.exe", "hkcu_run") == "user_installed"
+        assert memory_startup.categorize_startup_item("CorpAgent", "agent.exe", "hklm_run", is_policy=True) == "policy_managed"
+        assert memory_startup.categorize_startup_item("Mystery", "mystery", "hkcu_run") == "unknown"
+
+    def test_edge_policy_overrides_user_local_state(self, tmp_path: Path) -> None:
+        local_state = tmp_path / "Microsoft" / "Edge" / "User Data" / "Local State"
+        local_state.parent.mkdir(parents=True)
+        local_state.write_text(
+            json.dumps(
+                {
+                    "background_mode": {"enabled": True},
+                    "startup_boost": {"enabled": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Policy disables BackgroundModeEnabled=0, leaves StartupBoostEnabled unset (falls back to user)
+        def fake_read_policy(name: str) -> tuple[bool | None, MetricStatus, str]:
+            if name == "BackgroundModeEnabled":
+                return False, MetricStatus.HEALTHY, "Group Policy (HKLM)"
+            return None, MetricStatus.UNAVAILABLE, "not set"
+
+        with patch("src.collectors.memory_startup._read_edge_policy_bool", side_effect=fake_read_policy):
+            metrics = memory_startup._collect_edge_settings(env={"LOCALAPPDATA": str(tmp_path)})
+
+        bg = next(m for m in metrics if m.name == "startup.edge.background_mode")
+        sb = next(m for m in metrics if m.name == "startup.edge.startup_boost")
+        assert bg.value is False
+        assert "policy" in bg.reason.lower()
+        assert sb.value is True
+        assert "user" in sb.reason.lower()
+
+    def test_collect_memory_startup_handles_non_admin_cim_gracefully(self, tmp_path: Path) -> None:
+        vm = FakeVirtualMemory(total=8 * GB, available=2 * GB, percent=75.0, used=6 * GB, free=2 * GB)
+        swap = FakeSwapMemory(total=4 * GB, used=1 * GB, free=3 * GB, percent=25.0, sin=0, sout=0)
+
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm),
+            patch("src.collectors.memory_startup.psutil.swap_memory", return_value=swap),
+            patch(
+                "src.collectors.memory_startup._read_run_key",
+                return_value=([("OneDrive", '"C:\\OneDrive\\OneDrive.exe" /background')], MetricStatus.HEALTHY, ""),
+            ),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.memory_startup.run_powershell_json",
+                return_value=(None, "exit_code_1:Access is denied."),
+            ),
+            patch(
+                "src.collectors.memory_startup._collect_uwp_startup_tasks",
+                return_value=([], MetricStatus.UNAVAILABLE, "UWP startup key not present"),
+            ),
+            patch(
+                "src.collectors.memory_startup._collect_edge_settings",
+                return_value=[],
+            ),
+            patch(
+                "src.collectors.memory_startup._read_onedrive_startup_approved",
+                return_value=(True, MetricStatus.HEALTHY, "Enabled in HKCU Run"),
+            ),
+        ):
+            result = memory_startup.collect_memory_startup()
+
+        assert result.module == "memory_startup"
+        assert result.status == ModuleStatus.PARTIAL
+        ram_total = next(m for m in result.metrics if m.name == "memory.ram.total_gb")
+        logon_tasks = next(m for m in result.metrics if m.name == "startup.logon_tasks.count")
+        uwp_tasks = next(m for m in result.metrics if m.name == "startup.uwp_tasks.count")
+        onedrive = next(m for m in result.metrics if m.name == "startup.onedrive.autostart")
+
+        assert ram_total.value == 8.0
+        assert logon_tasks.status == MetricStatus.PERMISSION_DENIED
+        assert uwp_tasks.status == MetricStatus.UNAVAILABLE
+        assert onedrive.value is True
+
+    def test_swap_memory_pdh_runtime_error_degrades_gracefully(self) -> None:
+        vm = FakeVirtualMemory(total=8 * GB, available=4 * GB, percent=50.0, used=4 * GB, free=4 * GB)
+        with (
+            patch("src.collectors.memory_startup.psutil.virtual_memory", return_value=vm),
+            patch(
+                "src.collectors.memory_startup.psutil.swap_memory",
+                side_effect=RuntimeError("PdhAddEnglishCounterW failed."),
+            ),
+            patch("src.collectors.memory_startup._read_run_key", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup.run_powershell_json", return_value=([], None)),
+            patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._collect_edge_settings", return_value=[]),
+            patch("src.collectors.memory_startup._read_onedrive_startup_approved", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            result = memory_startup.collect_memory_startup()
+
+        assert result.status == ModuleStatus.PARTIAL
+        pf = next(m for m in result.metrics if m.name == "memory.pagefile.used_percent")
+        assert pf.value is None
+        assert pf.status == MetricStatus.UNAVAILABLE
+        assert "PdhAddEnglishCounterW" in pf.reason
+
+
+class TestHardwareSmartCollector:
+    def test_missing_reliability_counters_never_reported_as_disk_failure(self) -> None:
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (HW_FIXTURES["physical_disks_healthy"], None),
+                (HW_FIXTURES["reliability_missing_counters"], None),
+            ],
+        ):
+            metrics, alerts, errors = hardware_smart._collect_storage_reliability()
+
+        assert errors == []
+        assert alerts == []
+        health = next(m for m in metrics if m.name == "hardware.disk.0.health_status")
+        wear = next(m for m in metrics if m.name == "hardware.disk.0.wear_percent")
+        temp = next(m for m in metrics if m.name == "hardware.disk.0.temperature_c")
+        assert health.status == MetricStatus.HEALTHY
+        assert wear.status == MetricStatus.UNAVAILABLE
+        assert wear.value is None
+        assert temp.status == MetricStatus.UNAVAILABLE
+
+    def test_degraded_wear_and_uncorrected_errors_trigger_alerts(self) -> None:
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (HW_FIXTURES["physical_disks_healthy"], None),
+                (HW_FIXTURES["reliability_degraded"], None),
+            ],
+        ):
+            metrics, alerts, _errors = hardware_smart._collect_storage_reliability()
+
+        wear = next(m for m in metrics if m.name == "hardware.disk.0.wear_percent")
+        assert wear.value == 88
+        assert wear.status == MetricStatus.WARNING
+        assert any(a.alert_id == "hardware.disk_0_wear_high" for a in alerts)
+        assert any(a.alert_id == "hardware.disk_0_uncorrected_errors" for a in alerts)
+
+    def test_battery_health_kept_separate_from_charge_and_rejects_unit_mismatch(self) -> None:
+        with (
+            patch(
+                "src.collectors.hardware_smart.psutil.sensors_battery",
+                return_value=FakeBattery(percent=62.0, secsleft=7200, power_plugged=False),
+            ),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                side_effect=[
+                    (HW_FIXTURES["battery_static_valid"], None),
+                    (HW_FIXTURES["battery_full_valid"], None),
+                ],
+            ),
+        ):
+            metrics, alerts, _errors = hardware_smart._collect_battery()
+
+        charge = next(m for m in metrics if m.name == "hardware.battery.current_charge_percent")
+        health = next(m for m in metrics if m.name == "hardware.battery.health_percent")
+        assert charge.value == 62.0
+        assert health.value == 85.0
+        assert health.status == MetricStatus.HEALTHY
+        assert alerts == []
+
+        # Unit mismatch (95000 / 45000 = 211%) must report unavailable, not bogus health %
+        with (
+            patch(
+                "src.collectors.hardware_smart.psutil.sensors_battery",
+                return_value=FakeBattery(percent=62.0, secsleft=7200, power_plugged=False),
+            ),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                side_effect=[
+                    (HW_FIXTURES["battery_static_valid"], None),
+                    (HW_FIXTURES["battery_full_unit_mismatch"], None),
+                ],
+            ),
+        ):
+            mismatch_metrics, _, _ = hardware_smart._collect_battery()
+
+        mismatch_health = next(m for m in mismatch_metrics if m.name == "hardware.battery.health_percent")
+        assert mismatch_health.value is None
+        assert mismatch_health.status == MetricStatus.UNAVAILABLE
+
+    def test_unsupported_thermal_never_infers_safe_temp(self) -> None:
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            return_value=(None, "exit_code_1:Not supported"),
+        ):
+            metric, _err = hardware_smart._collect_thermal()
+
+        assert metric.name == "hardware.thermal.max_celsius"
+        assert metric.value is None
+        assert metric.status in (MetricStatus.UNSUPPORTED, MetricStatus.UNAVAILABLE)
+
+    def test_tpm_and_secure_boot_preserve_false_vs_permission_denied(self) -> None:
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (None, "exit_code_1:Access is denied."),
+                (HW_FIXTURES["secure_boot_disabled"], None),
+            ],
+        ) as mock_ps:
+            metrics, _errors = hardware_smart._collect_tpm_and_secure_boot()
+
+        tpm = next(m for m in metrics if m.name == "hardware.tpm.ready")
+        sb = next(m for m in metrics if m.name == "hardware.secure_boot.enabled")
+        assert tpm.value is None
+        assert tpm.status == MetricStatus.PERMISSION_DENIED
+        assert sb.value is False
+        assert sb.status == MetricStatus.WARNING
+        sb_cmd = mock_ps.call_args_list[1].args[0]
+        assert "} | ConvertTo-Json" not in sb_cmd
+
+
+class TestPowerStabilityCollector:
+    def test_uptime_over_7_days_is_config_observation_not_hardware_failure(self) -> None:
+        ten_days_ago = time.time() - (10.5 * 86400)
+        with (
+            patch(
+                "src.collectors.power_stability.run_command_text",
+                side_effect=[
+                    (EVT_FIXTURES["powercfg_active_scheme"], None),
+                    (EVT_FIXTURES["powercfg_aspm"], None),
+                ],
+            ),
+            patch(
+                "src.collectors.power_stability._read_fast_startup",
+                return_value=(True, MetricStatus.HEALTHY, ""),
+            ),
+            patch("src.collectors.power_stability.psutil.boot_time", return_value=ten_days_ago),
+            patch(
+                "src.collectors.power_stability.run_powershell_json",
+                return_value=(EVT_FIXTURES["stability_events"], None),
+            ),
+        ):
+            result = power_stability.collect_power_stability()
+
+        assert result.module == "power_stability"
+        uptime = next(m for m in result.metrics if m.name == "power.uptime.days")
+        assert uptime.status == MetricStatus.HEALTHY
+        assert uptime.value >= 10.0
+
+        uptime_alert = next(a for a in result.alerts if a.alert_id == "power.uptime_over_7_days")
+        assert uptime_alert.category == AlertCategory.CONFIG
+        assert uptime_alert.severity == AlertSeverity.INFO
+
+        aspm_ac = next(m for m in result.metrics if m.name == "power.pcie_aspm.ac")
+        aspm_dc = next(m for m in result.metrics if m.name == "power.pcie_aspm.dc")
+        assert aspm_ac.value == "moderate"
+        assert aspm_dc.value == "maximum"
+
+        whea = next(m for m in result.metrics if m.name == "stability.whea_errors.7d")
+        kp41 = next(m for m in result.metrics if m.name == "stability.unexpected_shutdowns.7d")
+        gpu = next(m for m in result.metrics if m.name == "stability.gpu_driver_resets.7d")
+        audio = next(m for m in result.metrics if m.name == "stability.audio_failures.7d")
+        assert (whea.value, kp41.value, gpu.value, audio.value) == (1, 1, 1, 1)
+
+        kp41_alert = next(a for a in result.alerts if a.alert_id == "stability.unexpected_shutdowns_7d")
+        assert "not proof of overheating" in kp41_alert.evidence.lower()
+
+
+class TestOsServicingCollector:
+    def test_pending_reboot_indicators_and_servicing_events(self) -> None:
+        with (
+            patch(
+                "src.collectors.os_servicing._check_reg_key_exists",
+                side_effect=[
+                    (True, MetricStatus.HEALTHY, ""),
+                    (False, MetricStatus.HEALTHY, ""),
+                ],
+            ),
+            patch(
+                "src.collectors.os_servicing._check_pending_file_rename",
+                return_value=(True, MetricStatus.HEALTHY, "2 pending entries"),
+            ),
+            patch(
+                "src.collectors.os_servicing.run_powershell_json",
+                side_effect=[
+                    (EVT_FIXTURES["servicing_wu_failures"], None),
+                    (EVT_FIXTURES["servicing_cbs_errors"], None),
+                ],
+            ),
+        ):
+            result = os_servicing.collect_os_servicing()
+
+        assert result.module == "os_servicing"
+        count = next(m for m in result.metrics if m.name == "servicing.pending_reboot.indicator_count")
+        wu = next(m for m in result.metrics if m.name == "servicing.windows_update_failures.7d")
+        cbs = next(m for m in result.metrics if m.name == "servicing.cbs_errors.7d")
+        assert count.value == 2
+        assert "not absolute proof" in count.reason.lower()
+        assert wu.value == 1
+        assert wu.status == MetricStatus.WARNING
+        assert cbs.value == 1
+        assert cbs.status == MetricStatus.WARNING
+
+
+class TestSecurityTasksCollector:
+    def test_defender_keeps_rtp_and_tamper_separate_and_preserves_unavailable(self) -> None:
+        with patch(
+            "src.collectors.security_tasks.run_powershell_json",
+            return_value=(EVT_FIXTURES["defender_rtp_disabled_tamper_unknown"], None),
+        ):
+            metrics, alerts, _errors = security_tasks._collect_defender()
+
+        rtp = next(m for m in metrics if m.name == "security.defender.realtime_protection")
+        tamper = next(m for m in metrics if m.name == "security.defender.tamper_protection")
+        assert rtp.value is False
+        assert rtp.status == MetricStatus.CRITICAL
+        assert tamper.value is None
+        assert tamper.status == MetricStatus.UNAVAILABLE
+        assert any(a.alert_id == "security.defender_rtp_disabled" for a in alerts)
+        assert not any(a.alert_id == "security.defender_tamper_disabled" for a in alerts)
+
+    def test_defender_permission_denied_never_misreported_as_disabled(self) -> None:
+        with patch(
+            "src.collectors.security_tasks.run_powershell_json",
+            return_value=(None, "exit_code_1:Access is denied."),
+        ):
+            metrics, alerts, _errors = security_tasks._collect_defender()
+
+        rtp = next(m for m in metrics if m.name == "security.defender.realtime_protection")
+        tamper = next(m for m in metrics if m.name == "security.defender.tamper_protection")
+        assert rtp.value is None
+        assert rtp.status == MetricStatus.PERMISSION_DENIED
+        assert tamper.value is None
+        assert tamper.status == MetricStatus.PERMISSION_DENIED
+        assert alerts == []
+
+    def test_task_action_path_classification_all_categories(self, tmp_path: Path) -> None:
+        existing_exe = tmp_path / "Contoso" / "updater.exe"
+        existing_exe.parent.mkdir(parents=True)
+        existing_exe.write_bytes(b"MZ")
+
+        env = {"LOCALAPPDATA": str(tmp_path)}
+        tasks = EVT_FIXTURES["scheduled_tasks_non_ms"]
+
+        assert security_tasks.classify_task_action(tasks[0]["Actions"][0], env=env)[0] == "executable_verified"
+        assert security_tasks.classify_task_action(tasks[1]["Actions"][0], env=env)[0] == "executable_missing"
+        assert security_tasks.classify_task_action(tasks[2]["Actions"][0], env=env)[0] == "non_executable_action"
+        assert security_tasks.classify_task_action(tasks[3]["Actions"][0], env=env)[0] == "path_unresolved"
+
+        # Verify path_inaccessible classification
+        inaccessible_action = {
+            "CimClassName": "MSFT_TaskExecAction",
+            "Execute": str(existing_exe),
+            "Arguments": "",
+        }
+        status, _detail = security_tasks.classify_task_action(
+            inaccessible_action,
+            env=env,
+            path_checker=lambda _p: "path_inaccessible",
+        )
+        assert status == "path_inaccessible"
+
+    def test_missing_task_executable_triggers_manual_review_alert(self, tmp_path: Path) -> None:
+        existing_exe = tmp_path / "Contoso" / "updater.exe"
+        existing_exe.parent.mkdir(parents=True)
+        existing_exe.write_bytes(b"MZ")
+
+        with patch(
+            "src.collectors.security_tasks.run_powershell_json",
+            return_value=(EVT_FIXTURES["scheduled_tasks_non_ms"], None),
+        ):
+            metrics, alerts, _errors = security_tasks._collect_scheduled_tasks(
+                env={"LOCALAPPDATA": str(tmp_path)}
+            )
+
+        missing = next(m for m in metrics if m.name == "security.tasks.executable_missing")
+        assert missing.value == 1
+        assert missing.status == MetricStatus.WARNING
+        assert len(alerts) == 1
+        assert alerts[0].blast_radius == BlastRadius.MANUAL_REVIEW
+        assert alerts[0].alert_id == "security.task_executable_missing"
+
+
+class TestSixCollectorOrchestration:
+    def test_all_six_collectors_registered(self) -> None:
+        assert PLANNED_COLLECTORS == (
+            "memory_startup",
+            "storage_hygiene",
+            "hardware_smart",
+            "power_stability",
+            "os_servicing",
+            "security_tasks",
+        )
+
+    def test_isolated_collector_failure_does_not_crash_remaining_collectors(self) -> None:
+        def ok_collector() -> CheckResult:
+            return CheckResult(module="healthy_mod", status=ModuleStatus.OK)
+
+        def boom_collector() -> CheckResult:
+            raise RuntimeError("simulated unexpected crash")
+
+        results = run_collectors(
+            [
+                ("first_ok", ok_collector),
+                ("broken_mod", boom_collector),
+                ("last_ok", ok_collector),
+            ]
+        )
+
+        assert len(results) == 3
+        assert results[0].status == ModuleStatus.OK
+        assert results[1].module == "broken_mod"
+        assert results[1].status == ModuleStatus.ERROR
+        assert any("RuntimeError" in e for e in results[1].errors)
+        assert results[2].status == ModuleStatus.OK
+
+    def test_dry_run_lists_all_six_collectors(self, tmp_path: Path, capsys) -> None:
+        rc = main(["--dry-run", "--data-dir", str(tmp_path / "data")])
+        assert rc == 0
+        out = capsys.readouterr().out
+        for name in PLANNED_COLLECTORS:
+            assert name in out

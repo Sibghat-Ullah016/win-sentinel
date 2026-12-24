@@ -332,7 +332,7 @@ class TestCliZeroBaselineMutation:
             errors=[],
         )
 
-        with patch("src.main.collect_storage_hygiene", return_value=fake_result):
+        with patch("src.main.run_collectors", return_value=[fake_result]):
             rc = main(["--portable-audit", "--data-dir", str(data_dir)])
 
         assert rc == 0

@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+import re
+import time
+import winreg
+from typing import Any
+
+import psutil
+
+from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
+from src.models import (
+    Alert,
+    AlertCategory,
+    AlertSeverity,
+    BlastRadius,
+    CheckResult,
+    Metric,
+    MetricStatus,
+    ModuleStatus,
+    utc_now_iso,
+)
+
+_FAST_STARTUP_SUBKEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
+_GUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+_HEX_INDEX_RE = re.compile(r"0x([0-9a-fA-F]{8})")
+
+_ASPM_LABELS: dict[int, str] = {
+    0: "off",
+    1: "moderate",
+    2: "maximum",
+}
+
+_GPU_PROVIDERS = frozenset({"display", "amdwddmg", "nvlddmkm", "igfx", "igfxn", "amdkmdag"})
+_AUDIO_PROVIDERS = frozenset(
+    {"audiosrv", "audioendpointbuilder", "hdaudbus", "intcazaudaddservice", "rtkvhd64"}
+)
+
+
+def _read_fast_startup() -> tuple[bool | None, MetricStatus, str]:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            _FAST_STARTUP_SUBKEY,
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "HiberbootEnabled")
+            return bool(val), MetricStatus.HEALTHY, "Configuration observation (not a hardware fault)"
+    except FileNotFoundError:
+        return None, MetricStatus.UNAVAILABLE, "HiberbootEnabled registry value not found"
+    except PermissionError:
+        return None, MetricStatus.PERMISSION_DENIED, "Access denied reading HiberbootEnabled"
+    except OSError as exc:
+        return None, MetricStatus.UNAVAILABLE, f"Unable to read HiberbootEnabled: {exc}"
+
+
+def _collect_power_config() -> tuple[list[Metric], list[Alert], list[str]]:
+    metrics: list[Metric] = []
+    alerts: list[Alert] = []
+    errors: list[str] = []
+
+    # Active power plan (parse invariant GUID, never rely on localized label text alone)
+    scheme_out, scheme_err = run_command_text(["powercfg", "/getactivescheme"])
+    if scheme_err is not None or scheme_out is None:
+        status = (
+            MetricStatus.PERMISSION_DENIED
+            if is_access_denied_error(scheme_err)
+            else MetricStatus.UNAVAILABLE
+        )
+        errors.append(f"powercfg /getactivescheme failed: {scheme_err}")
+        metrics.append(
+            Metric(
+                "power.active_plan",
+                None,
+                "guid",
+                status,
+                "powercfg",
+                f"Unable to read active power plan: {scheme_err}",
+            )
+        )
+    else:
+        guid_match = _GUID_RE.search(scheme_out)
+        paren_match = re.search(r"\(([^)]+)\)", scheme_out)
+        guid = guid_match.group(1).lower() if guid_match else ""
+        friendly = paren_match.group(1).strip() if paren_match else ""
+        display = f"{friendly} ({guid})" if (friendly and guid) else (guid or scheme_out.strip())
+        metrics.append(
+            Metric(
+                "power.active_plan",
+                display or None,
+                "scheme",
+                MetricStatus.HEALTHY if display else MetricStatus.UNAVAILABLE,
+                "powercfg",
+                "Configuration observation",
+            )
+        )
+
+    # Fast Startup (HiberbootEnabled)
+    fs_val, fs_status, fs_reason = _read_fast_startup()
+    metrics.append(
+        Metric(
+            "power.fast_startup.enabled",
+            fs_val,
+            "bool",
+            fs_status,
+            "winreg:HiberbootEnabled",
+            fs_reason,
+        )
+    )
+
+    # PCIe ASPM (AC and DC) via hex setting indices (locale-independent)
+    aspm_out, aspm_err = run_command_text(
+        ["powercfg", "/q", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"]
+    )
+    if aspm_err is not None or aspm_out is None:
+        status = (
+            MetricStatus.PERMISSION_DENIED
+            if is_access_denied_error(aspm_err)
+            else MetricStatus.UNAVAILABLE
+        )
+        errors.append(f"powercfg ASPM query failed: {aspm_err}")
+        metrics.extend(
+            [
+                Metric("power.pcie_aspm.ac", None, "mode", status, "powercfg", f"ASPM unavailable: {aspm_err}"),
+                Metric("power.pcie_aspm.dc", None, "mode", status, "powercfg", f"ASPM unavailable: {aspm_err}"),
+            ]
+        )
+    else:
+        hex_values = [int(m.group(1), 16) for m in _HEX_INDEX_RE.finditer(aspm_out)]
+        # powercfg /q lists Current AC Index then Current DC Index as the final two 0xXXXXXXXX values
+        if len(hex_values) >= 2:
+            ac_idx, dc_idx = hex_values[-2], hex_values[-1]
+            ac_label = _ASPM_LABELS.get(ac_idx, f"index_{ac_idx}")
+            dc_label = _ASPM_LABELS.get(dc_idx, f"index_{dc_idx}")
+            metrics.extend(
+                [
+                    Metric("power.pcie_aspm.ac", ac_label, "mode", MetricStatus.HEALTHY, "powercfg", "Configuration observation"),
+                    Metric("power.pcie_aspm.dc", dc_label, "mode", MetricStatus.HEALTHY, "powercfg", "Configuration observation"),
+                ]
+            )
+        else:
+            metrics.extend(
+                [
+                    Metric("power.pcie_aspm.ac", None, "mode", MetricStatus.UNAVAILABLE, "powercfg", "ASPM AC index not exposed"),
+                    Metric("power.pcie_aspm.dc", None, "mode", MetricStatus.UNAVAILABLE, "powercfg", "ASPM DC index not exposed"),
+                ]
+            )
+
+    # Uptime observation (NEVER penalize > 7 days as hardware failure)
+    try:
+        uptime_days = round(max(0.0, (time.time() - psutil.boot_time()) / 86400.0), 2)
+        metrics.append(
+            Metric(
+                "power.uptime.days",
+                uptime_days,
+                "days",
+                MetricStatus.HEALTHY,
+                "psutil",
+                "Uptime since last kernel boot (configuration observation only; >7 days is not a hardware fault)",
+            )
+        )
+        if uptime_days > 7.0:
+            alerts.append(
+                Alert(
+                    alert_id="power.uptime_over_7_days",
+                    category=AlertCategory.CONFIG,
+                    severity=AlertSeverity.INFO,
+                    summary=f"System uptime is {uptime_days:.1f} days since last full restart",
+                    evidence=f"psutil.boot_time(): uptime_days={uptime_days:.2f} (configuration observation only; not a hardware failure)",
+                    confidence="high",
+                    fix_hint="Perform a manual Restart (not Shutdown with Fast Startup) when convenient to apply pending kernel updates.",
+                    blast_radius=BlastRadius.SAFE,
+                    dedup_key="power.uptime_over_7_days",
+                )
+            )
+    except OSError as exc:
+        errors.append(f"psutil.boot_time failed: {exc}")
+        metrics.append(
+            Metric("power.uptime.days", None, "days", MetricStatus.ERROR, "psutil", str(exc))
+        )
+
+    return metrics, alerts, errors
+
+
+def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
+    metrics: list[Metric] = []
+    alerts: list[Alert] = []
+    errors: list[str] = []
+
+    providers = (
+        "'Microsoft-Windows-WHEA-Logger','Microsoft-Windows-Kernel-Power',"
+        "'Display','amdwddmg','nvlddmkm','igfx','igfxn','amdkmdag',"
+        "'Audiosrv','AudioEndpointBuilder','HDAudBus','IntcAzAudAddService','RTKVHD64'"
+    )
+    event_cmd = (
+        "$start = (Get-Date).AddDays(-7); "
+        f"$filter = @{{ LogName='System'; ProviderName=@({providers}); StartTime=$start }}; "
+        "try { "
+        "@(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop) | ForEach-Object { "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
+        "} | ConvertTo-Json -Compress "
+        "} catch { "
+        "if ($_.FullyQualifiedErrorId -eq 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { '[]' } "
+        "else { throw } }"
+    )
+    events, err = run_powershell_json(event_cmd, expect_list=True)
+    if err is not None:
+        status = (
+            MetricStatus.PERMISSION_DENIED
+            if is_access_denied_error(err)
+            else MetricStatus.UNAVAILABLE
+        )
+        errors.append(f"Stability Event Log query failed: {err}")
+        for name in (
+            "stability.whea_errors.7d",
+            "stability.unexpected_shutdowns.7d",
+            "stability.gpu_driver_resets.7d",
+            "stability.audio_failures.7d",
+        ):
+            metrics.append(
+                Metric(
+                    name,
+                    None,
+                    "events",
+                    status,
+                    "eventlog:System",
+                    f"Unable to read System Event Log: {err}",
+                )
+            )
+        return metrics, alerts, errors
+
+    whea_events: list[dict[str, Any]] = []
+    kp41_events: list[dict[str, Any]] = []
+    gpu_events: list[dict[str, Any]] = []
+    audio_events: list[dict[str, Any]] = []
+
+    for ev in events or []:
+        prov = str(ev.get("Provider") or "").strip().lower()
+        ev_id = ev.get("Id")
+        if prov == "microsoft-windows-whea-logger":
+            whea_events.append(ev)
+        elif prov == "microsoft-windows-kernel-power" and ev_id == 41:
+            kp41_events.append(ev)
+        elif prov in _GPU_PROVIDERS:
+            gpu_events.append(ev)
+        elif prov in _AUDIO_PROVIDERS:
+            audio_events.append(ev)
+
+    # 1. WHEA-Logger hardware error reports
+    whea_count = len(whea_events)
+    whea_status = (
+        MetricStatus.CRITICAL
+        if whea_count >= 5
+        else (MetricStatus.WARNING if whea_count > 0 else MetricStatus.HEALTHY)
+    )
+    metrics.append(
+        Metric(
+            "stability.whea_errors.7d",
+            whea_count,
+            "events",
+            whea_status,
+            "eventlog:System",
+            f"{whea_count} WHEA-Logger event(s) in last 7 days" if whea_count else "",
+        )
+    )
+    if whea_count > 0:
+        alerts.append(
+            Alert(
+                alert_id="stability.whea_errors_7d",
+                category=AlertCategory.STABILITY,
+                severity=AlertSeverity.CRITICAL if whea_count >= 5 else AlertSeverity.WARNING,
+                summary=f"{whea_count} WHEA-Logger hardware error report(s) in last 7 days",
+                evidence=f"eventlog:System Provider=Microsoft-Windows-WHEA-Logger count={whea_count} latest={whea_events[0].get('TimeUtc')}",
+                confidence="high",
+                fix_hint="Inspect WHEA Event IDs in Event Viewer (eventvwr.msc) and verify BIOS/chipset drivers.",
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key="stability.whea_errors_7d",
+            )
+        )
+
+    # 2. Unexpected shutdowns (Kernel-Power Event 41 — evidence only, not proof of overheating)
+    kp41_count = len(kp41_events)
+    kp41_status = (
+        MetricStatus.CRITICAL
+        if kp41_count >= 3
+        else (MetricStatus.WARNING if kp41_count > 0 else MetricStatus.HEALTHY)
+    )
+    metrics.append(
+        Metric(
+            "stability.unexpected_shutdowns.7d",
+            kp41_count,
+            "events",
+            kp41_status,
+            "eventlog:System",
+            "Unexpected shutdown evidence only (not proof of overheating)" if kp41_count else "",
+        )
+    )
+    if kp41_count > 0:
+        alerts.append(
+            Alert(
+                alert_id="stability.unexpected_shutdowns_7d",
+                category=AlertCategory.STABILITY,
+                severity=AlertSeverity.CRITICAL if kp41_count >= 3 else AlertSeverity.WARNING,
+                summary=f"{kp41_count} unexpected shutdown(s) (Kernel-Power 41) in last 7 days",
+                evidence=f"eventlog:System Kernel-Power ID=41 count={kp41_count} latest={kp41_events[0].get('TimeUtc')} (unexpected shutdown evidence only; not proof of overheating)",
+                confidence="high",
+                fix_hint="Check power/battery delivery, sleep/resume stability, and recent driver changes in Event Viewer.",
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key="stability.unexpected_shutdowns_7d",
+            )
+        )
+
+    # 3. GPU/Display driver resets
+    gpu_count = len(gpu_events)
+    gpu_status = (
+        MetricStatus.CRITICAL
+        if gpu_count >= 5
+        else (MetricStatus.WARNING if gpu_count > 0 else MetricStatus.HEALTHY)
+    )
+    metrics.append(
+        Metric(
+            "stability.gpu_driver_resets.7d",
+            gpu_count,
+            "events",
+            gpu_status,
+            "eventlog:System",
+            f"{gpu_count} display/GPU driver reset event(s) in last 7 days" if gpu_count else "",
+        )
+    )
+    if gpu_count > 0:
+        alerts.append(
+            Alert(
+                alert_id="stability.gpu_driver_resets_7d",
+                category=AlertCategory.STABILITY,
+                severity=AlertSeverity.CRITICAL if gpu_count >= 5 else AlertSeverity.WARNING,
+                summary=f"{gpu_count} display/GPU driver reset event(s) in last 7 days",
+                evidence=f"eventlog:System Display/GPU providers count={gpu_count} latest={gpu_events[0].get('TimeUtc')}",
+                confidence="high",
+                fix_hint="Inspect Event ID 4101 timestamps and verify GPU driver stability manually.",
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key="stability.gpu_driver_resets_7d",
+            )
+        )
+
+    # 4. Audio subsystem failures
+    audio_count = len(audio_events)
+    audio_status = (
+        MetricStatus.CRITICAL
+        if audio_count >= 5
+        else (MetricStatus.WARNING if audio_count > 0 else MetricStatus.HEALTHY)
+    )
+    metrics.append(
+        Metric(
+            "stability.audio_failures.7d",
+            audio_count,
+            "events",
+            audio_status,
+            "eventlog:System",
+            f"{audio_count} audio subsystem event(s) in last 7 days" if audio_count else "",
+        )
+    )
+    if audio_count > 0:
+        alerts.append(
+            Alert(
+                alert_id="stability.audio_failures_7d",
+                category=AlertCategory.STABILITY,
+                severity=AlertSeverity.CRITICAL if audio_count >= 5 else AlertSeverity.WARNING,
+                summary=f"{audio_count} audio subsystem failure event(s) in last 7 days",
+                evidence=f"eventlog:System Audio providers count={audio_count} latest={audio_events[0].get('TimeUtc')}",
+                confidence="medium",
+                fix_hint="Review Windows Audio service/driver events in Event Viewer and check OEM audio driver version.",
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key="stability.audio_failures_7d",
+            )
+        )
+
+    return metrics, alerts, errors
+
+
+def collect_power_stability() -> CheckResult:
+    """Run the read-only power_stability collector."""
+    started = time.perf_counter()
+    collected_at = utc_now_iso()
+    metrics: list[Metric] = []
+    alerts: list[Alert] = []
+    errors: list[str] = []
+
+    cfg_metrics, cfg_alerts, cfg_errors = _collect_power_config()
+    metrics.extend(cfg_metrics)
+    alerts.extend(cfg_alerts)
+    errors.extend(cfg_errors)
+
+    ev_metrics, ev_alerts, ev_errors = _collect_stability_events()
+    metrics.extend(ev_metrics)
+    alerts.extend(ev_alerts)
+    errors.extend(ev_errors)
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    if errors and not metrics:
+        module_status = ModuleStatus.ERROR
+    elif errors or any(
+        m.status in (MetricStatus.ERROR, MetricStatus.PERMISSION_DENIED) for m in metrics
+    ):
+        module_status = ModuleStatus.PARTIAL
+    else:
+        module_status = ModuleStatus.OK
+
+    return CheckResult(
+        module="power_stability",
+        status=module_status,
+        collected_at=collected_at,
+        duration_ms=duration_ms,
+        requires_admin=False,
+        metrics=metrics,
+        alerts=alerts,
+        errors=errors,
+    )
