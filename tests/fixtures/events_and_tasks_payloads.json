@@ -1,0 +1,110 @@
+{
+  "stability_events": [
+    {
+      "Provider": "Microsoft-Windows-WHEA-Logger",
+      "Id": 17,
+      "TimeUtc": "2026-12-22T10:00:00Z"
+    },
+    {
+      "Provider": "Microsoft-Windows-Kernel-Power",
+      "Id": 41,
+      "TimeUtc": "2026-12-23T08:15:00Z"
+    },
+    {
+      "Provider": "Display",
+      "Id": 4101,
+      "TimeUtc": "2026-12-23T14:20:00Z"
+    },
+    {
+      "Provider": "Audiosrv",
+      "Id": 7031,
+      "TimeUtc": "2026-12-24T01:05:00Z"
+    }
+  ],
+  "servicing_wu_failures": [
+    {
+      "Provider": "Microsoft-Windows-WindowsUpdateClient",
+      "Id": 20,
+      "TimeUtc": "2026-12-23T09:00:00Z"
+    }
+  ],
+  "servicing_cbs_errors": [
+    {
+      "Provider": "Microsoft-Windows-Servicing",
+      "Id": 4375,
+      "TimeUtc": "2026-12-23T09:05:00Z"
+    }
+  ],
+  "defender_healthy": {
+    "RealTimeProtectionEnabled": true,
+    "IsTamperProtected": true,
+    "AMServiceEnabled": true,
+    "AntivirusEnabled": true
+  },
+  "defender_rtp_disabled_tamper_unknown": {
+    "RealTimeProtectionEnabled": false,
+    "IsTamperProtected": null,
+    "AMServiceEnabled": true,
+    "AntivirusEnabled": true
+  },
+  "scheduled_tasks_non_ms": [
+    {
+      "TaskName": "VendorUpdater",
+      "TaskPath": "\\",
+      "Author": "Contoso",
+      "State": "Ready",
+      "Actions": [
+        {
+          "CimClassName": "MSFT_TaskExecAction",
+          "Execute": "\"%LOCALAPPDATA%\\Contoso\\updater.exe\"",
+          "Arguments": "--silent",
+          "ClassId": null
+        }
+      ]
+    },
+    {
+      "TaskName": "GhostTask",
+      "TaskPath": "\\Custom\\",
+      "Author": "OldApp",
+      "State": "Ready",
+      "Actions": [
+        {
+          "CimClassName": "MSFT_TaskExecAction",
+          "Execute": "%LOCALAPPDATA%\\MissingApp\\missing.exe",
+          "Arguments": "",
+          "ClassId": null
+        }
+      ]
+    },
+    {
+      "TaskName": "ComHandlerTask",
+      "TaskPath": "\\",
+      "Author": "OEM",
+      "State": "Ready",
+      "Actions": [
+        {
+          "CimClassName": "MSFT_TaskComHandlerAction",
+          "Execute": null,
+          "Arguments": null,
+          "ClassId": "{12345678-1234-1234-1234-1234567890AB}"
+        }
+      ]
+    },
+    {
+      "TaskName": "UnresolvedVarTask",
+      "TaskPath": "\\",
+      "Author": "User",
+      "State": "Ready",
+      "Actions": [
+        {
+          "CimClassName": "MSFT_TaskExecAction",
+          "Execute": "%UNDEFINED_CUSTOM_DIR%\\tool.exe",
+          "Arguments": "",
+          "ClassId": null
+        }
+      ]
+    }
+  ],
+  "powercfg_active_scheme": "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n",
+  "powercfg_aspm": "Subgroup GUID: 501a4d13-42af-4429-9fd1-a8218c268e20  (PCI Express)\r\n  Power Setting GUID: ee12f906-d277-404b-b6da-e5fa1a576df5  (Link State Power Management)\r\n    Current AC Power Setting Index: 0x00000001\r\n    Current DC Power Setting Index: 0x00000002\r\n"
+}

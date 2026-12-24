@@ -1,0 +1,99 @@
+{
+  "physical_disks_healthy": [
+    {
+      "DeviceId": "0",
+      "FriendlyName": "NVMe KBG50ZNS256G",
+      "MediaType": "SSD",
+      "HealthStatus": "Healthy",
+      "OperationalStatus": "OK"
+    }
+  ],
+  "reliability_missing_counters": [
+    {
+      "DeviceId": "0",
+      "FriendlyName": "NVMe KBG50ZNS256G",
+      "Wear": null,
+      "Temperature": 0,
+      "ReadErrorsTotal": null,
+      "ReadErrorsUncorrected": null,
+      "WriteErrorsTotal": null,
+      "WriteErrorsUncorrected": null
+    }
+  ],
+  "reliability_degraded": [
+    {
+      "DeviceId": "0",
+      "FriendlyName": "NVMe KBG50ZNS256G",
+      "Wear": 88,
+      "Temperature": 64,
+      "ReadErrorsTotal": 5,
+      "ReadErrorsUncorrected": 2,
+      "WriteErrorsTotal": 0,
+      "WriteErrorsUncorrected": 0
+    }
+  ],
+  "battery_static_valid": [
+    {
+      "InstanceName": "ACPI\\PNP0C0A\\0_0",
+      "DesignedCapacity": 45000
+    }
+  ],
+  "battery_full_valid": [
+    {
+      "InstanceName": "ACPI\\PNP0C0A\\0_0",
+      "FullChargedCapacity": 38250
+    }
+  ],
+  "battery_full_unit_mismatch": [
+    {
+      "InstanceName": "ACPI\\PNP0C0A\\0_0",
+      "FullChargedCapacity": 95000
+    }
+  ],
+  "thermal_valid": [
+    {
+      "InstanceName": "ACPI\\ThermalZone\\TZ00_0",
+      "CurrentTemperature": 3212
+    }
+  ],
+  "bios_valid": {
+    "SMBIOSBIOSVersion": "F.24",
+    "Manufacturer": "Insyde",
+    "ReleaseDate": "2024-06-15T00:00:00Z"
+  },
+  "drivers_valid": [
+    {
+      "DeviceClass": "Display",
+      "DeviceName": "Intel Iris Xe Graphics",
+      "DriverVersion": "31.0.101.5333",
+      "DriverDate": "2024-04-10T00:00:00Z"
+    },
+    {
+      "DeviceClass": "Net",
+      "DeviceName": "Intel Wi-Fi 6 AX201 160MHz",
+      "DriverVersion": "23.40.0.4",
+      "DriverDate": "2024-03-01T00:00:00Z"
+    },
+    {
+      "DeviceClass": "MEDIA",
+      "DeviceName": "Realtek High Definition Audio",
+      "DriverVersion": "6.0.9605.1",
+      "DriverDate": "2024-02-12T00:00:00Z"
+    }
+  ],
+  "tpm_ready": {
+    "TpmPresent": true,
+    "TpmReady": true,
+    "TpmEnabled": true
+  },
+  "secure_boot_disabled": {
+    "Supported": true,
+    "Enabled": false,
+    "Error": null
+  },
+  "secure_boot_unsupported": {
+    "Supported": false,
+    "Enabled": null,
+    "Error": "Cmdlet not supported on this platform"
+  }
+}
