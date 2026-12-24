@@ -243,6 +243,34 @@ class TestFixGuides:
         assert fallback.blast_radius == BlastRadius.MANUAL_REVIEW
         assert fallback.fix_hint
 
+    def test_efi_thermal_tpm_secure_boot_pagefile_and_disk_temp_have_specific_fix_guides(self) -> None:
+        efi = get_fix_guide("storage.efi_low_space", category=AlertCategory.HEALTH)
+        assert efi.alert_id == "storage.efi_low_space"
+        assert "efi" in efi.title.lower()
+        assert "ms-settings:storagesense" not in efi.fix_hint
+        assert efi.blast_radius == BlastRadius.MANUAL_REVIEW
+
+        thermal = get_fix_guide("hardware.thermal_high", category=AlertCategory.HEALTH)
+        assert thermal.alert_id == "hardware.thermal_high"
+        assert thermal.blast_radius == BlastRadius.MANUAL_REVIEW
+
+        tpm = get_fix_guide("hardware.tpm_not_ready", category=AlertCategory.CONFIG)
+        assert tpm.alert_id == "hardware.tpm_not_ready"
+        assert tpm.blast_radius == BlastRadius.MANUAL_REVIEW
+
+        sb = get_fix_guide("hardware.secure_boot_disabled", category=AlertCategory.CONFIG)
+        assert sb.alert_id == "hardware.secure_boot_disabled"
+        assert sb.blast_radius == BlastRadius.MANUAL_REVIEW
+
+        pf = get_fix_guide("memory.pagefile_pressure", category=AlertCategory.STABILITY)
+        assert pf.alert_id == "memory.pagefile_pressure"
+        assert pf.blast_radius == BlastRadius.SAFE
+
+        disk_temp = get_fix_guide("hardware.disk_0_temp_high", category=AlertCategory.HEALTH)
+        assert disk_temp.alert_id == "hardware.disk_0_temp_high"
+        assert "temperature" in disk_temp.title.lower()
+        assert disk_temp.blast_radius == BlastRadius.BACKUP_FIRST
+
 
 class TestSeparatedAssessments:
     def test_healthy_and_stable_when_all_core_signals_verified_clean(self) -> None:
@@ -310,6 +338,135 @@ class TestSeparatedAssessments:
             "startup.edge.background_mode",
             "hardware.bios.version",
         }
+
+    def test_health_integrates_efi_thermal_tpm_and_secure_boot(self) -> None:
+        # 1. Critical EFI low space escalates health to critical
+        efi_crit_snap = _make_snapshot()
+        efi_crit_snap["collectors"][1]["metrics"].append(
+            {
+                "name": "storage.efi_partition.free_mb",
+                "value": 10.0,
+                "unit": "MB",
+                "status": "critical",
+                "source": "win32:GetDiskFreeSpaceExW",
+                "reason": "EFI System Partition critically low (10.0 MB free)",
+            }
+        )
+        efi_rep = analyze_snapshot(efi_crit_snap)
+        assert efi_rep.health.status == "critical"
+        assert any("storage.efi_partition.free_mb" in r for r in efi_rep.health.reasons)
+
+        # 2. Critical thermal reading escalates health to critical
+        therm_snap = _make_snapshot()
+        therm_snap["collectors"][2]["metrics"].append(
+            {
+                "name": "hardware.thermal.max_celsius",
+                "value": 97.0,
+                "unit": "C",
+                "status": "critical",
+                "source": "wmi:MSAcpi_ThermalZoneTemperature",
+                "reason": "High ACPI thermal reading (97.0 C)",
+            }
+        )
+        therm_rep = analyze_snapshot(therm_snap)
+        assert therm_rep.health.status == "critical"
+        assert any("hardware.thermal.max_celsius" in r for r in therm_rep.health.reasons)
+
+        # 3. TPM not ready (warning) escalates health to warning
+        tpm_snap = _make_snapshot()
+        tpm_snap["collectors"][2]["metrics"].append(
+            {
+                "name": "hardware.tpm.ready",
+                "value": False,
+                "unit": "bool",
+                "status": "warning",
+                "source": "cim:Get-Tpm",
+                "reason": "TPM is not ready",
+            }
+        )
+        tpm_rep = analyze_snapshot(tpm_snap)
+        assert tpm_rep.health.status == "warning"
+        assert any("hardware.tpm.ready" in r for r in tpm_rep.health.reasons)
+
+        # 4. Secure Boot disabled (warning) escalates health to warning
+        sb_snap = _make_snapshot()
+        sb_snap["collectors"][2]["metrics"].append(
+            {
+                "name": "hardware.secure_boot.enabled",
+                "value": False,
+                "unit": "bool",
+                "status": "warning",
+                "source": "powershell:Confirm-SecureBootUEFI",
+                "reason": "Secure Boot is disabled",
+            }
+        )
+        sb_rep = analyze_snapshot(sb_snap)
+        assert sb_rep.health.status == "warning"
+        assert any("hardware.secure_boot.enabled" in r for r in sb_rep.health.reasons)
+
+        # 5. permission_denied / unsupported TPM or Secure Boot must NOT cause false warnings
+        unavail_snap = _make_snapshot()
+        unavail_snap["collectors"][2]["metrics"].extend(
+            [
+                {
+                    "name": "hardware.tpm.ready",
+                    "value": None,
+                    "unit": "bool",
+                    "status": "permission_denied",
+                    "source": "cim:Get-Tpm",
+                    "reason": "Requires elevation",
+                },
+                {
+                    "name": "hardware.secure_boot.enabled",
+                    "value": None,
+                    "unit": "bool",
+                    "status": "unsupported",
+                    "source": "powershell:Confirm-SecureBootUEFI",
+                    "reason": "Legacy BIOS",
+                },
+            ]
+        )
+        unavail_rep = analyze_snapshot(unavail_snap)
+        assert unavail_rep.health.status == "healthy"
+
+    def test_volume_health_dedup_keeps_worst_severity_per_volume(self) -> None:
+        # free_gb sorts alphabetically before free_percent; critical free_percent must win
+        snap = _make_snapshot(c_free_gb=(14.0, "warning"))
+        snap["collectors"][1]["metrics"][0]["reason"] = "C: low free GB (14.0 GB)"
+        snap["collectors"][1]["metrics"].append(
+            {
+                "name": "storage.volume.c.free_percent",
+                "value": 4.0,
+                "unit": "%",
+                "status": "critical",
+                "source": "psutil",
+                "reason": "C: critically low free percent (4.0%)",
+            }
+        )
+        report = analyze_snapshot(snap)
+        assert report.health.status == "critical"
+        c_reasons = [r for r in report.health.reasons if "storage.volume.c." in r]
+        assert len(c_reasons) == 1
+        assert "storage.volume.c.free_percent" in c_reasons[0]
+
+        # Reverse: critical free_gb beats warning free_percent and stays deduplicated to 1 reason
+        snap_rev = _make_snapshot(c_free_gb=(5.0, "critical"))
+        snap_rev["collectors"][1]["metrics"][0]["reason"] = "C: critically low free GB (5.0 GB)"
+        snap_rev["collectors"][1]["metrics"].append(
+            {
+                "name": "storage.volume.c.free_percent",
+                "value": 8.0,
+                "unit": "%",
+                "status": "warning",
+                "source": "psutil",
+                "reason": "C: low free percent (8.0%)",
+            }
+        )
+        rep_rev = analyze_snapshot(snap_rev)
+        assert rep_rev.health.status == "critical"
+        c_reasons_rev = [r for r in rep_rev.health.reasons if "storage.volume.c." in r]
+        assert len(c_reasons_rev) == 1
+        assert "storage.volume.c.free_gb" in c_reasons_rev[0]
 
 
 class TestBaselineSafetyAndTrends:
@@ -406,6 +563,101 @@ class TestBaselineSafetyAndTrends:
         with patch("src.analyzer.MAX_HISTORY_RUNS", 1):
             single_report = analyze_snapshot(current, history=[h1_unavail, h2])
         assert single_report.trends == []
+
+    def test_trend_n_snaps_is_consistent_across_middle_unavailable_gap(self) -> None:
+        h1 = _make_snapshot(
+            collected_at="2026-12-01T10:00:00Z",
+            c_free_gb=(90.0, "healthy"),
+            ram_pct=(45.0, "healthy"),
+            hkcu_run_count=(2, "healthy"),
+        )
+        h2_gap = _make_snapshot(
+            collected_at="2026-12-08T10:00:00Z",
+            c_free_gb=(None, "permission_denied"),
+            ram_pct=(None, "unavailable"),
+            hkcu_run_count=(None, "permission_denied"),
+        )
+        h3_gap = _make_snapshot(
+            collected_at="2026-12-15T10:00:00Z",
+            c_free_gb=(None, "permission_denied"),
+            ram_pct=(None, "unavailable"),
+            hkcu_run_count=(None, "permission_denied"),
+        )
+        current = _make_snapshot(
+            collected_at="2026-12-22T10:00:00Z",
+            c_free_gb=(75.0, "healthy"),
+            ram_pct=(65.0, "healthy"),
+            hkcu_run_count=(5, "healthy"),
+        )
+
+        report = analyze_snapshot(current, history=[h1, h2_gap, h3_gap])
+        by_metric = {t.metric: t for t in report.trends}
+        assert by_metric["storage.volume.c.free_gb"].snapshots_compared == 2
+        assert by_metric["memory.ram.used_percent"].snapshots_compared == 2
+        assert by_metric["startup.total_count"].snapshots_compared == 2
+
+        # When current snapshot is missing a metric, do not emit a stale trend from older snapshots
+        current_missing = _make_snapshot(
+            collected_at="2026-12-22T10:00:00Z",
+            c_free_gb=(None, "unavailable"),
+        )
+        h2_ok = _make_snapshot(
+            collected_at="2026-12-08T10:00:00Z",
+            c_free_gb=(80.0, "healthy"),
+        )
+        stale_report = analyze_snapshot(current_missing, history=[h1, h2_ok])
+        assert not any(t.metric == "storage.volume.c.free_gb" for t in stale_report.trends)
+
+    def test_new_bloat_uses_per_item_dedup_hash_so_distinct_new_app_alerts_during_cooldown(self) -> None:
+        def _with_items(snap: dict, items: str) -> dict:
+            snap["collectors"][0]["metrics"].append(
+                {
+                    "name": "startup.user_installed.items",
+                    "value": items,
+                    "unit": "list",
+                    "status": "healthy",
+                    "source": "aggregated",
+                    "reason": "",
+                }
+            )
+            return snap
+
+        now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        base = _with_items(_make_snapshot(collected_at="2026-12-20T12:00:00Z"), "Obsidian")
+        day1 = _with_items(_make_snapshot(collected_at="2026-12-24T12:00:00Z"), "Obsidian; AppA")
+
+        rep1 = analyze_snapshot(day1, baseline=base, now_utc=now)
+        alert1 = next(a for a in rep1.active_alerts if a["alert_id"] == "startup.new_bloat_added")
+        assert alert1["dedup_key"].startswith("startup.new_bloat_added:")
+        assert len(alert1["dedup_key"].split(":", 1)[1]) >= 8
+
+        # Repeating exact same bloat within cooldown is suppressed
+        rep_repeat = analyze_snapshot(
+            day1,
+            baseline=base,
+            state=rep1.updated_state,
+            now_utc=now + timedelta(days=1),
+        )
+        assert not any(a["alert_id"] == "startup.new_bloat_added" for a in rep_repeat.active_alerts)
+        assert any(
+            a["alert_id"] == "startup.new_bloat_added" for a in rep_repeat.suppressed_cooldown_alerts
+        )
+
+        # Adding a DIFFERENT app within cooldown produces a new dedup_key and surfaces actively
+        day2 = _with_items(
+            _make_snapshot(collected_at="2026-12-25T12:00:00Z"),
+            "Obsidian; AppA; AppB",
+        )
+        rep2 = analyze_snapshot(
+            day2,
+            baseline=base,
+            history=[day1],
+            state=rep1.updated_state,
+            now_utc=now + timedelta(days=1),
+        )
+        alert2 = next(a for a in rep2.active_alerts if a["alert_id"] == "startup.new_bloat_added")
+        assert alert2["dedup_key"] != alert1["dedup_key"]
+        assert "AppB" in alert2["summary"]
 
     def test_new_bloat_watchdog_detects_added_startup_items_and_skips_init_and_first_run(self) -> None:
         def _with_startup_items(snap: dict, items: str, mode: str = "run") -> dict:
@@ -631,6 +883,73 @@ class TestAlertCooldownAndEscalation:
         )
         assert len(rep_reesc.active_alerts) == 1
         assert rep_reesc.active_alerts[0]["escalated_from"] == "warning"
+
+    def test_drift_fingerprint_tracks_cooldown_and_resurfaces_on_change_or_expiry(self) -> None:
+        day0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        day0_iso = day0.isoformat(timespec="seconds").replace("+00:00", "Z")
+        baseline = _make_snapshot(
+            collected_at="2026-12-19T12:00:00Z",
+            fast_startup=(False, "healthy"),
+            bios_ver=("F.24", "healthy"),
+        )
+
+        # 0. Clean snapshot (no drift) -> empty fingerprint, not suppressed, no stale drift state
+        clean_rep = analyze_snapshot(_make_snapshot(collected_at=day0_iso), baseline=baseline, now_utc=day0)
+        assert clean_rep.drift_fingerprint == ""
+        assert clean_rep.drift_suppressed_cooldown is False
+        assert "drift_fingerprint" not in clean_rep.updated_state
+
+        # 1. First drift observation -> non-empty fingerprint, NOT suppressed, persisted in state
+        drifted_snap = _make_snapshot(
+            collected_at=day0_iso,
+            fast_startup=(True, "healthy"),
+            bios_ver=("F.24", "healthy"),
+        )
+        rep0 = analyze_snapshot(drifted_snap, baseline=baseline, now_utc=day0)
+        assert len(rep0.drift_fingerprint) >= 8
+        assert rep0.drift_suppressed_cooldown is False
+        assert rep0.to_dict()["drift_fingerprint"] == rep0.drift_fingerprint
+        assert rep0.to_dict()["drift_suppressed_cooldown"] is False
+        assert rep0.updated_state["drift_fingerprint"] == rep0.drift_fingerprint
+        assert rep0.updated_state["drift_last_surfaced_at"] == day0_iso
+
+        # 2. Same drift 2 days later -> same fingerprint, suppressed within 7-day cooldown
+        day2 = day0 + timedelta(days=2)
+        rep2 = analyze_snapshot(drifted_snap, baseline=baseline, state=rep0.updated_state, now_utc=day2)
+        assert rep2.drift_fingerprint == rep0.drift_fingerprint
+        assert rep2.drift_suppressed_cooldown is True
+        assert rep2.updated_state["drift_last_surfaced_at"] == day0_iso
+
+        # 3. Different drift on day 3 -> new fingerprint, surfaces immediately
+        day3 = day0 + timedelta(days=3)
+        day3_iso = day3.isoformat(timespec="seconds").replace("+00:00", "Z")
+        drifted_more = _make_snapshot(
+            collected_at=day3_iso,
+            fast_startup=(True, "healthy"),
+            bios_ver=("F.25", "healthy"),
+        )
+        rep3 = analyze_snapshot(drifted_more, baseline=baseline, state=rep2.updated_state, now_utc=day3)
+        assert rep3.drift_fingerprint != rep0.drift_fingerprint
+        assert rep3.drift_suppressed_cooldown is False
+        assert rep3.updated_state["drift_last_surfaced_at"] == day3_iso
+
+        # 4. Same drift after 7-day cooldown expires -> resurfaces
+        day11 = day3 + timedelta(days=8)
+        rep11 = analyze_snapshot(drifted_more, baseline=baseline, state=rep3.updated_state, now_utc=day11)
+        assert rep11.drift_fingerprint == rep3.drift_fingerprint
+        assert rep11.drift_suppressed_cooldown is False
+
+        # 5. Drift resolved -> fingerprint cleared and pruned from state
+        day12 = day11 + timedelta(days=1)
+        resolved_rep = analyze_snapshot(
+            _make_snapshot(collected_at=day12.isoformat(timespec="seconds").replace("+00:00", "Z")),
+            baseline=baseline,
+            state=rep11.updated_state,
+            now_utc=day12,
+        )
+        assert resolved_rep.drift_fingerprint == ""
+        assert resolved_rep.drift_suppressed_cooldown is False
+        assert "drift_fingerprint" not in resolved_rep.updated_state
 
 
 class TestCliInitAndRunLifecycle:
