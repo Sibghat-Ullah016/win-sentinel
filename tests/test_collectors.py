@@ -612,6 +612,7 @@ class TestHardwareSmartCollector:
 
         # 4. collect_hardware_smart() must NOT emit duplicate hardware.efi_partition.free_mb
         with (
+            patch("src.collectors.hardware_smart._fetch_hardware_cim_batch", return_value=(None, None)),
             patch("src.collectors.hardware_smart._collect_storage_reliability", return_value=([], [], [])),
             patch("src.collectors.hardware_smart._collect_battery", return_value=([], [], [])),
             patch(
@@ -634,7 +635,15 @@ class TestHardwareSmartCollector:
     def test_zero_driver_cpu_throttling_signal_and_graceful_fallback(self) -> None:
         with patch(
             "src.collectors.hardware_smart.run_powershell_json",
-            return_value=({"Name": "_Total", "PercentProcessorPerformance": 95, "PercentofMaximumFrequency": 100}, None),
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 95,
+                    "PercentofMaximumFrequency": 100,
+                    "PercentProcessorTime": 40,
+                },
+                None,
+            ),
         ):
             ok_metric, ok_err = hardware_smart._collect_cpu_throttling()
 
@@ -643,10 +652,37 @@ class TestHardwareSmartCollector:
         assert ok_metric.value == 95
         assert ok_metric.status == MetricStatus.HEALTHY
 
-        # Low frequency/performance flags throttling warning
+        # Low frequency while IDLE (load=12% < 50%) is normal power-saving scaling, NOT throttling
         with patch(
             "src.collectors.hardware_smart.run_powershell_json",
-            return_value=({"Name": "_Total", "PercentProcessorPerformance": 42, "PercentofMaximumFrequency": 45}, None),
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 42,
+                    "PercentofMaximumFrequency": 45,
+                    "PercentProcessorTime": 12,
+                },
+                None,
+            ),
+        ):
+            idle_metric, _ = hardware_smart._collect_cpu_throttling()
+
+        assert idle_metric.value == 42
+        assert idle_metric.status == MetricStatus.HEALTHY
+        assert "idle" in idle_metric.reason.lower() or "scaling" in idle_metric.reason.lower()
+
+        # Low frequency UNDER LOAD (load=85% >= 50%) flags throttling warning
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            return_value=(
+                {
+                    "Name": "_Total",
+                    "PercentProcessorPerformance": 42,
+                    "PercentofMaximumFrequency": 45,
+                    "PercentProcessorTime": 85,
+                },
+                None,
+            ),
         ):
             throttled_metric, _ = hardware_smart._collect_cpu_throttling()
 
@@ -680,6 +716,229 @@ class TestHardwareSmartCollector:
         assert sb.status == MetricStatus.PERMISSION_DENIED
         sb_cmd = mock_ps.call_args_list[1].args[0]
         assert "ExceptionType" in sb_cmd
+
+    def test_get_tpm_string_admin_message_maps_to_permission_denied(self) -> None:
+        # Case A: Get-Tpm exits 0 returning plain JSON string "Administrator privilege is required..."
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                ("Administrator privilege is required to execute this command.", None),
+                (HW_FIXTURES["secure_boot_disabled"], None),
+            ],
+        ):
+            metrics_a, _ = hardware_smart._collect_tpm_and_secure_boot()
+        tpm_a = next(m for m in metrics_a if m.name == "hardware.tpm.ready")
+        assert tpm_a.value is None
+        assert tpm_a.status == MetricStatus.PERMISSION_DENIED
+
+        # Case B: Wrapped RawError dict from isolated PowerShell query
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (
+                    {
+                        "TpmPresent": None,
+                        "TpmReady": None,
+                        "TpmEnabled": None,
+                        "RawError": "Administrator privilege is required to execute this command.",
+                    },
+                    None,
+                ),
+                (HW_FIXTURES["secure_boot_disabled"], None),
+            ],
+        ):
+            metrics_b, _ = hardware_smart._collect_tpm_and_secure_boot()
+        tpm_b = next(m for m in metrics_b if m.name == "hardware.tpm.ready")
+        assert tpm_b.value is None
+        assert tpm_b.status == MetricStatus.PERMISSION_DENIED
+
+    def test_battery_cycle_count_zero_omitted_dual_uses_max_and_doctype_xml_rejected(self) -> None:
+        zero_cycle_xml = """<?xml version="1.0" encoding="utf-8"?>
+<BatteryReport xmlns="http://schemas.microsoft.com/battery/2012">
+  <Batteries>
+    <Battery>
+      <DesignCapacity>51300</DesignCapacity>
+      <FullChargeCapacity>51300</FullChargeCapacity>
+      <CycleCount>0</CycleCount>
+    </Battery>
+  </Batteries>
+</BatteryReport>
+"""
+        dual_cycle_xml = """<?xml version="1.0" encoding="utf-8"?>
+<BatteryReport xmlns="http://schemas.microsoft.com/battery/2012">
+  <Batteries>
+    <Battery><DesignCapacity>24000</DesignCapacity><FullChargeCapacity>21600</FullChargeCapacity><CycleCount>120</CycleCount></Battery>
+    <Battery><DesignCapacity>48000</DesignCapacity><FullChargeCapacity>43200</FullChargeCapacity><CycleCount>210</CycleCount></Battery>
+  </Batteries>
+</BatteryReport>
+"""
+        evil_doctype_xml = """<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE foo [<!ENTITY lol "lololol">]>
+<BatteryReport><Batteries><Battery><DesignCapacity>50000</DesignCapacity><FullChargeCapacity>45000</FullChargeCapacity></Battery></Batteries></BatteryReport>
+"""
+
+        def _run_xml_fallback(xml_body: str):
+            created: list[Path] = []
+
+            def fake_powercfg(argv, **_kwargs):
+                p = Path(argv[argv.index("/output") + 1])
+                created.append(p)
+                p.write_text(xml_body, encoding="utf-8")
+                return "ok", None
+
+            with (
+                patch(
+                    "src.collectors.hardware_smart.psutil.sensors_battery",
+                    return_value=FakeBattery(percent=75.0, secsleft=5000, power_plugged=False),
+                ),
+                patch(
+                    "src.collectors.hardware_smart.run_powershell_json",
+                    side_effect=[(None, "exit_code_1:Generic failure"), (None, "exit_code_1:Generic failure")],
+                ),
+                patch("src.collectors.hardware_smart.run_command_text", side_effect=fake_powercfg),
+            ):
+                res = hardware_smart._collect_battery()
+            assert len(created) == 1 and not created[0].exists()
+            return res
+
+        # 1. CycleCount == 0 omitted
+        m_zero, _, _ = _run_xml_fallback(zero_cycle_xml)
+        assert not any(m.name == "hardware.battery.cycle_count" for m in m_zero)
+
+        # 2. Dual battery reports max(120, 210) == 210, not sum 330
+        m_dual, _, _ = _run_xml_fallback(dual_cycle_xml)
+        cyc = next(m for m in m_dual if m.name == "hardware.battery.cycle_count")
+        assert cyc.value == 210
+
+        # 3. XML containing <!DOCTYPE / <!ENTITY is rejected safely
+        m_evil, _, _ = _run_xml_fallback(evil_doctype_xml)
+        evil_health = next(m for m in m_evil if m.name == "hardware.battery.health_percent")
+        assert evil_health.value is None
+        assert evil_health.status == MetricStatus.UNAVAILABLE
+
+    def test_audio_driver_prefers_realtek_over_hdmi_and_gpu_excludes_virtual(self) -> None:
+        drivers = [
+            {"DeviceClass": "Display", "DeviceName": "Citrix Indirect Display Adapter", "DriverVersion": "12.0.0.1"},
+            {"DeviceClass": "Display", "DeviceName": "AMD Radeon (TM) Graphics", "DriverVersion": "31.0.12042.4"},
+            {"DeviceClass": "MEDIA", "DeviceName": "AMD High Definition Audio Device", "DriverVersion": "10.0.1.24"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Realtek(R) Audio", "DriverVersion": "6.0.9605.1"},
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (drivers, None)],
+        ):
+            metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        gpu = next(m for m in metrics if m.name == "hardware.driver.gpu.version")
+        audio = next(m for m in metrics if m.name == "hardware.driver.audio.version")
+        assert gpu.value == "31.0.12042.4"
+        assert "AMD Radeon" in gpu.reason
+        assert audio.value == "6.0.9605.1"
+        assert "Realtek" in audio.reason
+
+    def test_disk_temp_thermal_tpm_and_secure_boot_emit_alerts_and_batch_isolates_failures(
+        self,
+    ) -> None:
+        batched_payload = {
+            "PhysicalDisks": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "MediaType": "SSD",
+                    "HealthStatus": "Healthy",
+                    "OperationalStatus": "OK",
+                }
+            ],
+            "DiskError": None,
+            "ReliabilityCounters": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "Wear": 15,
+                    "Temperature": 72,
+                    "ReadErrorsUncorrected": 0,
+                    "WriteErrorsUncorrected": 0,
+                    "Error": None,
+                    "Category": None,
+                }
+            ],
+            "ReliabilityError": None,
+            "BatteryStatic": [],
+            "BatteryStaticError": None,
+            "BatteryFull": [],
+            "BatteryFullError": None,
+            "Thermal": [{"InstanceName": "ACPI\\ThermalZone\\TZ00", "CurrentTemperature": 3692}],  # 96.1 C
+            "ThermalError": None,
+            "CpuPerf": {
+                "Name": "_Total",
+                "PercentProcessorPerformance": 45,
+                "PercentofMaximumFrequency": 45,
+                "PercentProcessorTime": 10,
+            },
+            "CpuPerfError": None,
+            "Bios": {"SMBIOSBIOSVersion": "F.20", "Manufacturer": "AMI"},
+            "BiosError": None,
+            "Drivers": [
+                {"DeviceClass": "Display", "DeviceName": "AMD Radeon (TM) Graphics", "DriverVersion": "31.0.12042.4"},
+                {"DeviceClass": "MEDIA", "DeviceName": "Realtek(R) Audio", "DriverVersion": "6.0.9605.1"},
+            ],
+            "DriversError": None,
+            "Tpm": {"TpmPresent": True, "TpmReady": False, "TpmEnabled": True, "RawError": None},
+            "TpmError": None,
+            "SecureBoot": {"Supported": True, "Enabled": False, "Error": None, "ExceptionType": None},
+            "SecureBootError": None,
+        }
+
+        with (
+            patch(
+                "src.collectors.hardware_smart.psutil.sensors_battery",
+                return_value=None,
+            ),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                return_value=(batched_payload, None),
+            ) as mock_ps,
+        ):
+            res = hardware_smart.collect_hardware_smart()
+
+        # Entire hardware_smart CIM collection executes in ONE isolated batched PS call
+        assert mock_ps.call_count == 1
+        alert_map = {a.alert_id: a for a in res.alerts}
+        assert "hardware.disk_0_temp_high" in alert_map
+        assert alert_map["hardware.disk_0_temp_high"].severity == AlertSeverity.CRITICAL
+        assert "hardware.thermal_high" in alert_map
+        assert alert_map["hardware.thermal_high"].severity == AlertSeverity.CRITICAL
+        assert "hardware.tpm_not_ready" in alert_map
+        assert alert_map["hardware.tpm_not_ready"].severity == AlertSeverity.WARNING
+        assert "hardware.secure_boot_disabled" in alert_map
+        assert alert_map["hardware.secure_boot_disabled"].severity == AlertSeverity.WARNING
+
+        # Partial failure isolation: Thermal Not Supported + TPM Admin Denied must NOT abort other sections
+        partial_payload = dict(batched_payload)
+        partial_payload["Thermal"] = []
+        partial_payload["ThermalError"] = "NotSupported: Not supported"
+        partial_payload["Tpm"] = {
+            "TpmPresent": None,
+            "TpmReady": None,
+            "TpmEnabled": None,
+            "RawError": "Administrator privilege is required to execute this command.",
+        }
+        with (
+            patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.run_powershell_json", return_value=(partial_payload, None)),
+        ):
+            partial_res = hardware_smart.collect_hardware_smart()
+
+        m_map = {m.name: m for m in partial_res.metrics}
+        assert m_map["hardware.thermal.max_celsius"].status == MetricStatus.UNSUPPORTED
+        assert m_map["hardware.tpm.ready"].status == MetricStatus.PERMISSION_DENIED
+        assert m_map["hardware.bios.version"].value == "F.20"
+        assert m_map["hardware.disk.0.health_status"].value == "Healthy"
+        assert m_map["hardware.cpu.performance_percent"].status == MetricStatus.HEALTHY
+        # Verify batch PowerShell command isolates every CIM/WMI section in its own try/catch
+        batch_cmd = mock_ps.call_args.args[0]
+        assert batch_cmd.count("try {") >= 8
+        assert "ExceptionType" in batch_cmd
 
 
 class TestPowerStabilityCollector:

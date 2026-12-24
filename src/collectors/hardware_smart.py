@@ -35,6 +35,8 @@ def _error_status(err: str) -> MetricStatus:
     if is_access_denied_error(err):
         return MetricStatus.PERMISSION_DENIED
     lowered = err.lower()
+    if "administrator privilege" in lowered or "administrator privileges" in lowered:
+        return MetricStatus.PERMISSION_DENIED
     if (
         "not supported" in lowered
         or "notsupported" in lowered
@@ -45,16 +47,126 @@ def _error_status(err: str) -> MetricStatus:
     return MetricStatus.UNAVAILABLE
 
 
-def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]]:
+def _as_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch all hardware_smart CIM/WMI telemetry in ONE PowerShell call with per-section try/catch isolation."""
+    batt_block = (
+        "try { "
+        "$out.BatteryStatic = @(Get-CimInstance -Namespace root\\wmi -ClassName BatteryStaticData -ErrorAction Stop "
+        "| Select-Object InstanceName, DesignedCapacity) "
+        "} catch { $out.BatteryStaticError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$out.BatteryFull = @(Get-CimInstance -Namespace root\\wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop "
+        "| Select-Object InstanceName, FullChargedCapacity) "
+        "} catch { $out.BatteryFullError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        if include_battery
+        else ""
+    )
+    batch_cmd = (
+        "$out = [ordered]@{ "
+        "PhysicalDisks=@(); DiskError=$null; "
+        "ReliabilityCounters=@(); ReliabilityError=$null; "
+        "BatteryStatic=@(); BatteryStaticError=$null; "
+        "BatteryFull=@(); BatteryFullError=$null; "
+        "Thermal=@(); ThermalError=$null; "
+        "CpuPerf=$null; CpuPerfError=$null; "
+        "Bios=$null; BiosError=$null; "
+        "Drivers=@(); DriversError=$null; "
+        "Tpm=$null; TpmError=$null; "
+        "SecureBoot=$null; SecureBootError=$null "
+        "}; "
+        "try { "
+        "$pDisks = @(Get-PhysicalDisk -ErrorAction Stop); "
+        "$out.PhysicalDisks = @($pDisks | Select-Object DeviceId, FriendlyName, MediaType, HealthStatus, OperationalStatus); "
+        "$relList = @(); "
+        "foreach ($d in $pDisks) { "
+        "try { "
+        "$c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; "
+        "if ($c) { $relList += [PSCustomObject]@{ "
+        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+        "Wear=$c.Wear; Temperature=$c.Temperature; "
+        "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
+        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
+        "Error=$null; Category=$null } } "
+        "} catch { "
+        "$relList += [PSCustomObject]@{ "
+        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+        "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() } } }; "
+        "$out.ReliabilityCounters = $relList "
+        "} catch { $out.DiskError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        f"{batt_block}"
+        "try { "
+        "$out.Thermal = @(Get-CimInstance -Namespace root\\wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop "
+        "| Select-Object InstanceName, CurrentTemperature) "
+        "} catch { $out.ThermalError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$out.CpuPerf = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation "
+        "-Filter \"Name='_Total'\" -ErrorAction Stop "
+        "| Select-Object Name, PercentProcessorPerformance, PercentofMaximumFrequency, PercentProcessorTime "
+        "} catch { $out.CpuPerfError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$out.Bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction Stop "
+        "| Select-Object SMBIOSBIOSVersion, Manufacturer "
+        "} catch { $out.BiosError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$out.Drivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver "
+        "-Filter \"DeviceClass='Display' OR DeviceClass='Net' OR DeviceClass='MEDIA'\" -ErrorAction Stop "
+        "| Where-Object { $_.DriverVersion } "
+        "| Select-Object DeviceClass, DeviceName, DriverVersion "
+        "| Sort-Object DeviceClass, DeviceName, DriverVersion) "
+        "} catch { $out.DriversError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$t = Get-Tpm -ErrorAction Stop 2>&1; "
+        "if ($t -is [string] -or $t -is [System.Management.Automation.ErrorRecord]) { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=[string]$t } "
+        "} elseif ($null -ne $t -and $t.PSObject.Properties['TpmReady']) { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$t.TpmPresent; TpmReady=$t.TpmReady; TpmEnabled=$t.TpmEnabled; RawError=$null } "
+        "} else { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=([string]$t) } "
+        "} "
+        "} catch { $out.TpmError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$v = Confirm-SecureBootUEFI; "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } "
+        "} catch [System.PlatformNotSupportedException] { "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
+        "} catch { "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
+        "}; "
+        "$out | ConvertTo-Json -Depth 5 -Compress"
+    )
+    data, err = run_powershell_json(batch_cmd, expect_list=False, timeout=25)
+    if err is not None:
+        return None, err
+    if not isinstance(data, dict):
+        return None, "invalid_batch_payload"
+    return data, None
+
+
+def _collect_storage_reliability(
+    prefetched_disks: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+    prefetched_counters: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    disk_cmd = (
-        "Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, "
-        "HealthStatus, OperationalStatus | ConvertTo-Json -Compress"
-    )
-    disks, disk_err = run_powershell_json(disk_cmd, expect_list=True)
+    if prefetched_disks is not None:
+        disks, disk_err = prefetched_disks
+    else:
+        disk_cmd = (
+            "Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, "
+            "HealthStatus, OperationalStatus | ConvertTo-Json -Compress"
+        )
+        disks, disk_err = run_powershell_json(disk_cmd, expect_list=True)
+
     if disk_err is not None:
         status = _error_status(disk_err)
         errors.append(f"Get-PhysicalDisk failed: {disk_err}")
@@ -83,25 +195,28 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
         )
         return metrics, alerts, errors
 
-    rel_cmd = (
-        "Get-PhysicalDisk | ForEach-Object { "
-        "$d = $_; "
-        "try { "
-        "$c = $_ | Get-StorageReliabilityCounter -ErrorAction Stop; "
-        "if ($c) { [PSCustomObject]@{ "
-        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
-        "Wear=$c.Wear; Temperature=$c.Temperature; "
-        "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
-        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
-        "Error=$null; Category=$null "
-        "} } "
-        "} catch { "
-        "[PSCustomObject]@{ "
-        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
-        "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() "
-        "} } } | ConvertTo-Json -Compress"
-    )
-    counters, rel_err = run_powershell_json(rel_cmd, expect_list=True)
+    if prefetched_counters is not None:
+        counters, rel_err = prefetched_counters
+    else:
+        rel_cmd = (
+            "Get-PhysicalDisk | ForEach-Object { "
+            "$d = $_; "
+            "try { "
+            "$c = $_ | Get-StorageReliabilityCounter -ErrorAction Stop; "
+            "if ($c) { [PSCustomObject]@{ "
+            "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+            "Wear=$c.Wear; Temperature=$c.Temperature; "
+            "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
+            "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
+            "Error=$null; Category=$null "
+            "} } "
+            "} catch { "
+            "[PSCustomObject]@{ "
+            "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+            "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() "
+            "} } } | ConvertTo-Json -Compress"
+        )
+        counters, rel_err = run_powershell_json(rel_cmd, expect_list=True)
     counter_map: dict[str, dict[str, Any]] = {}
     if rel_err is not None:
         errors.append(f"Get-StorageReliabilityCounter failed: {rel_err}")
@@ -266,6 +381,20 @@ def _collect_storage_reliability() -> tuple[list[Metric], list[Alert], list[str]
                     t_reason,
                 )
             )
+            if t_status in (MetricStatus.WARNING, MetricStatus.CRITICAL):
+                alerts.append(
+                    Alert(
+                        alert_id=f"hardware.disk_{slug}_temp_high",
+                        category=AlertCategory.HEALTH,
+                        severity=AlertSeverity.CRITICAL if t_status == MetricStatus.CRITICAL else AlertSeverity.WARNING,
+                        summary=f"Disk {friendly} temperature is {int(disk_temp)} C",
+                        evidence=f"cim:Get-StorageReliabilityCounter DeviceId={slug}: Temperature={int(disk_temp)} C",
+                        confidence="high",
+                        fix_hint="Verify laptop airflow/cooling vents and monitor SSD temperature under load.",
+                        blast_radius=BlastRadius.BACKUP_FIRST,
+                        dedup_key=f"hardware.disk_{slug}_temp_high",
+                    )
+                )
         else:
             metrics.append(
                 Metric(
@@ -356,8 +485,10 @@ def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | N
             return None, None, None, "powercfg /batteryreport produced no XML output"
 
         try:
-            tree = ET.parse(xml_path)
-            root = tree.getroot()
+            xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.IGNORECASE):
+                return None, None, None, "Rejected batteryreport XML containing DOCTYPE/ENTITY declaration"
+            root = ET.fromstring(xml_text)  # noqa: S314 — local powercfg XML with DOCTYPE/ENTITY rejected above
         except (ET.ParseError, OSError) as exc:
             return None, None, None, f"Failed to parse batteryreport XML: {exc}"
 
@@ -392,7 +523,8 @@ def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | N
                 elif child_name == "CycleCount":
                     try:
                         cyc = int(text)
-                        if cyc >= 0:
+                        # CycleCount == 0 on Windows ACPI/EC usually means firmware does not report cycle count
+                        if cyc > 0:
                             cycle_values.append(cyc)
                     except ValueError:
                         pass
@@ -403,7 +535,7 @@ def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | N
         if total_design <= 0 or total_full <= 0:
             return None, None, None, "Battery capacities missing or non-positive in batteryreport XML"
 
-        cycle_count = sum(cycle_values) if cycle_values else None
+        cycle_count = max(cycle_values) if cycle_values else None
         return total_design, total_full, cycle_count, None
     finally:
         try:
@@ -414,7 +546,10 @@ def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | N
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
+def _collect_battery(
+    prefetched_static: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+    prefetched_full: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
@@ -479,16 +614,23 @@ def _collect_battery() -> tuple[list[Metric], list[Alert], list[str]]:
         )
     )
 
-    static_cmd = (
-        "Get-CimInstance -Namespace root\\wmi -ClassName BatteryStaticData -ErrorAction Stop "
-        "| Select-Object InstanceName, DesignedCapacity | ConvertTo-Json -Compress"
-    )
-    full_cmd = (
-        "Get-CimInstance -Namespace root\\wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop "
-        "| Select-Object InstanceName, FullChargedCapacity | ConvertTo-Json -Compress"
-    )
-    static_data, static_err = run_powershell_json(static_cmd, expect_list=True)
-    full_data, full_err = run_powershell_json(full_cmd, expect_list=True)
+    if prefetched_static is not None:
+        static_data, static_err = prefetched_static
+    else:
+        static_cmd = (
+            "Get-CimInstance -Namespace root\\wmi -ClassName BatteryStaticData -ErrorAction Stop "
+            "| Select-Object InstanceName, DesignedCapacity | ConvertTo-Json -Compress"
+        )
+        static_data, static_err = run_powershell_json(static_cmd, expect_list=True)
+
+    if prefetched_full is not None:
+        full_data, full_err = prefetched_full
+    else:
+        full_cmd = (
+            "Get-CimInstance -Namespace root\\wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop "
+            "| Select-Object InstanceName, FullChargedCapacity | ConvertTo-Json -Compress"
+        )
+        full_data, full_err = run_powershell_json(full_cmd, expect_list=True)
 
     def _is_pos_num(val: Any) -> bool:
         return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
@@ -629,15 +771,20 @@ def _collect_efi_free_mb() -> tuple[Metric, str | None]:
 __all_efi_helpers__ = (_get_volume_free_bytes,)
 
 
-def _collect_cpu_throttling() -> tuple[Metric, str | None]:
-    """Zero-driver CPU performance/frequency throttling check via Windows perf counters."""
-    cmd = (
-        "Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation "
-        "-Filter \"Name='_Total'\" -ErrorAction Stop "
-        "| Select-Object Name, PercentProcessorPerformance, PercentofMaximumFrequency "
-        "| ConvertTo-Json -Compress"
-    )
-    data, err = run_powershell_json(cmd, expect_list=False)
+def _collect_cpu_throttling(
+    prefetched: tuple[Any, str | None] | None = None,
+) -> tuple[Metric, str | None]:
+    """Zero-driver CPU performance/frequency throttling check paired with CPU load."""
+    if prefetched is not None:
+        data, err = prefetched
+    else:
+        cmd = (
+            "Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation "
+            "-Filter \"Name='_Total'\" -ErrorAction Stop "
+            "| Select-Object Name, PercentProcessorPerformance, PercentofMaximumFrequency, PercentProcessorTime "
+            "| ConvertTo-Json -Compress"
+        )
+        data, err = run_powershell_json(cmd, expect_list=False)
     if err is not None:
         return (
             Metric(
@@ -668,6 +815,7 @@ def _collect_cpu_throttling() -> tuple[Metric, str | None]:
     max_freq = data.get("PercentofMaximumFrequency")
     if max_freq is None:
         max_freq = data.get("PercentOfMaximumFrequency")
+    cpu_load = data.get("PercentProcessorTime")
 
     if not (isinstance(perf, (int, float)) and not isinstance(perf, bool) and perf >= 0):
         return (
@@ -688,12 +836,20 @@ def _collect_cpu_throttling() -> tuple[Metric, str | None]:
         if isinstance(max_freq, (int, float)) and not isinstance(max_freq, bool)
         else ""
     )
+    has_load = isinstance(cpu_load, (int, float)) and not isinstance(cpu_load, bool)
+    load_val = float(cpu_load) if has_load else None
+    load_note = f", load={int(round(load_val))}%" if load_val is not None else ""
+
     if perf_int < 60:
-        status = MetricStatus.WARNING
-        reason = f"Possible CPU frequency/power throttling observed ({perf_int}%{freq_note})"
+        if load_val is not None and load_val < 50.0:
+            status = MetricStatus.HEALTHY
+            reason = f"Normal idle/low-load frequency scaling ({perf_int}%{freq_note}{load_note})"
+        else:
+            status = MetricStatus.WARNING
+            reason = f"Possible CPU frequency/power throttling under load ({perf_int}%{freq_note}{load_note})"
     else:
         status = MetricStatus.HEALTHY
-        reason = f"Zero-driver CPU performance counter ({perf_int}%{freq_note})"
+        reason = f"Zero-driver CPU performance counter ({perf_int}%{freq_note}{load_note})"
     return (
         Metric(
             "hardware.cpu.performance_percent",
@@ -707,12 +863,17 @@ def _collect_cpu_throttling() -> tuple[Metric, str | None]:
     )
 
 
-def _collect_thermal() -> tuple[Metric, str | None]:
-    cmd = (
-        "Get-CimInstance -Namespace root\\wmi -ClassName MSAcpi_ThermalZoneTemperature "
-        "-ErrorAction Stop | Select-Object InstanceName, CurrentTemperature | ConvertTo-Json -Compress"
-    )
-    data, err = run_powershell_json(cmd, expect_list=True)
+def _collect_thermal(
+    prefetched: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+) -> tuple[Metric, str | None]:
+    if prefetched is not None:
+        data, err = prefetched
+    else:
+        cmd = (
+            "Get-CimInstance -Namespace root\\wmi -ClassName MSAcpi_ThermalZoneTemperature "
+            "-ErrorAction Stop | Select-Object InstanceName, CurrentTemperature | ConvertTo-Json -Compress"
+        )
+        data, err = run_powershell_json(cmd, expect_list=True)
     if err is not None:
         return (
             Metric(
@@ -771,15 +932,21 @@ def _collect_thermal() -> tuple[Metric, str | None]:
     )
 
 
-def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
+def _collect_bios_and_drivers(
+    prefetched_bios: tuple[Any, str | None] | None = None,
+    prefetched_drivers: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+) -> tuple[list[Metric], list[str]]:
     metrics: list[Metric] = []
     errors: list[str] = []
 
-    bios_cmd = (
-        "Get-CimInstance -ClassName Win32_BIOS | Select-Object SMBIOSBIOSVersion, Manufacturer "
-        "| ConvertTo-Json -Compress"
-    )
-    bios_data, bios_err = run_powershell_json(bios_cmd, expect_list=False)
+    if prefetched_bios is not None:
+        bios_data, bios_err = prefetched_bios
+    else:
+        bios_cmd = (
+            "Get-CimInstance -ClassName Win32_BIOS | Select-Object SMBIOSBIOSVersion, Manufacturer "
+            "| ConvertTo-Json -Compress"
+        )
+        bios_data, bios_err = run_powershell_json(bios_cmd, expect_list=False)
     if bios_err is not None:
         errors.append(f"Win32_BIOS query failed: {bios_err}")
         metrics.append(
@@ -806,15 +973,18 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
             )
         )
 
-    drv_cmd = (
-        "Get-CimInstance -ClassName Win32_PnPSignedDriver "
-        "-Filter \"DeviceClass='Display' OR DeviceClass='Net' OR DeviceClass='MEDIA'\" "
-        "| Where-Object { $_.DriverVersion } "
-        "| Select-Object DeviceClass, DeviceName, DriverVersion "
-        "| Sort-Object DeviceClass, DeviceName, DriverVersion "
-        "| ConvertTo-Json -Compress"
-    )
-    drv_data, drv_err = run_powershell_json(drv_cmd, expect_list=True)
+    if prefetched_drivers is not None:
+        drv_data, drv_err = prefetched_drivers
+    else:
+        drv_cmd = (
+            "Get-CimInstance -ClassName Win32_PnPSignedDriver "
+            "-Filter \"DeviceClass='Display' OR DeviceClass='Net' OR DeviceClass='MEDIA'\" "
+            "| Where-Object { $_.DriverVersion } "
+            "| Select-Object DeviceClass, DeviceName, DriverVersion "
+            "| Sort-Object DeviceClass, DeviceName, DriverVersion "
+            "| ConvertTo-Json -Compress"
+        )
+        drv_data, drv_err = run_powershell_json(drv_cmd, expect_list=True)
     if drv_err is not None:
         errors.append(f"Win32_PnPSignedDriver query failed: {drv_err}")
         status = _error_status(drv_err)
@@ -872,7 +1042,40 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
         "qca",
     )
 
-    gpu = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "display"), None)
+    virtual_display_tokens = (
+        "microsoft basic",
+        "indirect display",
+        "iddcx",
+        "citrix",
+        "parsec",
+        "virtual",
+        "mirror",
+        "spacedesk",
+        "luminon",
+    )
+    secondary_audio_tokens = (
+        "high definition audio device",
+        "display audio",
+        "hdmi",
+        "bluetooth",
+        "hands-free",
+        "virtual",
+        "vb-audio",
+        "steam streaming",
+        "oculus",
+        "nvidia virtual",
+        "amd streaming",
+    )
+
+    display_rows = [r for r in rows if str(r.get("DeviceClass", "")).lower() == "display"]
+    gpu = next(
+        (
+            r
+            for r in display_rows
+            if not any(vtok in str(r.get("DeviceName", "")).lower() for vtok in virtual_display_tokens)
+        ),
+        display_rows[0] if display_rows else None,
+    )
     physical_net = [
         r
         for r in rows
@@ -890,7 +1093,15 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
         ),
         None,
     )
-    audio = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "media"), None)
+    media_rows = [r for r in rows if str(r.get("DeviceClass", "")).lower() == "media"]
+    audio = next(
+        (
+            r
+            for r in media_rows
+            if not any(stok in str(r.get("DeviceName", "")).lower() for stok in secondary_audio_tokens)
+        ),
+        media_rows[0] if media_rows else None,
+    )
 
     for key, row in (("gpu", gpu), ("wifi", wifi), ("audio", audio)):
         if row and row.get("DriverVersion"):
@@ -930,12 +1141,33 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
     return metrics, errors
 
 
-def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
+def _collect_tpm_and_secure_boot(
+    prefetched_tpm: tuple[Any, str | None] | None = None,
+    prefetched_sb: tuple[Any, str | None] | None = None,
+) -> tuple[list[Metric], list[str]]:
     metrics: list[Metric] = []
     errors: list[str] = []
 
-    tpm_cmd = "Get-Tpm | Select-Object TpmPresent, TpmReady, TpmEnabled | ConvertTo-Json -Compress"
-    tpm_data, tpm_err = run_powershell_json(tpm_cmd, expect_list=False)
+    if prefetched_tpm is not None:
+        tpm_data, tpm_err = prefetched_tpm
+    else:
+        tpm_cmd = (
+            "$res = $null; "
+            "try { "
+            "$t = Get-Tpm -ErrorAction Stop 2>&1; "
+            "if ($t -is [string] -or $t -is [System.Management.Automation.ErrorRecord]) { "
+            "$res = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=[string]$t } "
+            "} elseif ($null -ne $t -and $t.PSObject.Properties['TpmReady']) { "
+            "$res = [PSCustomObject]@{ TpmPresent=$t.TpmPresent; TpmReady=$t.TpmReady; TpmEnabled=$t.TpmEnabled; RawError=$null } "
+            "} else { "
+            "$res = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=([string]$t) } "
+            "} "
+            "} catch { "
+            "$res = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=\"$($_.CategoryInfo.Category): $($_.Exception.Message)\" } "
+            "}; $res | ConvertTo-Json -Compress"
+        )
+        tpm_data, tpm_err = run_powershell_json(tpm_cmd, expect_list=False)
+
     if tpm_err is not None:
         errors.append(f"Get-Tpm failed: {tpm_err}")
         metrics.append(
@@ -948,9 +1180,33 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
                 f"Unable to query TPM state: {tpm_err}",
             )
         )
+    elif isinstance(tpm_data, str) and tpm_data.strip():
+        raw_msg = tpm_data.strip()
+        metrics.append(
+            Metric(
+                "hardware.tpm.ready",
+                None,
+                "bool",
+                _error_status(raw_msg),
+                "cim:Get-Tpm",
+                f"Unable to query TPM state: {raw_msg}",
+            )
+        )
     elif isinstance(tpm_data, dict):
+        raw_err = str(tpm_data.get("RawError") or "").strip()
         tpm_ready = tpm_data.get("TpmReady")
-        if isinstance(tpm_ready, bool):
+        if raw_err:
+            metrics.append(
+                Metric(
+                    "hardware.tpm.ready",
+                    None,
+                    "bool",
+                    _error_status(raw_err),
+                    "cim:Get-Tpm",
+                    f"Unable to query TPM state: {raw_err}",
+                )
+            )
+        elif isinstance(tpm_ready, bool):
             metrics.append(
                 Metric(
                     "hardware.tpm.ready",
@@ -973,17 +1229,20 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
                 )
             )
 
-    sb_cmd = (
-        "$res = $null; "
-        "try { $v = Confirm-SecureBootUEFI; "
-        "$res = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } } "
-        "catch [System.PlatformNotSupportedException] { "
-        "$res = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } } "
-        "catch { "
-        "$res = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } }; "
-        "$res | ConvertTo-Json -Compress"
-    )
-    sb_data, sb_err = run_powershell_json(sb_cmd, expect_list=False)
+    if prefetched_sb is not None:
+        sb_data, sb_err = prefetched_sb
+    else:
+        sb_cmd = (
+            "$res = $null; "
+            "try { $v = Confirm-SecureBootUEFI; "
+            "$res = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } } "
+            "catch [System.PlatformNotSupportedException] { "
+            "$res = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } } "
+            "catch { "
+            "$res = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } }; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        sb_data, sb_err = run_powershell_json(sb_cmd, expect_list=False)
     if sb_err is not None:
         errors.append(f"Confirm-SecureBootUEFI failed: {sb_err}")
         metrics.append(
@@ -1040,41 +1299,140 @@ def _collect_tpm_and_secure_boot() -> tuple[list[Metric], list[str]]:
     return metrics, errors
 
 
+def _derive_hardware_metric_alerts(metrics: list[Metric]) -> list[Alert]:
+    """Emit structured alerts for warning/critical thermal, TPM, and Secure Boot states."""
+    alerts: list[Alert] = []
+    for m in metrics:
+        if m.name == "hardware.thermal.max_celsius" and m.status in (
+            MetricStatus.WARNING,
+            MetricStatus.CRITICAL,
+        ):
+            sev = AlertSeverity.CRITICAL if m.status == MetricStatus.CRITICAL else AlertSeverity.WARNING
+            alerts.append(
+                Alert(
+                    alert_id="hardware.thermal_high",
+                    category=AlertCategory.HEALTH,
+                    severity=sev,
+                    summary=f"ACPI thermal zone reading elevated ({m.value} C)",
+                    evidence=f"{m.source}: {m.reason or f'max_celsius={m.value}'}",
+                    confidence="high",
+                    fix_hint="Check laptop ventilation, fan acoustics, and background CPU load via `--why-slow`.",
+                    blast_radius=BlastRadius.MANUAL_REVIEW,
+                    dedup_key="hardware.thermal_high",
+                )
+            )
+        elif m.name == "hardware.tpm.ready" and m.value is False:
+            alerts.append(
+                Alert(
+                    alert_id="hardware.tpm_not_ready",
+                    category=AlertCategory.CONFIG,
+                    severity=AlertSeverity.WARNING,
+                    summary="TPM security processor is reported as not ready",
+                    evidence=f"{m.source}: TpmReady=False",
+                    confidence="high",
+                    fix_hint="Review Windows Security -> Device security -> Security processor details (ms-settings:deviceencryption).",
+                    blast_radius=BlastRadius.MANUAL_REVIEW,
+                    dedup_key="hardware.tpm_not_ready",
+                )
+            )
+        elif m.name == "hardware.secure_boot.enabled" and m.value is False:
+            alerts.append(
+                Alert(
+                    alert_id="hardware.secure_boot_disabled",
+                    category=AlertCategory.CONFIG,
+                    severity=AlertSeverity.WARNING,
+                    summary="UEFI Secure Boot is disabled",
+                    evidence=f"{m.source}: Confirm-SecureBootUEFI=False",
+                    confidence="high",
+                    fix_hint="Review UEFI firmware Secure Boot settings if disabled unintentionally.",
+                    blast_radius=BlastRadius.MANUAL_REVIEW,
+                    dedup_key="hardware.secure_boot_disabled",
+                )
+            )
+    return alerts
+
+
 def collect_hardware_smart() -> CheckResult:
-    """Run the read-only hardware_smart collector."""
+    """Run the read-only hardware_smart collector using an isolated batched CIM query."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability()
+    try:
+        has_battery = psutil.sensors_battery() is not None
+    except OSError:
+        has_battery = True
+
+    batch, batch_err = _fetch_hardware_cim_batch(include_battery=has_battery)
+    if isinstance(batch, dict):
+        disk_err = str(batch.get("DiskError") or "").strip() or None
+        rel_err = str(batch.get("ReliabilityError") or "").strip() or None
+        batt_static_err = str(batch.get("BatteryStaticError") or "").strip() or None
+        batt_full_err = str(batch.get("BatteryFullError") or "").strip() or None
+        thermal_err_in = str(batch.get("ThermalError") or "").strip() or None
+        cpu_err_in = str(batch.get("CpuPerfError") or "").strip() or None
+        bios_err_in = str(batch.get("BiosError") or "").strip() or None
+        drv_err_in = str(batch.get("DriversError") or "").strip() or None
+        tpm_err_in = str(batch.get("TpmError") or "").strip() or None
+        sb_err_in = str(batch.get("SecureBootError") or "").strip() or None
+
+        disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
+            prefetched_disks=(_as_dict_list(batch.get("PhysicalDisks")), disk_err),
+            prefetched_counters=(_as_dict_list(batch.get("ReliabilityCounters")), rel_err),
+        )
+        batt_metrics, batt_alerts, batt_errors = _collect_battery(
+            prefetched_static=(_as_dict_list(batch.get("BatteryStatic")), batt_static_err),
+            prefetched_full=(_as_dict_list(batch.get("BatteryFull")), batt_full_err),
+        )
+        thermal_metric, thermal_err = _collect_thermal(
+            prefetched=(_as_dict_list(batch.get("Thermal")), thermal_err_in),
+        )
+        cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling(
+            prefetched=(batch.get("CpuPerf"), cpu_err_in),
+        )
+        bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers(
+            prefetched_bios=(batch.get("Bios"), bios_err_in),
+            prefetched_drivers=(_as_dict_list(batch.get("Drivers")), drv_err_in),
+        )
+        sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
+            prefetched_tpm=(batch.get("Tpm"), tpm_err_in),
+            prefetched_sb=(batch.get("SecureBoot"), sb_err_in),
+        )
+    else:
+        if batch_err:
+            errors.append(f"Batched hardware CIM query failed (falling back): {batch_err}")
+        disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability()
+        batt_metrics, batt_alerts, batt_errors = _collect_battery()
+        thermal_metric, thermal_err = _collect_thermal()
+        cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
+        bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
+        sec_metrics, sec_errors = _collect_tpm_and_secure_boot()
+
     metrics.extend(disk_metrics)
     alerts.extend(disk_alerts)
     errors.extend(disk_errors)
 
-    batt_metrics, batt_alerts, batt_errors = _collect_battery()
     metrics.extend(batt_metrics)
     alerts.extend(batt_alerts)
     errors.extend(batt_errors)
 
-    thermal_metric, thermal_err = _collect_thermal()
     metrics.append(thermal_metric)
     if thermal_err:
         errors.append(thermal_err)
 
-    cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
     metrics.append(cpu_throttle_metric)
     if cpu_throttle_err:
         errors.append(cpu_throttle_err)
 
-    bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
     metrics.extend(bios_drv_metrics)
     errors.extend(bios_drv_errors)
 
-    sec_metrics, sec_errors = _collect_tpm_and_secure_boot()
     metrics.extend(sec_metrics)
     errors.extend(sec_errors)
+
+    alerts.extend(_derive_hardware_metric_alerts(metrics))
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     if errors and not metrics:
