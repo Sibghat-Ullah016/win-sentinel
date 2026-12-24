@@ -650,18 +650,53 @@ def _collect_bios_and_drivers() -> tuple[list[Metric], list[str]]:
             str(r.get("DriverVersion") or "").lower(),
         ),
     )
+    virtual_net_tokens = (
+        "wi-fi direct",
+        "wifi direct",
+        "wan miniport",
+        "virtual",
+        "kernel debug",
+        "bluetooth",
+        "loopback",
+        "hyper-v",
+        "tap-windows",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+    )
+    wireless_tokens = (
+        "wi-fi",
+        "wifi",
+        "wireless",
+        "wlan",
+        "ax2",
+        "be2",
+        "802.11",
+        "mediatek",
+        "rz6",
+        "mt79",
+        "rtl88",
+        "qca",
+    )
+
     gpu = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "display"), None)
+    physical_net = [
+        r
+        for r in rows
+        if str(r.get("DeviceClass", "")).lower() == "net"
+        and not any(
+            vtok in str(r.get("DeviceName", "")).lower()
+            for vtok in virtual_net_tokens
+        )
+    ]
     wifi = next(
         (
             r
-            for r in rows
-            if str(r.get("DeviceClass", "")).lower() == "net"
-            and any(
-                tok in str(r.get("DeviceName", "")).lower()
-                for tok in ("wi-fi", "wifi", "wireless", "wlan", "ax2", "802.11")
-            )
+            for r in physical_net
+            if any(tok in str(r.get("DeviceName", "")).lower() for tok in wireless_tokens)
         ),
-        None,
+        physical_net[0] if physical_net else None,
     )
     audio = next((r for r in rows if str(r.get("DeviceClass", "")).lower() == "media"), None)
 

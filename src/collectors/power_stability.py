@@ -187,25 +187,30 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    error_providers = (
+    target_providers = (
         "'Microsoft-Windows-WHEA-Logger',"
         "'Display','amdwddmg','nvlddmkm','igfx','igfxn','amdkmdag',"
         "'Audiosrv','AudioEndpointBuilder','HDAudBus','IntcAzAudAddService','RTKVHD64'"
     )
+    # Never pass unverified vendor provider names in FilterHashtable (Windows throws if a provider
+    # such as nvlddmkm is absent on an AMD/Intel machine). Filter by System + Level 1..3 first,
+    # then match target ProviderName / Kernel-Power Id 41 in PowerShell Where-Object.
     event_cmd = (
-        "$start = (Get-Date).AddDays(-7); "
-        "$all = @(); "
-        f"$f1 = @{{ LogName='System'; ProviderName=@({error_providers}); Level=@(1,2,3); StartTime=$start }}; "
-        "$f2 = @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$start }; "
-        "foreach ($f in @($f1, $f2)) { "
-        "try { $all += @(Get-WinEvent -FilterHashtable $f -ErrorAction Stop) } "
-        "catch { "
-        "if ($_.FullyQualifiedErrorId -ne 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { throw } "
-        "} }; "
-        "if ($all.Count -eq 0) { '[]' } else { "
-        "$all | Sort-Object TimeCreated -Descending | ForEach-Object { "
+        "$since = (Get-Date).AddDays(-7); "
+        f"$targets = @({target_providers}); "
+        "$filter = @{ LogName='System'; Level=@(1,2,3); StartTime=$since }; "
+        "try { "
+        "$matched = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Where-Object { "
+        "($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 41) "
+        "-or ($targets -contains $_.ProviderName) "
+        "}); "
+        "if ($matched.Count -eq 0) { '[]' } else { "
+        "$matched | Sort-Object TimeCreated -Descending | ForEach-Object { "
         "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; Level=$_.Level; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o') } "
-        "} | ConvertTo-Json -Compress }"
+        "} | ConvertTo-Json -Compress } "
+        "} catch { "
+        "if ($_.FullyQualifiedErrorId -eq 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') { '[]' } "
+        "else { throw } }"
     )
     events, err = run_powershell_json(event_cmd, expect_list=True)
     if err is not None:
