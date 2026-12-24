@@ -212,11 +212,15 @@ def _utc_filename_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def _load_history_payloads(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+def _load_history_payloads(
+    data_dir: Path,
+    *,
+    read_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
     payloads: list[dict[str, Any]] = []
     recoveries: list[str] = []
     for path in list_history_snapshots(data_dir=data_dir):
-        data, recovery = read_json_safe(path, default=None)
+        data, recovery = read_json_safe(path, default=None, read_only=read_only)
         if recovery:
             recoveries.append(recovery)
         elif isinstance(data, dict):
@@ -348,7 +352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.bundle:
-        prior_history, _recoveries = _load_history_payloads(data_dir=data_dir)
+        prior_history, _recoveries = _load_history_payloads(data_dir=data_dir, read_only=True)
         if prior_history:
             snapshot = prior_history[-1]
             history_for_trends = prior_history[:-1]
@@ -359,7 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             history_for_trends = []
             source_note = "Collected fresh read-only snapshot for bundle export."
 
-        baseline, _baseline_rec = load_baseline(data_dir=data_dir)
+        baseline, _baseline_rec = load_baseline(data_dir=data_dir, read_only=True)
         analysis = analyze_snapshot(
             snapshot,
             baseline=baseline,

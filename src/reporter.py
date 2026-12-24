@@ -23,8 +23,16 @@ BUNDLE_ALLOWLIST: tuple[str, ...] = (
     "report.html",
 )
 
+_WIN_USER_PATH_DIR_RE = re.compile(
+    r'([A-Za-z]:[\\/]Users[\\/])([^\\/:"*?<>|\r\n,;]+)(?=[\\/])',
+    re.IGNORECASE,
+)
 _WIN_USER_PATH_RE = re.compile(
     r'([A-Za-z]:[\\/]Users[\\/])([^\\/:"*?<>|\s,;]+)',
+    re.IGNORECASE,
+)
+_POSIX_USER_PATH_DIR_RE = re.compile(
+    r'(/Users/)([^/:"*?<>|\r\n,;]+)(?=/)',
     re.IGNORECASE,
 )
 _POSIX_USER_PATH_RE = re.compile(
@@ -35,19 +43,22 @@ _MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
 _IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
 )
-# Matches IPv6 addresses containing '::' or 4+ colon-separated hex groups (never ISO timestamps like 12:00:00Z)
+# Matches IPv6 addresses including ::1, ::ffff:x.x.x.x, trailing :: (e.g. 2001:db8::), and %zone ids
+# without matching ISO timestamps (HH:MM:SS) or PowerShell [Type]::Member syntax.
 _IPV6_RE = re.compile(
-    r"\b(?:"
-    r"(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}"
-    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{1,4}){0,5}"
-    r"|::(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}"
-    r")\b"
+    r"(?<![0-9A-Fa-f:\]])(?:"
+    r"(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?"
+    r"|(?<![A-Za-z0-9_\]])(?:::)(?:ffff:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})"
+    r")(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Fa-f:])"
 )
 _SERIAL_KV_RE = re.compile(
-    r"(?i)(serial(?:\s*number|number|\s*no\.?|\s*#)?\s*[:=]\s*)([A-Za-z0-9_-]{6,})"
+    r'(?i)(serial(?:\s*number|number|\s*no\.?|\s*#)?\s*[:=]\s*)'
+    r'(?:"[^"\r\n]{4,}"|\'[^\'\r\n]{4,}\'|[A-Za-z0-9_.-]{6,})'
 )
 _CLI_SECRET_RE = re.compile(
-    r'(?i)((?:--|-|/)(?:token|password|passwd|pwd|secret|apikey|api-key|auth|key)(?:\s*=\s*|\s+))'
+    r'(?i)((?:(?:--|-|/)[A-Za-z0-9_-]*?(?:token|password|passwd|pwd|secret|api[_-]?key|auth|key)(?:\s*=\s*|\s+))'
+    r'|(?:(?<![A-Za-z0-9_-])[A-Za-z0-9_]*?(?:token|password|passwd|pwd|secret|api[_-]?key)\s*=\s*))'
     r'("[^"]*"|\'[^\']*\'|[^\s,;]+)'
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
@@ -57,29 +68,71 @@ def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _esc_md_cell(value: Any) -> str:
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
 def _resolve_identity(
     username: str | None = None,
     computer_name: str | None = None,
-) -> tuple[str, str]:
-    user = username if username is not None else os.environ.get("USERNAME", "")
-    host = (
-        computer_name
-        if computer_name is not None
-        else (os.environ.get("COMPUTERNAME") or socket.gethostname() or "")
-    )
-    return user.strip(), host.strip()
+) -> tuple[list[str], list[str]]:
+    users: list[str] = []
+    hosts: list[str] = []
+
+    if username is not None:
+        if username.strip():
+            users.append(username.strip())
+    else:
+        env_user = os.environ.get("USERNAME", "").strip()
+        if env_user:
+            users.append(env_user)
+        user_profile = os.environ.get("USERPROFILE", "").strip()
+        if user_profile:
+            profile_name = Path(user_profile).name.strip()
+            if profile_name and profile_name.lower() not in {u.lower() for u in users}:
+                users.append(profile_name)
+
+    if computer_name is not None:
+        if computer_name.strip():
+            hosts.append(computer_name.strip())
+    else:
+        for raw_host in (
+            os.environ.get("COMPUTERNAME", ""),
+            socket.gethostname(),
+            socket.getfqdn(),
+            os.environ.get("USERDOMAIN", ""),
+            os.environ.get("USERDNSDOMAIN", ""),
+        ):
+            cleaned = (raw_host or "").strip()
+            if cleaned and cleaned.lower() not in {"localhost", "workgroup"}:
+                if cleaned.lower() not in {h.lower() for h in hosts}:
+                    hosts.append(cleaned)
+
+    users.sort(key=len, reverse=True)
+    hosts.sort(key=len, reverse=True)
+    return users, hosts
 
 
 def _replace_literal_token(text: str, token: str, placeholder: str) -> str:
-    if len(token) < 3:
+    cleaned = token.strip()
+    if len(cleaned) < 2:
         return text
-    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    if len(cleaned) == 2:
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(cleaned)}(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+    else:
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(cleaned)}(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
     return pattern.sub(placeholder, text)
 
 
 def _redact_ipv6_match(match: re.Match[str]) -> str:
     val = match.group(0)
-    # Guard against HH:MM:SS time patterns (only 2 colons and all digits)
+    # Guard against HH:MM:SS time patterns (only 2 colons and no ::)
     if "::" not in val and val.count(":") < 3:
         return val
     return "<REDACTED_IP>"
@@ -94,17 +147,23 @@ def redact_text(
     redact_ipv4: bool = True,
 ) -> str:
     """Redact user profile paths, usernames, hostnames, IPs, MACs, serials, and secret CLI args."""
-    user, host = _resolve_identity(username=username, computer_name=computer_name)
-    out = _WIN_USER_PATH_RE.sub(r"\1<USER>", text)
-    out = _POSIX_USER_PATH_RE.sub(r"\1<USER>", out)
+    users, hosts = _resolve_identity(username=username, computer_name=computer_name)
+    out = text
 
-    if user:
+    # Run literal token replacement (longest first) BEFORE path regexes so spaced names
+    # like "C:\Users\John Doe\Downloads" do not lose their first word and leak surnames.
+    extra_sorted = sorted((t.strip() for t in extra_tokens if t and t.strip()), key=len, reverse=True)
+    for tok in extra_sorted:
+        out = _replace_literal_token(out, tok, "<REDACTED>")
+    for user in users:
         out = _replace_literal_token(out, user, "<USER>")
-    if host:
+    for host in hosts:
         out = _replace_literal_token(out, host, "<HOST>")
-    for tok in extra_tokens:
-        if tok:
-            out = _replace_literal_token(out, tok, "<REDACTED>")
+
+    out = _WIN_USER_PATH_DIR_RE.sub(r"\1<USER>", out)
+    out = _WIN_USER_PATH_RE.sub(r"\1<USER>", out)
+    out = _POSIX_USER_PATH_DIR_RE.sub(r"\1<USER>", out)
+    out = _POSIX_USER_PATH_RE.sub(r"\1<USER>", out)
 
     out = _MAC_RE.sub("<REDACTED_MAC>", out)
     out = _IPV6_RE.sub(_redact_ipv6_match, out)
@@ -124,8 +183,6 @@ def redact_payload(
     extra_tokens: Sequence[str] = (),
 ) -> Any:
     """Return a deep redacted copy of a JSON-like payload without mutating the input."""
-    user, host = _resolve_identity(username=username, computer_name=computer_name)
-
     def _walk(node: Any, *, key_hint: str = "", preserve_version_ip: bool = False) -> Any:
         if isinstance(node, str):
             lowered_key = key_hint.lower()
@@ -135,8 +192,8 @@ def redact_payload(
                 return "<REDACTED_SECRET>"
             return redact_text(
                 node,
-                username=user,
-                computer_name=host,
+                username=username,
+                computer_name=computer_name,
                 extra_tokens=extra_tokens,
                 redact_ipv4=not preserve_version_ip,
             )
@@ -147,12 +204,16 @@ def redact_payload(
                 str(node.get("unit") or "").lower() == "version"
                 or str(node.get("name") or "").lower().endswith(".version")
             )
+            is_version_drift = str(node.get("metric") or "").lower().endswith(".version")
             result: dict[str, Any] = {}
             for k, v in node.items():
+                preserve = (is_version_metric and k == "value") or (
+                    is_version_drift and k in ("baseline_value", "current_value", "summary")
+                )
                 result[k] = _walk(
                     v,
                     key_hint=str(k),
-                    preserve_version_ip=(is_version_metric and k == "value"),
+                    preserve_version_ip=preserve,
                 )
             return result
         return node
@@ -307,10 +368,13 @@ def render_markdown_report(
             ]
         )
         for metric in collector["metrics"]:
-            val_str = _format_metric_value(metric["value"], metric["unit"])
-            reason = " ".join(str(metric["reason"]).split()).replace("|", "\\|")
+            val_str = _esc_md_cell(_format_metric_value(metric["value"], metric["unit"]))
+            reason = _esc_md_cell(metric["reason"])
+            name_cell = _esc_md_cell(metric["name"])
+            status_cell = _esc_md_cell(metric["status"])
+            source_cell = _esc_md_cell(metric["source"])
             lines.append(
-                f"| `{metric['name']}` | {val_str} | `{metric['status']}` | `{metric['source']}` | {reason} |"
+                f"| `{name_cell}` | {val_str} | `{status_cell}` | `{source_cell}` | {reason} |"
             )
 
         if analysis_dict is None:
@@ -700,7 +764,10 @@ def export_redacted_bundle(
         "report.md": md_bytes,
         "report.html": html_bytes,
     }
-    assert tuple(entries.keys()) == BUNDLE_ALLOWLIST
+    if tuple(entries.keys()) != BUNDLE_ALLOWLIST:
+        raise ValueError(
+            f"Bundle entries {tuple(entries.keys())} do not match allowlist {BUNDLE_ALLOWLIST}"
+        )
 
     total_uncompressed = sum(len(blob) for blob in entries.values())
     if total_uncompressed > max_bundle_bytes:

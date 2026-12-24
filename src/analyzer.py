@@ -420,23 +420,38 @@ def _compute_trends(
     compatible_history = [
         h for h in history if isinstance(h, dict) and h.get("schema_version") == current_ver
     ]
-    window = compatible_history[-(MAX_HISTORY_RUNS - 1) :] + [snapshot]
+    prior_limit = max(0, MAX_HISTORY_RUNS - 1)
+    window = (compatible_history[-prior_limit:] if prior_limit > 0 else []) + [snapshot]
     if len(window) < 2:
         return []
 
-    earliest = _index_metrics(window[0])
-    current = _index_metrics(window[-1])
-    n_snaps = len(window)
+    indexed_window = [_index_metrics(snap) for snap in window]
     trends: list[TrendObservation] = []
 
+    def _earliest_and_latest(metric_name: str) -> tuple[float, float, int] | None:
+        points = [
+            val
+            for snap_metrics in indexed_window
+            if (val := _as_number(snap_metrics.get(metric_name))) is not None
+        ]
+        if len(points) < 2:
+            return None
+        return points[0], points[-1], len(points)
+
     # 1. Fixed volume free GB shifts (>= 1.0 GB delta)
-    for name in sorted(current):
-        if not (name.startswith("storage.volume.") and name.endswith(".free_gb")):
+    all_volume_names = sorted(
+        {
+            name
+            for snap_metrics in indexed_window
+            for name in snap_metrics
+            if name.startswith("storage.volume.") and name.endswith(".free_gb")
+        }
+    )
+    for name in all_volume_names:
+        span = _earliest_and_latest(name)
+        if span is None:
             continue
-        start_val = _as_number(earliest.get(name))
-        end_val = _as_number(current.get(name))
-        if start_val is None or end_val is None:
-            continue
+        start_val, end_val, n_snaps = span
         delta = round(end_val - start_val, 2)
         if abs(delta) >= 1.0:
             drive = name.split(".")[2].upper()
@@ -456,9 +471,9 @@ def _compute_trends(
             )
 
     # 2. Physical RAM utilization shifts (>= 5.0% delta)
-    ram_start = _as_number(earliest.get("memory.ram.used_percent"))
-    ram_end = _as_number(current.get("memory.ram.used_percent"))
-    if ram_start is not None and ram_end is not None:
+    ram_span = _earliest_and_latest("memory.ram.used_percent")
+    if ram_span is not None:
+        ram_start, ram_end, n_snaps = ram_span
         ram_delta = round(ram_end - ram_start, 1)
         if abs(ram_delta) >= 5.0:
             direction = "increased" if ram_delta > 0 else "decreased"
@@ -477,9 +492,9 @@ def _compute_trends(
             )
 
     # 3. Battery health % shifts (>= 1.0% delta)
-    batt_start = _as_number(earliest.get("hardware.battery.health_percent"))
-    batt_end = _as_number(current.get("hardware.battery.health_percent"))
-    if batt_start is not None and batt_end is not None:
+    batt_span = _earliest_and_latest("hardware.battery.health_percent")
+    if batt_span is not None:
+        batt_start, batt_end, n_snaps = batt_span
         batt_delta = round(batt_end - batt_start, 1)
         if abs(batt_delta) >= 1.0:
             direction = "increased" if batt_delta > 0 else "decreased"
@@ -497,36 +512,50 @@ def _compute_trends(
                 )
             )
 
-    # 4. Aggregate startup entries across shared available sources only
-    shared_startup_start = 0
-    shared_startup_end = 0
-    shared_sources = 0
-    for name in _STARTUP_COUNT_METRICS:
-        s_val = _as_number(earliest.get(name))
-        e_val = _as_number(current.get(name))
-        if s_val is not None and e_val is not None:
-            shared_startup_start += int(s_val)
-            shared_startup_end += int(e_val)
-            shared_sources += 1
+    # 4. Aggregate startup entries across shared available sources (earliest to latest available pair)
+    latest_metrics = indexed_window[-1]
+    earliest_startup_idx: int | None = None
+    for idx, candidate_metrics in enumerate(indexed_window[:-1]):
+        if any(
+            _as_number(candidate_metrics.get(name)) is not None
+            and _as_number(latest_metrics.get(name)) is not None
+            for name in _STARTUP_COUNT_METRICS
+        ):
+            earliest_startup_idx = idx
+            break
 
-    if shared_sources > 0:
-        startup_delta = float(shared_startup_end - shared_startup_start)
-        if abs(startup_delta) >= 1.0:
-            direction = "increased" if startup_delta > 0 else "decreased"
-            trends.append(
-                TrendObservation(
-                    metric="startup.total_count",
-                    direction=direction,
-                    delta=startup_delta,
-                    unit="count",
-                    snapshots_compared=n_snaps,
-                    summary=(
-                        f"Startup entries {direction} by {int(abs(startup_delta))} "
-                        f"({shared_startup_start} -> {shared_startup_end}; "
-                        f"observed change across last {n_snaps} snapshots)"
-                    ),
+    if earliest_startup_idx is not None:
+        earliest_metrics = indexed_window[earliest_startup_idx]
+        shared_startup_start = 0
+        shared_startup_end = 0
+        shared_sources = 0
+        for name in _STARTUP_COUNT_METRICS:
+            s_val = _as_number(earliest_metrics.get(name))
+            e_val = _as_number(latest_metrics.get(name))
+            if s_val is not None and e_val is not None:
+                shared_startup_start += int(s_val)
+                shared_startup_end += int(e_val)
+                shared_sources += 1
+
+        if shared_sources > 0:
+            startup_delta = float(shared_startup_end - shared_startup_start)
+            n_snaps = len(indexed_window) - earliest_startup_idx
+            if abs(startup_delta) >= 1.0:
+                direction = "increased" if startup_delta > 0 else "decreased"
+                trends.append(
+                    TrendObservation(
+                        metric="startup.total_count",
+                        direction=direction,
+                        delta=startup_delta,
+                        unit="count",
+                        snapshots_compared=n_snaps,
+                        summary=(
+                            f"Startup entries {direction} by {int(abs(startup_delta))} "
+                            f"({shared_startup_start} -> {shared_startup_end}; "
+                            f"observed change across last {n_snaps} snapshots)"
+                        ),
+                    )
                 )
-            )
 
     return trends
 
@@ -563,8 +592,16 @@ def _apply_alert_cooldown(
                 deduped[key] = enriched
 
     now_iso = now_utc.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    prior_alerts = dict((state or {}).get("alerts", {}))
-    updated_alerts: dict[str, Any] = {k: dict(v) for k, v in prior_alerts.items() if isinstance(v, dict)}
+    safe_state = state if isinstance(state, dict) else {}
+    state_schema_ok = safe_state.get("schema_version") in (None, SCHEMA_VERSION)
+    raw_prior_alerts = safe_state.get("alerts") if state_schema_ok else {}
+    prior_alerts: dict[str, dict[str, Any]] = (
+        {k: dict(v) for k, v in raw_prior_alerts.items() if isinstance(v, dict)}
+        if isinstance(raw_prior_alerts, dict)
+        else {}
+    )
+    # Only retain currently active/observed alerts (resolved alerts are pruned)
+    updated_alerts: dict[str, Any] = {}
 
     active_alerts: list[dict[str, Any]] = []
     suppressed_alerts: list[dict[str, Any]] = []
@@ -573,7 +610,7 @@ def _apply_alert_cooldown(
     for key, alert in deduped.items():
         curr_sev = str(alert.get("severity") or "info").lower()
         curr_rank = SEVERITY_RANK.get(curr_sev, 0)
-        prev_record = updated_alerts.get(key)
+        prev_record = prior_alerts.get(key)
 
         if isinstance(prev_record, dict):
             last_surfaced_dt = _parse_iso_utc(prev_record.get("last_surfaced_at"))
@@ -581,7 +618,8 @@ def _apply_alert_cooldown(
             last_rank = SEVERITY_RANK.get(last_sev, 0)
 
             within_cooldown = (
-                last_surfaced_dt is not None and (now_utc - last_surfaced_dt) < cooldown_window
+                last_surfaced_dt is not None
+                and timedelta(0) <= (now_utc - last_surfaced_dt) < cooldown_window
             )
             escalated = curr_rank > last_rank
 
@@ -596,7 +634,8 @@ def _apply_alert_cooldown(
                 updated_alerts[key] = {
                     "last_seen_at": now_iso,
                     "last_surfaced_at": prev_record.get("last_surfaced_at"),
-                    "last_severity": last_sev,
+                    # Update last_severity on de-escalation so future re-escalation surfaces
+                    "last_severity": curr_sev,
                 }
                 continue
 
@@ -611,7 +650,7 @@ def _apply_alert_cooldown(
             "last_severity": curr_sev,
         }
 
-    new_state = dict(state or {})
+    new_state = dict(safe_state) if state_schema_ok else {}
     new_state["schema_version"] = SCHEMA_VERSION
     new_state["alerts"] = updated_alerts
     return active_alerts, suppressed_alerts, new_state

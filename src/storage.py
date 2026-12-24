@@ -40,33 +40,58 @@ def atomic_write_json(path: Path, payload: Any) -> Path:
                 pass
 
 
-def _quarantine_corrupt_file(path: Path) -> Path:
+def _quarantine_corrupt_file(path: Path) -> tuple[Path | None, str | None]:
     backup_path = path.with_name(f"{path.name}.corrupt.bak")
-    os.replace(path, backup_path)
-    return backup_path
+    try:
+        os.replace(path, backup_path)
+        return backup_path, None
+    except OSError as exc:
+        return None, str(exc)
 
 
-def read_json_safe(path: Path, default: Any = None) -> tuple[Any, str | None]:
-    """Read a JSON file, moving unreadable/corrupt JSON to *.corrupt.bak with safe fallback."""
+def read_json_safe(
+    path: Path,
+    default: Any = None,
+    *,
+    read_only: bool = False,
+) -> tuple[Any, str | None]:
+    """Read a JSON file, moving corrupt JSON to *.corrupt.bak unless read_only=True.
+
+    Transient OSErrors (such as file locks or permission errors) never quarantine the file.
+    """
     if not path.exists():
         return default, None
 
     try:
         raw_text = path.read_text(encoding="utf-8")
         return json.loads(raw_text), None
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-        backup_path = _quarantine_corrupt_file(path)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        if read_only:
+            return default, f"corrupt_json_skipped_readonly:{path.name}"
+        backup_path, move_err = _quarantine_corrupt_file(path)
+        if backup_path is None:
+            return default, f"corrupt_json_quarantine_failed:{path.name}:{move_err}"
         return default, f"corrupt_json_recovered:{backup_path.name}"
+    except OSError as exc:
+        return default, f"read_error:{path.name}:{exc}"
 
 
-def load_baseline(data_dir: Path = DEFAULT_DATA_DIR) -> tuple[dict[str, Any] | None, str | None]:
+def load_baseline(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    *,
+    read_only: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Load data/baseline.json if present; recover safely if corrupt."""
     baseline_path = data_dir / "baseline.json"
-    data, recovery = read_json_safe(baseline_path, default=None)
+    data, recovery = read_json_safe(baseline_path, default=None, read_only=read_only)
     if recovery is not None or data is None:
         return None, recovery
     if not isinstance(data, dict):
-        backup_path = _quarantine_corrupt_file(baseline_path)
+        if read_only:
+            return None, f"corrupt_json_skipped_readonly:{baseline_path.name}"
+        backup_path, move_err = _quarantine_corrupt_file(baseline_path)
+        if backup_path is None:
+            return None, f"corrupt_json_quarantine_failed:{baseline_path.name}:{move_err}"
         return None, f"corrupt_json_recovered:{backup_path.name}"
     return data, None
 
@@ -91,17 +116,28 @@ def save_baseline(
     return baseline_path, prev_path
 
 
-def load_state(data_dir: Path = DEFAULT_DATA_DIR) -> tuple[dict[str, Any], str | None]:
+def load_state(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    *,
+    read_only: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     """Load data/state.json with automatic corrupt-file recovery."""
     default_state: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "alerts": {}}
     state_path = data_dir / "state.json"
-    data, recovery = read_json_safe(state_path, default=default_state)
+    data, recovery = read_json_safe(state_path, default=default_state, read_only=read_only)
     if recovery is not None:
         return default_state, recovery
-    if not isinstance(data, dict):
-        backup_path = _quarantine_corrupt_file(state_path)
+    if not isinstance(data, dict) or (
+        "alerts" in data and not isinstance(data.get("alerts"), dict)
+    ):
+        if read_only:
+            return default_state, f"corrupt_json_skipped_readonly:{state_path.name}"
+        backup_path, move_err = _quarantine_corrupt_file(state_path)
+        if backup_path is None:
+            return default_state, f"corrupt_json_quarantine_failed:{state_path.name}:{move_err}"
         return default_state, f"corrupt_json_recovered:{backup_path.name}"
     data.setdefault("schema_version", SCHEMA_VERSION)
+    data.setdefault("alerts", {})
     return data, None
 
 

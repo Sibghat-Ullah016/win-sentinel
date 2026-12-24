@@ -13,7 +13,7 @@ from typing import Any
 
 import psutil
 
-from src.collector_runner import run_powershell_json
+from src.collector_runner import is_access_denied_error, run_powershell_json
 from src.config import (
     CRITICAL_FREE_GB,
     CRITICAL_FREE_PERCENT,
@@ -67,16 +67,30 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
 
 
-def _is_reparse_or_link(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or _is_reparse_stat(st):
-            return True
-        if hasattr(path, "is_junction") and path.is_junction():
-            return True
+def _is_symlink_or_junction_stat(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if not _is_reparse_stat(st):
         return False
-    except OSError:
-        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if tag:
+        return tag in (symlink_tag, mount_tag)
+    return True
+
+
+def _has_reparse_ancestor(root: Path) -> bool:
+    for parent in root.parents:
+        if parent.parent == parent:
+            continue
+        try:
+            st = os.lstat(parent)
+            if _is_symlink_or_junction_stat(st):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def scan_directory_bounded(
@@ -87,12 +101,26 @@ def scan_directory_bounded(
 ) -> ScanStats:
     """Safely measure a directory tree without following symlinks, junctions, or reparse points."""
     stats = ScanStats()
-    if not root.exists():
+    if _has_reparse_ancestor(root):
+        stats.skipped_reparse += 1
+        return stats
+
+    try:
+        root_st = os.lstat(root)
+    except FileNotFoundError:
+        return stats
+    except (PermissionError, OSError):
+        stats.exists = True
+        stats.skipped_access_denied += 1
         return stats
 
     stats.exists = True
-    if _is_reparse_or_link(root):
+    if stat.S_ISLNK(root_st.st_mode) or _is_reparse_stat(root_st) or (
+        hasattr(root, "is_junction") and root.is_junction()
+    ):
         stats.skipped_reparse += 1
+        return stats
+    if not stat.S_ISDIR(root_st.st_mode):
         return stats
 
     normalized_exts = tuple(ext.lower() for ext in match_extensions)
@@ -144,9 +172,11 @@ def _evaluate_volume_thresholds(
     free_pct: float,
     min_free_gb: float = MIN_FREE_GB,
     min_free_percent: float = MIN_FREE_PERCENT,
+    total_gb: float | None = None,
 ) -> tuple[MetricStatus, str]:
+    is_tiny_partition = total_gb is not None and total_gb < CRITICAL_FREE_GB
     triggered_rules: list[str] = []
-    if free_gb < min_free_gb:
+    if not is_tiny_partition and free_gb < min_free_gb:
         triggered_rules.append(f"absolute threshold (< {min_free_gb:.1f} GB)")
     if free_pct < min_free_percent:
         triggered_rules.append(f"percentage threshold (< {min_free_percent:.1f}%)")
@@ -154,7 +184,7 @@ def _evaluate_volume_thresholds(
     if not triggered_rules:
         return MetricStatus.HEALTHY, ""
 
-    is_critical = free_gb < CRITICAL_FREE_GB or free_pct < CRITICAL_FREE_PERCENT
+    is_critical = (not is_tiny_partition and free_gb < CRITICAL_FREE_GB) or free_pct < CRITICAL_FREE_PERCENT
     status = MetricStatus.CRITICAL if is_critical else MetricStatus.WARNING
     rule_summary = " and ".join(triggered_rules)
     reason = (
@@ -215,7 +245,11 @@ def _collect_volumes() -> tuple[list[Metric], list[Alert], list[str]]:
         total_gb = round(usage.total / _BYTES_PER_GB, 2)
         free_gb = round(usage.free / _BYTES_PER_GB, 2)
         free_pct = round((usage.free / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
-        vol_status, reason = _evaluate_volume_thresholds(free_gb=free_gb, free_pct=free_pct)
+        vol_status, reason = _evaluate_volume_thresholds(
+            free_gb=free_gb,
+            free_pct=free_pct,
+            total_gb=total_gb,
+        )
 
         metrics.extend(
             [
@@ -407,18 +441,6 @@ def _select_system_disk(disks: list[dict[str, Any]]) -> dict[str, Any] | None:
     return disks[0] if disks else None
 
 
-def _is_access_denied(error: str | None) -> bool:
-    if not error:
-        return False
-    lowered = error.lower()
-    return (
-        "access is denied" in lowered
-        or "permissiondenied" in lowered
-        or "access denied" in lowered
-        or "access to a cim resource was not available" in lowered
-    )
-
-
 def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
     metrics: list[Metric] = []
     errors: list[str] = []
@@ -431,7 +453,7 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
     if disk_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
-            if _is_access_denied(disk_err)
+            if is_access_denied_error(disk_err)
             else MetricStatus.UNAVAILABLE
         )
         errors.append(f"Get-Disk failed: {disk_err}")
@@ -538,7 +560,7 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[str]]:
     if efi_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
-            if _is_access_denied(efi_err)
+            if is_access_denied_error(efi_err)
             else MetricStatus.UNAVAILABLE
         )
         errors.append(f"Get-Partition (EFI) failed: {efi_err}")

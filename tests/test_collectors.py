@@ -250,6 +250,118 @@ class TestHardwareSmartCollector:
         sb_cmd = mock_ps.call_args_list[1].args[0]
         assert "} | ConvertTo-Json" not in sb_cmd
 
+    def test_reliability_counter_per_disk_permission_denied_is_preserved(self) -> None:
+        per_disk_err = [
+            {
+                "DeviceId": "0",
+                "FriendlyName": "NVMe KBG50ZNS256G",
+                "Error": "Access to a CIM resource was not available to the client.",
+                "Category": "PermissionDenied",
+            }
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (HW_FIXTURES["physical_disks_healthy"], None),
+                (per_disk_err, None),
+            ],
+        ) as mock_ps:
+            metrics, _alerts, errors = hardware_smart._collect_storage_reliability()
+
+        wear = next(m for m in metrics if m.name == "hardware.disk.0.wear_percent")
+        assert wear.status == MetricStatus.PERMISSION_DENIED
+        assert wear.value is None
+        assert len(errors) >= 1
+        rel_cmd = mock_ps.call_args_list[1].args[0]
+        assert "-ErrorAction SilentlyContinue" not in rel_cmd
+
+    def test_battery_oserror_reports_error_and_dual_battery_joins_by_instance_name(self) -> None:
+        with patch(
+            "src.collectors.hardware_smart.psutil.sensors_battery",
+            side_effect=OSError("battery API failure"),
+        ):
+            err_metrics, _alerts, errors = hardware_smart._collect_battery()
+
+        charge = next(m for m in err_metrics if m.name == "hardware.battery.current_charge_percent")
+        health = next(m for m in err_metrics if m.name == "hardware.battery.health_percent")
+        assert charge.status in (MetricStatus.ERROR, MetricStatus.UNAVAILABLE)
+        assert health.status in (MetricStatus.ERROR, MetricStatus.UNAVAILABLE)
+        assert len(errors) == 1
+
+        # Reversed order between BatteryStaticData and BatteryFullChargedCapacity must join by InstanceName
+        static_dual = [
+            {"InstanceName": "ACPI\\PNP0C0A\\1_0", "DesignedCapacity": 24000},
+            {"InstanceName": "ACPI\\PNP0C0A\\2_0", "DesignedCapacity": 48000},
+        ]
+        full_dual_reversed = [
+            {"InstanceName": "ACPI\\PNP0C0A\\2_0", "FullChargedCapacity": 43200},
+            {"InstanceName": "ACPI\\PNP0C0A\\1_0", "FullChargedCapacity": 21600},
+        ]
+        with (
+            patch(
+                "src.collectors.hardware_smart.psutil.sensors_battery",
+                return_value=FakeBattery(percent=80.0, secsleft=3600, power_plugged=True),
+            ),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                side_effect=[(static_dual, None), (full_dual_reversed, None)],
+            ),
+        ):
+            dual_metrics, _alerts, _errors = hardware_smart._collect_battery()
+
+        dual_health = next(m for m in dual_metrics if m.name == "hardware.battery.health_percent")
+        # Both batteries are at 90% -> combined 64800 / 72000 = 90.0% (unjoined index 0 would give 43200/24000=180% -> unavailable!)
+        assert dual_health.value == 90.0
+        assert dual_health.status == MetricStatus.HEALTHY
+
+    def test_drivers_query_uses_wql_filter_and_deterministic_ordering(self) -> None:
+        drivers_order_a = [
+            {"DeviceClass": "Display", "DeviceName": "NVIDIA GeForce RTX", "DriverVersion": "32.0.1.1"},
+            {"DeviceClass": "Display", "DeviceName": "Intel Iris Xe Graphics", "DriverVersion": "31.0.101.5333"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Realtek Audio", "DriverVersion": "6.0.9605.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Intel Display Audio", "DriverVersion": "10.27.0.12"},
+        ]
+        drivers_order_b = list(reversed(drivers_order_a))
+
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[
+                (HW_FIXTURES["bios_valid"], None),
+                (drivers_order_a, None),
+                (HW_FIXTURES["bios_valid"], None),
+                (drivers_order_b, None),
+            ],
+        ) as mock_ps:
+            m_a, _ = hardware_smart._collect_bios_and_drivers()
+            m_b, _ = hardware_smart._collect_bios_and_drivers()
+
+        drv_cmd = mock_ps.call_args_list[1].args[0]
+        assert "-Filter" in drv_cmd
+        gpu_a = next(m for m in m_a if m.name == "hardware.driver.gpu.version")
+        gpu_b = next(m for m in m_b if m.name == "hardware.driver.gpu.version")
+        aud_a = next(m for m in m_a if m.name == "hardware.driver.audio.version")
+        aud_b = next(m for m in m_b if m.name == "hardware.driver.audio.version")
+        assert gpu_a.value == gpu_b.value
+        assert aud_a.value == aud_b.value
+
+    def test_secure_boot_localized_error_with_exception_type_maps_permission_denied(self) -> None:
+        localized_sb = {
+            "Supported": None,
+            "Enabled": None,
+            "Error": "Zugriff verweigert.",
+            "ExceptionType": "System.UnauthorizedAccessException",
+        }
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["tpm_ready"], None), (localized_sb, None)],
+        ) as mock_ps:
+            metrics, _errors = hardware_smart._collect_tpm_and_secure_boot()
+
+        sb = next(m for m in metrics if m.name == "hardware.secure_boot.enabled")
+        assert sb.status == MetricStatus.PERMISSION_DENIED
+        sb_cmd = mock_ps.call_args_list[1].args[0]
+        assert "ExceptionType" in sb_cmd
+
 
 class TestPowerStabilityCollector:
     def test_uptime_over_7_days_is_config_observation_not_hardware_failure(self) -> None:
@@ -296,6 +408,33 @@ class TestPowerStabilityCollector:
 
         kp41_alert = next(a for a in result.alerts if a.alert_id == "stability.unexpected_shutdowns_7d")
         assert "not proof of overheating" in kp41_alert.evidence.lower()
+
+    def test_stability_events_filter_level_and_ignore_informational_events(self) -> None:
+        info_events = [
+            {"Provider": "Microsoft-Windows-Kernel-Power", "Id": 506, "Level": 4, "TimeUtc": "2026-12-23T08:00:00Z"},
+            {"Provider": "Display", "Id": 4000, "Level": 4, "TimeUtc": "2026-12-23T09:00:00Z"},
+            {"Provider": "Audiosrv", "Id": 100, "Level": 4, "TimeUtc": "2026-12-23T10:00:00Z"},
+            {"Provider": "Microsoft-Windows-WHEA-Logger", "Id": 1, "Level": 4, "TimeUtc": "2026-12-23T11:00:00Z"},
+        ]
+        with patch(
+            "src.collectors.power_stability.run_powershell_json",
+            return_value=(info_events, None),
+        ) as mock_ps:
+            metrics, alerts, errors = power_stability._collect_stability_events()
+
+        assert errors == []
+        assert alerts == []
+        counts = {m.name: m.value for m in metrics}
+        assert counts == {
+            "stability.whea_errors.7d": 0,
+            "stability.unexpected_shutdowns.7d": 0,
+            "stability.gpu_driver_resets.7d": 0,
+            "stability.audio_failures.7d": 0,
+        }
+        ps_cmd = mock_ps.call_args.args[0]
+        assert "Level=@(1,2,3)" in ps_cmd
+        assert "Id=41" in ps_cmd
+        assert "Level=$_.Level" in ps_cmd
 
 
 class TestOsServicingCollector:
@@ -411,6 +550,21 @@ class TestSecurityTasksCollector:
         assert len(alerts) == 1
         assert alerts[0].blast_radius == BlastRadius.MANUAL_REVIEW
         assert alerts[0].alert_id == "security.task_executable_missing"
+
+    def test_default_path_checker_uses_os_stat_for_permission_denied_and_directories(
+        self, tmp_path: Path
+    ) -> None:
+        real_exe = tmp_path / "app.exe"
+        real_exe.write_bytes(b"MZ")
+        subdir = tmp_path / "folder"
+        subdir.mkdir()
+
+        assert security_tasks._default_path_checker(real_exe) == "executable_verified"
+        assert security_tasks._default_path_checker(tmp_path / "absent.exe") == "executable_missing"
+        assert security_tasks._default_path_checker(subdir) == "executable_missing"
+
+        with patch("src.collectors.security_tasks.os.stat", side_effect=PermissionError(13, "Access denied")):
+            assert security_tasks._default_path_checker(real_exe) == "path_inaccessible"
 
 
 class TestSixCollectorOrchestration:

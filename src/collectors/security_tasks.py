@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -73,11 +74,14 @@ def _extract_executable_token(raw_execute: str) -> str:
 
 def _default_path_checker(path: Path) -> str:
     try:
-        return "executable_verified" if path.exists() else "executable_missing"
-    except PermissionError:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "executable_missing"
+    except (PermissionError, OSError):
         return "path_inaccessible"
-    except OSError:
-        return "path_inaccessible"
+    if stat.S_ISDIR(st.st_mode):
+        return "executable_missing"
+    return "executable_verified"
 
 
 def classify_task_action(
