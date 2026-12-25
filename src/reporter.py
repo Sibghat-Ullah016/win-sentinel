@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from src.analyzer import AnalysisReport
+from src.fix_guides import get_fix_guide
 from src.models import SCHEMA_VERSION, utc_now_iso
 
 MAX_BUNDLE_BYTES: int = 5_000_000
@@ -430,6 +431,42 @@ def _format_metric_value(value: Any, unit: str) -> str:
     return f"{value} {unit}"
 
 
+def _render_playbook_markdown(playbook: dict[str, Any]) -> list[str]:
+    """Render a structured fix playbook with admin flag, numbered steps, fenced commands, warning, and verify."""
+    lines: list[str] = []
+    admin_label = "Yes" if bool(playbook.get("requires_admin")) else "No"
+    lines.append(f"  - **Requires Admin:** {admin_label}")
+
+    warning = str(playbook.get("warning") or "").strip()
+    if warning:
+        lines.append(f"  - **Warning:** {warning}")
+
+    raw_steps = playbook.get("steps") or []
+    if raw_steps:
+        lines.append("  - **Fix Steps:**")
+        for idx, step in enumerate(raw_steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            instruction = str(step.get("instruction") or "").strip()
+            if not instruction:
+                continue
+            lines.append(f"    {idx}. {instruction}")
+            command = str(step.get("command") or "").strip()
+            if command:
+                lang = str(step.get("language") or "").strip()
+                lines.append("")
+                lines.append(f"       ```{lang}")
+                for cmd_line in command.splitlines():
+                    lines.append(f"       {cmd_line}")
+                lines.append("       ```")
+                lines.append("")
+
+    verify = str(playbook.get("verify") or "").strip()
+    if verify:
+        lines.append(f"  - **Verify:** {verify}")
+    return lines
+
+
 def _render_alert_bullets(
     alerts: Sequence[dict[str, Any]],
     *,
@@ -452,7 +489,20 @@ def _render_alert_bullets(
         if show_cooldown and alert.get("cooldown_reason"):
             cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
             lines.append(f"  - Cooldown: {cd_text}")
-        lines.append(f"  - Manual fix hint: {alert['fix_hint']}")
+
+        playbook = alert.get("fix_playbook")
+        if not isinstance(playbook, dict):
+            guide = get_fix_guide(
+                str(alert.get("alert_id") or ""),
+                category=str(alert.get("category") or "config"),
+            )
+            playbook = guide.playbook.to_dict() if guide.playbook is not None else None
+
+        if isinstance(playbook, dict) and playbook.get("steps"):
+            lines.extend(_render_playbook_markdown(playbook))
+        else:
+            lines.append(f"  - Manual fix hint: {alert['fix_hint']}")
+
         if alert.get("fix_explanation"):
             lines.append(f"  - Context: {alert['fix_explanation']}")
     return lines

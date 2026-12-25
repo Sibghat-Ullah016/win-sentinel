@@ -15,6 +15,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.fix_guides import get_fix_guide
 from src.config import (
     CRITICAL_FREE_GB,
     CRITICAL_FREE_PERCENT,
@@ -480,10 +481,7 @@ def _collect_windows_old(system_drive: str | None = None) -> tuple[list[Metric],
             summary=f"Windows.old folder detected (~{size_gb:.2f} GB bounded estimate)",
             evidence=f"filesystem:{win_old_path}: {scan_note}",
             confidence="medium" if (stats.hit_depth_cap or stats.hit_file_cap) else "high",
-            fix_hint=(
-                "If your current Windows build is stable, remove it via Storage Settings "
-                "(ms-settings:storagesense) -> Cleanup recommendations -> Previous Windows installation(s)."
-            ),
+            fix_hint=get_fix_guide("storage.windows_old_present", category=AlertCategory.CONFIG).fix_hint,
             blast_radius=BlastRadius.BACKUP_FIRST,
             dedup_key="storage.windows_old_present",
         )
@@ -595,10 +593,7 @@ def _evaluate_efi_free_mb(free_mb: float, source: str, healthy_note: str) -> tup
             summary=f"EFI System Partition free space is low ({free_mb:.1f} MB free)",
             evidence=f"{source}: {efi_reason} (Windows updates typically require >= 20 MB free on EFI)",
             confidence="high",
-            fix_hint=(
-                "Inspect EFI System Partition boot/font files carefully from an elevated terminal "
-                "before installing cumulative or feature updates; never format or delete unknown EFI files."
-            ),
+            fix_hint=get_fix_guide("storage.efi_low_space", category=AlertCategory.HEALTH).fix_hint,
             blast_radius=BlastRadius.MANUAL_REVIEW,
             dedup_key="storage.efi_low_space",
         )

@@ -963,6 +963,140 @@ class TestCliPhase4Features:
         assert len(rows) == 1
         assert "Plan A \\| Line1 Line2" in rows[0]
 
+    def test_markdown_renders_structured_playbooks_for_four_alerts_and_preserves_plain_hints(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        two_days_ago = (now - timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [],
+                    "alerts": [
+                        {
+                            "alert_id": "storage.efi_low_space",
+                            "category": "health",
+                            "severity": "critical",
+                            "summary": "EFI System Partition free space is low (12.1 MB free)",
+                            "evidence": "win32: 12.1 MB free",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "storage.efi_low_space",
+                        },
+                        {
+                            "alert_id": "storage.windows_old_present",
+                            "category": "config",
+                            "severity": "info",
+                            "summary": "Windows.old detected",
+                            "evidence": r"filesystem:C:\Windows.old",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "backup_first",
+                            "dedup_key": "storage.windows_old_present",
+                        },
+                    ],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "Windows Update failures in 7d",
+                            "evidence": "WindowsUpdateClient IDs=20,25",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        },
+                        {
+                            "alert_id": "servicing.pending_reboot_indicators",
+                            "category": "config",
+                            "severity": "info",
+                            "summary": "Pending reboot indicators present",
+                            "evidence": "CBS, WindowsUpdate",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.pending_reboot_indicators",
+                        },
+                        {
+                            "alert_id": "stability.gpu_driver_resets_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "GPU driver reset detected",
+                            "evidence": "Display 4101",
+                            "confidence": "high",
+                            "fix_hint": "Inspect Display / Event ID 4101 timestamps in Event Viewer (eventvwr.msc).",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "stability.gpu_driver_resets_7d",
+                        },
+                    ],
+                    "errors": [],
+                },
+            ],
+        }
+        # Put windows_old_present and pending_reboot_indicators in cooldown so both Active and Suppressed sections are tested
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.windows_old_present": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "info",
+                },
+                "servicing.pending_reboot_indicators": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "info",
+                },
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        md = render_markdown_report(snap, analysis=analysis)
+
+        # Structured playbook labels appear in both Active and Suppressed sections
+        assert "**Requires Admin:** Yes" in md
+        assert "**Requires Admin:** No" in md
+        assert "**Fix Steps:**" in md
+        assert "**Warning:**" in md
+        assert "**Verify:**" in md
+
+        # Fenced code blocks for cmd (EFI) and powershell (WU)
+        assert "```cmd" in md
+        assert "mountvol Y: /s" in md
+        assert r"dir Y:\EFI" in md
+        assert r"dir Y:\EFI\Microsoft\Boot\Fonts" in md
+        assert "mountvol Y: /d" in md
+        assert "```powershell" in md
+        assert "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WindowsUpdateClient/Operational'; Id=19,20,25} -MaxEvents 15 | Format-List TimeCreated, Id, Message" in md
+
+        # Suppressed alerts also render structured playbooks (Windows.old + pending reboot)
+        suppressed_section = md.split("## Suppressed Cooldown Alerts (7-Day Window)")[1].split("## Collector:")[0]
+        assert "cleanmgr" in suppressed_section
+        assert "Fast Startup" in suppressed_section
+        assert "**Requires Admin:** Yes" in suppressed_section
+        assert "**Requires Admin:** No" in suppressed_section
+        assert "servicing.pending_reboot.indicator_count" in suppressed_section
+
+        # Plain alert without structured playbook MUST keep existing Manual fix hint unchanged
+        assert "  - Manual fix hint: Inspect Display / Event ID 4101 timestamps in Event Viewer (eventvwr.msc)." in md
+
 
 class TestSchedulerScriptSyntax:
     def test_register_task_ps1_parses_cleanly_in_powershell(self) -> None:

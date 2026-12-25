@@ -248,7 +248,20 @@ class TestFixGuides:
         assert efi.alert_id == "storage.efi_low_space"
         assert "efi" in efi.title.lower()
         assert "ms-settings:storagesense" not in efi.fix_hint
+        assert "mountvol Y: /s" in efi.fix_hint
+        assert "mountvol Y: /d" in efi.fix_hint
+        assert r"Y:\EFI\Microsoft\Boot\Fonts" in efi.fix_hint
+        assert "BCD" in efi.fix_hint and "bootmgfw.efi" in efi.fix_hint
+        assert "never format" in efi.fix_hint.lower()
         assert efi.blast_radius == BlastRadius.MANUAL_REVIEW
+
+        win_old = get_fix_guide("storage.windows_old_present", category=AlertCategory.CONFIG)
+        assert win_old.alert_id == "storage.windows_old_present"
+        assert "ms-settings:storagesense" in win_old.fix_hint
+        assert "cleanmgr" in win_old.fix_hint.lower()
+        assert "clean up system files" in win_old.fix_hint.lower()
+        assert "previous windows installation" in win_old.fix_hint.lower()
+        assert win_old.blast_radius == BlastRadius.BACKUP_FIRST
 
         thermal = get_fix_guide("hardware.thermal_high", category=AlertCategory.HEALTH)
         assert thermal.alert_id == "hardware.thermal_high"
@@ -270,6 +283,66 @@ class TestFixGuides:
         assert disk_temp.alert_id == "hardware.disk_0_temp_high"
         assert "temperature" in disk_temp.title.lower()
         assert disk_temp.blast_radius == BlastRadius.BACKUP_FIRST
+
+    def test_structured_playbooks_defined_for_four_target_alerts_and_omitted_for_others(self) -> None:
+        from src.fix_guides import enrich_alert_with_fix_guide
+
+        # 1. storage.efi_low_space
+        efi = get_fix_guide("storage.efi_low_space", category=AlertCategory.HEALTH)
+        assert efi.playbook is not None
+        assert efi.playbook.requires_admin is True
+        assert len(efi.playbook.steps) == 4
+        efi_cmds = "\n".join(s.command for s in efi.playbook.steps if s.command)
+        assert "mountvol Y: /s" in efi_cmds
+        assert r"dir Y:\EFI" in efi_cmds
+        assert r"dir Y:\EFI\Microsoft\Boot\Fonts" in efi_cmds
+        assert "mountvol Y: /d" in efi_cmds
+        assert all(s.language == "cmd" for s in efi.playbook.steps if s.command)
+        assert "BCD" in efi.playbook.warning and "bootmgfw.efi" in efi.playbook.warning
+        assert "storage.efi_partition.free_mb" in efi.playbook.verify
+
+        # 2. storage.windows_old_present
+        win_old = get_fix_guide("storage.windows_old_present", category=AlertCategory.CONFIG)
+        assert win_old.playbook is not None
+        assert win_old.playbook.requires_admin is True
+        assert len(win_old.playbook.steps) == 2
+        joined_wo = " ".join(s.instruction for s in win_old.playbook.steps)
+        assert "ms-settings:storagesense" in joined_wo
+        assert "cleanmgr" in joined_wo
+        assert "Clean up system files" in joined_wo
+        assert "Windows.old" in win_old.playbook.warning
+        assert "Windows.old" in win_old.playbook.verify
+
+        # 3. servicing.windows_update_failures_7d
+        wu = get_fix_guide("servicing.windows_update_failures_7d", category=AlertCategory.STABILITY)
+        assert wu.playbook is not None
+        assert wu.playbook.requires_admin is False
+        assert len(wu.playbook.steps) == 3
+        cmd_step = next(s for s in wu.playbook.steps if s.command)
+        assert cmd_step.language == "powershell"
+        assert "Get-WinEvent" in cmd_step.command
+        assert "Id=19,20,25" in cmd_step.command
+        assert "Id=19" in wu.playbook.verify
+
+        # 4. servicing.pending_reboot_indicators
+        reboot = get_fix_guide("servicing.pending_reboot_indicators", category=AlertCategory.CONFIG)
+        assert reboot.playbook is not None
+        assert reboot.playbook.requires_admin is False
+        assert len(reboot.playbook.steps) == 2
+        assert "Restart" in reboot.playbook.steps[0].instruction
+        assert "Fast Startup" in reboot.playbook.steps[0].instruction
+        assert "ms-settings:windowsupdate" in reboot.playbook.steps[1].instruction
+        assert "servicing.pending_reboot.indicator_count" in reboot.playbook.verify
+
+        # Enrichment attaches fix_playbook dict for playbook alerts and omits for plain alerts
+        enriched_efi = enrich_alert_with_fix_guide({"alert_id": "storage.efi_low_space", "category": "health"})
+        assert enriched_efi["fix_playbook"]["requires_admin"] is True
+        assert len(enriched_efi["fix_playbook"]["steps"]) == 4
+
+        plain_guide = get_fix_guide("stability.gpu_driver_resets_7d", category=AlertCategory.STABILITY)
+        assert plain_guide.playbook is None
+        enriched_plain = enrich_alert_with_fix_guide({"alert_id": "stability.gpu_driver_resets_7d", "category": "stability"})
+        assert "fix_playbook" not in enriched_plain
 
 
 class TestSeparatedAssessments:

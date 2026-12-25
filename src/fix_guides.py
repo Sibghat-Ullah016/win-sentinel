@@ -7,21 +7,58 @@ from src.models import AlertCategory, BlastRadius
 
 
 @dataclass(frozen=True)
+class PlaybookStep:
+    instruction: str
+    command: str = ""
+    language: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        data: dict[str, str] = {"instruction": self.instruction}
+        if self.command:
+            data["command"] = self.command
+            if self.language:
+                data["language"] = self.language
+        return data
+
+
+@dataclass(frozen=True)
+class FixPlaybook:
+    requires_admin: bool
+    steps: tuple[PlaybookStep, ...]
+    verify: str
+    warning: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "requires_admin": self.requires_admin,
+            "steps": [step.to_dict() for step in self.steps],
+            "verify": self.verify,
+        }
+        if self.warning:
+            data["warning"] = self.warning
+        return data
+
+
+@dataclass(frozen=True)
 class FixGuide:
     alert_id: str
     title: str
     fix_hint: str
     blast_radius: BlastRadius
     explanation: str
+    playbook: FixPlaybook | None = None
 
-    def to_dict(self) -> dict[str, str]:
-        return {
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "alert_id": self.alert_id,
             "title": self.title,
             "fix_hint": self.fix_hint,
             "blast_radius": self.blast_radius.value,
             "explanation": self.explanation,
         }
+        if self.playbook is not None:
+            data["playbook"] = self.playbook.to_dict()
+        return data
 
 
 _EXACT_GUIDES: dict[str, FixGuide] = {
@@ -29,21 +66,75 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="storage.windows_old_present",
         title="Previous Windows Installation Folder (Windows.old)",
         fix_hint=(
-            "Open Storage Settings (ms-settings:storagesense) -> Cleanup recommendations -> "
-            "Previous Windows installation(s) only after verifying your current Windows build is stable."
+            "If your current Windows build is stable, try Storage Settings (`ms-settings:storagesense`) -> "
+            "Cleanup recommendations -> Previous Windows installation(s), or use Disk Cleanup "
+            "(`cleanmgr` -> select C: -> Clean up system files -> Previous Windows installation(s))."
         ),
         blast_radius=BlastRadius.BACKUP_FIRST,
         explanation="Removing Windows.old reclaims disk space but disables rolling back to the previous Windows version.",
+        playbook=FixPlaybook(
+            requires_admin=True,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        "Try Windows Storage Settings first: open `ms-settings:storagesense` -> "
+                        "Cleanup recommendations -> Previous Windows installation(s) -> Clean up."
+                    ),
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "If Storage Sense does not list or remove `Windows.old`, use Disk Cleanup as the reliable "
+                        'fallback: press `Win + R`, run `cleanmgr`, select `C:`, click "Clean up system files", '
+                        'select `C:` again, check "Previous Windows installation(s)", and click OK.'
+                    ),
+                ),
+            ),
+            warning=(
+                "Deleting `C:\\Windows.old` permanently removes the option to roll back to your previous "
+                "Windows build. Proceed only if your current build is stable."
+            ),
+            verify="Confirm `C:\\Windows.old` no longer exists and C: free space increased on the next win-sentinel run.",
+        ),
     ),
     "storage.efi_low_space": FixGuide(
         alert_id="storage.efi_low_space",
         title="Low EFI System Partition Free Space",
         fix_hint=(
-            "Inspect EFI System Partition boot/font files carefully from an elevated terminal "
-            "before installing cumulative or feature updates; never format or delete unknown EFI boot files."
+            "From an elevated terminal, mount EFI temporarily (`mountvol Y: /s`), inspect large unused files "
+            "(e.g., `Y:\\EFI\\Microsoft\\Boot\\Fonts` or stale OEM folders), then always unmount afterward "
+            "(`mountvol Y: /d`). Never format the EFI partition or delete core boot files (`BCD`, `bootmgfw.efi`) "
+            "or unknown files."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Windows cumulative and feature updates typically require at least 20 MB free on the EFI System Partition.",
+        playbook=FixPlaybook(
+            requires_admin=True,
+            steps=(
+                PlaybookStep(
+                    instruction="Open Windows Terminal or Command Prompt as Administrator.",
+                ),
+                PlaybookStep(
+                    instruction="Mount the EFI System Partition temporarily to drive `Y:` (read/inspect only):",
+                    command="mountvol Y: /s",
+                    language="cmd",
+                ),
+                PlaybookStep(
+                    instruction="Inspect EFI usage and large unused font or stale OEM files:",
+                    command="dir Y:\\EFI\ndir Y:\\EFI\\Microsoft\\Boot\\Fonts",
+                    language="cmd",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Only after verifying unused non-essential files (such as unneeded language font `.ttf` "
+                        "files if freeing space), unmount `Y:` immediately:"
+                    ),
+                    command="mountvol Y: /d",
+                    language="cmd",
+                ),
+            ),
+            warning="Never format the EFI partition or delete `BCD`, `bootmgfw.efi`, or unknown boot files.",
+            verify="Re-run win-sentinel and confirm `storage.efi_partition.free_mb` is at least 20 MB.",
+        ),
     ),
     "memory.ram_pressure": FixGuide(
         alert_id="memory.ram_pressure",
@@ -163,6 +254,21 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Pending-reboot registry flags are advisory signals; some installers leave benign file-rename entries until restart.",
+        playbook=FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        "Save your open work and choose **Restart** from the Start menu "
+                        "(do not use Shut Down, because Windows Fast Startup does not clear pending reboot flags)."
+                    ),
+                ),
+                PlaybookStep(
+                    instruction="After restarting, open `ms-settings:windowsupdate` to confirm no remaining updates are waiting.",
+                ),
+            ),
+            verify="Re-run win-sentinel and confirm `servicing.pending_reboot.indicator_count` drops to `0`.",
+        ),
     ),
     "servicing.windows_update_failures_7d": FixGuide(
         alert_id="servicing.windows_update_failures_7d",
@@ -173,6 +279,29 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Reviewing the exact KB error code avoids blindly running invasive repair tools.",
+        playbook=FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction="Open Windows Update history (`ms-settings:windowsupdate-history`) to identify the failing KB or driver name.",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Run this read-only PowerShell command to inspect recent update successes (`Id=19`) "
+                        "vs failures (`Id=20,25`) and exact error codes:"
+                    ),
+                    command=(
+                        "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WindowsUpdateClient/Operational'; "
+                        "Id=19,20,25} -MaxEvents 15 | Format-List TimeCreated, Id, Message"
+                    ),
+                    language="powershell",
+                ),
+                PlaybookStep(
+                    instruction="Review the exact error code before running any invasive repair tool (like DISM/SFC).",
+                ),
+            ),
+            verify="Confirm recent `Id=19` (install succeeded) entries appear after the last failure timestamp.",
+        ),
     ),
     "servicing.cbs_errors_7d": FixGuide(
         alert_id="servicing.cbs_errors_7d",
@@ -344,4 +473,6 @@ def enrich_alert_with_fix_guide(alert: dict[str, Any]) -> dict[str, Any]:
     if not str(enriched.get("blast_radius") or "").strip():
         enriched["blast_radius"] = guide.blast_radius.value
     enriched["fix_explanation"] = guide.explanation
+    if not enriched.get("fix_playbook") and guide.playbook is not None:
+        enriched["fix_playbook"] = guide.playbook.to_dict()
     return enriched

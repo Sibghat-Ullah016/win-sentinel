@@ -183,6 +183,10 @@ class TestPartitionStyleAndEfi:
         assert alert is not None
         assert alert.alert_id == "storage.efi_low_space"
         assert alert.severity == AlertSeverity.CRITICAL
+        assert "mountvol Y: /s" in alert.fix_hint
+        assert "mountvol Y: /d" in alert.fix_hint
+        assert "BCD" in alert.fix_hint and "bootmgfw.efi" in alert.fix_hint
+        assert "never format" in alert.fix_hint.lower()
 
         # 2. Warning EFI (22.0 MB < 35 MB) -> WARNING metric + WARNING alert
         with (
@@ -550,6 +554,24 @@ class TestBoundedCulpritScan:
         assert rep_by_name["storage.windows_old.size_gb"].value is None
         assert rep_by_name["storage.windows_old.size_gb"].status == MetricStatus.UNAVAILABLE
         assert rep_alerts == []
+
+    def test_windows_old_alert_fix_hint_includes_storage_sense_and_cleanmgr_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        win_old_dir = tmp_path / "Windows.old"
+        win_old_dir.mkdir()
+        (win_old_dir / "old_file.bin").write_bytes(b"x" * 4096)
+
+        with patch("src.collectors.storage_hygiene.Path", return_value=win_old_dir):
+            _metrics, alerts = storage_hygiene._collect_windows_old(system_drive="C:")
+
+        assert len(alerts) == 1
+        alert = alerts[0]
+        assert alert.alert_id == "storage.windows_old_present"
+        assert "ms-settings:storagesense" in alert.fix_hint
+        assert "cleanmgr" in alert.fix_hint.lower()
+        assert "clean up system files" in alert.fix_hint.lower()
+        assert "previous windows installation" in alert.fix_hint.lower()
 
     def test_pip_and_npm_depth_5_caches_and_targeted_packages_localstate_are_measured(
         self, tmp_path: Path
