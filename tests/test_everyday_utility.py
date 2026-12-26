@@ -629,6 +629,102 @@ class TestCleanPreviewMode:
             assert not temp_file.exists()
             assert personal_file.exists()
 
+    def test_clean_preview_blocks_system_program_and_repo_roots_and_prints_resolved_paths(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.config import PROJECT_ROOT
+        from src.remediation import (
+            CacheTarget,
+            get_disposable_cache_targets,
+            run_clean_preview_cli,
+            scan_disposable_caches,
+        )
+
+        fake_sysroot = tmp_path / "Windows"
+        fake_pf = tmp_path / "Program Files"
+        fake_pf86 = tmp_path / "Program Files (x86)"
+        fake_pd = tmp_path / "ProgramData"
+        for d in (fake_sysroot / "Temp", fake_pf / "Cache", fake_pf86 / "Cache", fake_pd / "Cache"):
+            d.mkdir(parents=True)
+
+        base_env = {
+            "USERPROFILE": str(tmp_path / "Users" / "alice"),
+            "LOCALAPPDATA": str(tmp_path / "Users" / "alice" / "AppData" / "Local"),
+            "APPDATA": str(tmp_path / "Users" / "alice" / "AppData" / "Roaming"),
+            "SystemRoot": str(fake_sysroot),
+            "ProgramFiles": str(fake_pf),
+            "ProgramFiles(x86)": str(fake_pf86),
+            "ProgramData": str(fake_pd),
+        }
+
+        # 1. Env overrides targeting SystemRoot, ProgramFiles, ProgramFiles(x86), ProgramData, or PROJECT_ROOT are blocked
+        for bad_target in (
+            fake_sysroot / "Temp",
+            fake_pf / "Cache",
+            fake_pf86 / "Cache",
+            fake_pd / "Cache",
+            PROJECT_ROOT / "data",
+        ):
+            bad_env = dict(base_env)
+            bad_env["TEMP"] = str(bad_target)
+            bad_env["PIP_CACHE_DIR"] = str(bad_target)
+            bad_env["npm_config_cache"] = str(bad_target)
+            targets = {t.key: t for t in get_disposable_cache_targets(env=bad_env)}
+            assert targets["temp"].paths == ()
+            assert targets["pip_cache"].paths == ()
+            assert targets["npm_cache"].paths == ()
+
+        # 2. Direct scan_disposable_caches also blocks PROJECT_ROOT and SystemRoot paths
+        with patch.dict("os.environ", base_env, clear=False):
+            blocked_scan = scan_disposable_caches(
+                [
+                    CacheTarget(key="sys", label="SystemRoot", paths=(fake_sysroot / "Temp",)),
+                    CacheTarget(key="repo", label="Repo", paths=(PROJECT_ROOT,)),
+                ]
+            )
+        assert blocked_scan[0].candidates == []
+        assert blocked_scan[0].skipped_forbidden == 1
+        assert blocked_scan[1].candidates == []
+        assert blocked_scan[1].skipped_forbidden == 1
+
+        # 3. run_clean_preview_cli displays exact resolved root path(s) before [y/N] confirmation
+        safe_cache = tmp_path / "safe_pip_cache"
+        safe_cache.mkdir()
+        stale_file = safe_cache / "pkg.whl"
+        stale_file.write_bytes(b"z" * 1024)
+        scan_res = scan_disposable_caches([CacheTarget(key="pip_cache", label="pip Cache", paths=(safe_cache,))])
+
+        prompt_seen: list[str] = []
+
+        def _capture_prompt(prompt: str) -> str:
+            prompt_seen.append(prompt)
+            return "n"
+
+        with patch("src.remediation.scan_disposable_caches", return_value=scan_res):
+            rc = run_clean_preview_cli(dry_run=False, input_fn=_capture_prompt)
+
+        assert rc == 0
+        assert prompt_seen, "Expected confirmation prompt"
+        assert stale_file.exists()
+        out = capsys.readouterr().out
+        assert str(safe_cache.resolve(strict=False)) in out
+
+    def test_fix_guides_use_python_module_invocation_not_nonexistent_console_script(self) -> None:
+        from src.fix_guides import _EXACT_GUIDES
+
+        for guide_id, guide in _EXACT_GUIDES.items():
+            assert "win-sentinel --" not in guide.fix_hint, f"{guide_id} references nonexistent console script"
+            assert "win-sentinel --" not in guide.explanation, f"{guide_id} explanation references nonexistent console script"
+            if guide.playbook is not None:
+                assert "win-sentinel --" not in guide.playbook.warning
+                assert "win-sentinel --" not in guide.playbook.verify
+                for step in guide.playbook.steps:
+                    assert "win-sentinel --" not in step.instruction
+                    assert "win-sentinel --" not in step.command
+
+        assert "python -m src.main --why-slow" in _EXACT_GUIDES["memory.pagefile_pressure"].fix_hint
+        assert "python -m src.main --why-slow" in _EXACT_GUIDES["hardware.thermal_high"].fix_hint
+
 
 class TestPreflightMode:
     def test_preflight_safe_to_update_with_non_admin_efi_and_desktop_no_battery(

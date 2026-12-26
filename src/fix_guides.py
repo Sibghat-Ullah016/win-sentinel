@@ -151,7 +151,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         title="High Pagefile / Commit Charge Utilization",
         fix_hint=(
             "Inspect top memory-consuming processes in Task Manager (Ctrl+Shift+Esc) or run "
-            "`win-sentinel --why-slow`, and confirm adequate free space on C: for pagefile growth."
+            "`python -m src.main --why-slow`, and confirm adequate free space on C: for pagefile growth."
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Pagefile usage above 80% signals heavy memory commit pressure that can cause stuttering if disk space is also tight.",
@@ -170,7 +170,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="hardware.thermal_high",
         title="Elevated ACPI Thermal Zone Temperature",
         fix_hint=(
-            "Check laptop cooling vents, airflow, and fan behavior, and run `win-sentinel --why-slow` "
+            "Check laptop cooling vents, airflow, and fan behavior, and run `python -m src.main --why-slow` "
             "to identify processes driving sustained CPU load."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,

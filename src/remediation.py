@@ -14,7 +14,7 @@ from typing import Any
 from src.collector_runner import run_command_text
 from src.collectors.memory_startup import _collect_edge_settings
 from src.collectors.power_stability import _ASPM_LABELS, _HEX_INDEX_RE, _read_fast_startup
-from src.config import MAX_SCAN_DEPTH, MAX_SCAN_FILES, _safe_local_dir
+from src.config import MAX_SCAN_DEPTH, MAX_SCAN_FILES, PROJECT_ROOT, _safe_local_dir
 from src.models import SCHEMA_VERSION
 from src.storage import load_baseline
 from src.utils import get_powercfg_exe, index_snapshot_metrics, is_running_as_admin
@@ -454,9 +454,24 @@ def _forbidden_personal_roots(env: Mapping[str, str] | None = None) -> tuple[Pat
     return None, ()
 
 
+def _forbidden_protected_roots(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    source_env = os.environ if env is None else env
+    roots: list[Path] = [PROJECT_ROOT.resolve(strict=False)]
+    for var in ("SystemRoot", "SYSTEMROOT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        raw = source_env.get(var) or os.environ.get(var)
+        p = _safe_local_dir(raw)
+        if p is not None:
+            roots.append(p.resolve(strict=False))
+    return tuple(roots)
+
+
 def _is_forbidden_personal_path(path: Path, env: Mapping[str, str] | None = None) -> bool:
     resolved = path.resolve(strict=False)
     norm_resolved = Path(os.path.normcase(str(resolved)))
+    for protected_root in _forbidden_protected_roots(env):
+        norm_protected = Path(os.path.normcase(str(protected_root)))
+        if norm_resolved == norm_protected or norm_resolved.is_relative_to(norm_protected):
+            return True
     user_profile, personal_roots = _forbidden_personal_roots(env)
     if user_profile is not None:
         norm_profile = Path(os.path.normcase(str(user_profile)))
@@ -780,6 +795,9 @@ def run_clean_preview_cli(
             notes.append(f"capped at {MAX_SCAN_FILES:,} files")
         note_str = f" ({'; '.join(notes)})" if notes else ""
         print(f"  - {r.label}: {_format_size(r.reclaimable_bytes)} ({len(r.candidates)} files){note_str}")
+        if r.roots:
+            roots_display = ", ".join(str(p.resolve(strict=False)) for p in r.roots)
+            print(f"      Path(s): {roots_display}")
     print(f"Total Reclaimable: {_format_size(total_bytes)} across {total_files} file(s)")
 
     if total_files == 0:
