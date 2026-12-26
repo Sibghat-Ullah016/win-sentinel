@@ -23,6 +23,12 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+from src.utils import is_running_as_admin
+
+
+def is_admin() -> bool:
+    """Return True when the current Windows process is running elevated."""
+    return is_running_as_admin()
 
 
 def _disk_slug(device_id: Any, fallback_idx: int) -> str:
@@ -55,7 +61,11 @@ def _as_dict_list(raw: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+def _fetch_hardware_cim_batch(
+    *,
+    include_battery: bool = True,
+    include_admin_queries: bool = True,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Fetch all hardware_smart CIM/WMI telemetry in ONE PowerShell call with per-section try/catch isolation."""
     batt_block = (
         "try { "
@@ -67,6 +77,47 @@ def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str
         "| Select-Object InstanceName, FullChargedCapacity) "
         "} catch { $out.BatteryFullError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
         if include_battery
+        else ""
+    )
+    rel_block = (
+        "$relList = @(); "
+        "foreach ($d in $pDisks) { "
+        "try { "
+        "$c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; "
+        "if ($c) { $relList += [PSCustomObject]@{ "
+        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+        "Wear=$c.Wear; Temperature=$c.Temperature; "
+        "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
+        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
+        "Error=$null; Category=$null } } "
+        "} catch { "
+        "$relList += [PSCustomObject]@{ "
+        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
+        "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() } } }; "
+        "$out.ReliabilityCounters = $relList "
+        if include_admin_queries
+        else ""
+    )
+    tpm_sb_block = (
+        "try { "
+        "$t = Get-Tpm -ErrorAction Stop 2>&1; "
+        "if ($t -is [string] -or $t -is [System.Management.Automation.ErrorRecord]) { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=[string]$t } "
+        "} elseif ($null -ne $t -and $t.PSObject.Properties['TpmReady']) { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$t.TpmPresent; TpmReady=$t.TpmReady; TpmEnabled=$t.TpmEnabled; RawError=$null } "
+        "} else { "
+        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=([string]$t) } "
+        "} "
+        "} catch { $out.TpmError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
+        "try { "
+        "$v = Confirm-SecureBootUEFI; "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } "
+        "} catch [System.PlatformNotSupportedException] { "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
+        "} catch { "
+        "$out.SecureBoot = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
+        "}; "
+        if include_admin_queries
         else ""
     )
     batch_cmd = (
@@ -85,21 +136,7 @@ def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str
         "try { "
         "$pDisks = @(Get-PhysicalDisk -ErrorAction Stop); "
         "$out.PhysicalDisks = @($pDisks | Select-Object DeviceId, FriendlyName, MediaType, HealthStatus, OperationalStatus); "
-        "$relList = @(); "
-        "foreach ($d in $pDisks) { "
-        "try { "
-        "$c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; "
-        "if ($c) { $relList += [PSCustomObject]@{ "
-        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
-        "Wear=$c.Wear; Temperature=$c.Temperature; "
-        "ReadErrorsTotal=$c.ReadErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; "
-        "WriteErrorsTotal=$c.WriteErrorsTotal; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; "
-        "Error=$null; Category=$null } } "
-        "} catch { "
-        "$relList += [PSCustomObject]@{ "
-        "DeviceId=$d.DeviceId; FriendlyName=$d.FriendlyName; "
-        "Error=$_.Exception.Message; Category=$_.CategoryInfo.Category.ToString() } } }; "
-        "$out.ReliabilityCounters = $relList "
+        f"{rel_block}"
         "} catch { $out.DiskError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
         f"{batt_block}"
         "try { "
@@ -122,24 +159,7 @@ def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str
         "| Select-Object DeviceClass, DeviceName, DriverVersion "
         "| Sort-Object DeviceClass, DeviceName, DriverVersion) "
         "} catch { $out.DriversError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
-        "try { "
-        "$t = Get-Tpm -ErrorAction Stop 2>&1; "
-        "if ($t -is [string] -or $t -is [System.Management.Automation.ErrorRecord]) { "
-        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=[string]$t } "
-        "} elseif ($null -ne $t -and $t.PSObject.Properties['TpmReady']) { "
-        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$t.TpmPresent; TpmReady=$t.TpmReady; TpmEnabled=$t.TpmEnabled; RawError=$null } "
-        "} else { "
-        "$out.Tpm = [PSCustomObject]@{ TpmPresent=$null; TpmReady=$null; TpmEnabled=$null; RawError=([string]$t) } "
-        "} "
-        "} catch { $out.TpmError = \"$($_.CategoryInfo.Category): $($_.Exception.Message)\" }; "
-        "try { "
-        "$v = Confirm-SecureBootUEFI; "
-        "$out.SecureBoot = [PSCustomObject]@{ Supported=$true; Enabled=[bool]$v; Error=$null; ExceptionType=$null } "
-        "} catch [System.PlatformNotSupportedException] { "
-        "$out.SecureBoot = [PSCustomObject]@{ Supported=$false; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
-        "} catch { "
-        "$out.SecureBoot = [PSCustomObject]@{ Supported=$null; Enabled=$null; Error=$_.Exception.Message; ExceptionType=$_.Exception.GetType().FullName } "
-        "}; "
+        f"{tpm_sb_block}"
         "$out | ConvertTo-Json -Depth 5 -Compress"
     )
     data, err = run_powershell_json(batch_cmd, expect_list=False, timeout=25)
@@ -153,6 +173,8 @@ def _fetch_hardware_cim_batch(*, include_battery: bool = True) -> tuple[dict[str
 def _collect_storage_reliability(
     prefetched_disks: tuple[list[dict[str, Any]] | None, str | None] | None = None,
     prefetched_counters: tuple[list[dict[str, Any]] | None, str | None] | None = None,
+    *,
+    include_admin_queries: bool = True,
 ) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
@@ -195,7 +217,9 @@ def _collect_storage_reliability(
         )
         return metrics, alerts, errors
 
-    if prefetched_counters is not None:
+    if not include_admin_queries:
+        counters, rel_err = None, None
+    elif prefetched_counters is not None:
         counters, rel_err = prefetched_counters
     else:
         rel_cmd = (
@@ -264,6 +288,38 @@ def _collect_storage_reliability(
                 health_reason,
             )
         )
+
+        if not include_admin_queries:
+            admin_reason = "Administrator privileges required to query storage reliability counters"
+            metrics.extend(
+                [
+                    Metric(
+                        f"hardware.disk.{slug}.wear_percent",
+                        None,
+                        "%",
+                        MetricStatus.PERMISSION_DENIED,
+                        "cim:Get-StorageReliabilityCounter",
+                        admin_reason,
+                    ),
+                    Metric(
+                        f"hardware.disk.{slug}.temperature_c",
+                        None,
+                        "C",
+                        MetricStatus.PERMISSION_DENIED,
+                        "cim:Get-StorageReliabilityCounter",
+                        admin_reason,
+                    ),
+                    Metric(
+                        f"hardware.disk.{slug}.uncorrected_errors",
+                        None,
+                        "count",
+                        MetricStatus.PERMISSION_DENIED,
+                        "cim:Get-StorageReliabilityCounter",
+                        admin_reason,
+                    ),
+                ]
+            )
+            continue
 
         counter = counter_map.get(str(disk.get("DeviceId", "")).strip())
         disk_rel_err: str | None = None
@@ -1053,18 +1109,48 @@ def _collect_bios_and_drivers(
         "spacedesk",
         "luminon",
     )
-    secondary_audio_tokens = (
-        "high definition audio device",
-        "display audio",
-        "hdmi",
-        "bluetooth",
-        "hands-free",
+    proxy_virtual_audio_tokens = (
+        "microsoft streaming service proxy",
+        "microsoft streaming clock proxy",
+        "microsoft streaming quality manager proxy",
+        "microsoft streaming tee",
+        "sink-to-sink converter",
+        "microsoft streaming",
+        "microsoft trusted audio",
+        "streaming service proxy",
         "virtual",
+        "remote audio",
         "vb-audio",
+        "voicemeeter",
         "steam streaming",
         "oculus",
         "nvidia virtual",
         "amd streaming",
+        "bluetooth",
+        "hands-free",
+    )
+    secondary_audio_tokens = (
+        "high definition audio device",
+        "display audio",
+        "hdmi",
+    )
+    hw_audio_vendor_tokens = (
+        "realtek",
+        "senary",
+        "conexant",
+        "cirrus",
+        "qualcomm",
+        "creative",
+        "synaptics",
+        "amd",
+        "intel",
+        "nvidia",
+        "ess",
+        "via ",
+        "c-media",
+        "nahimic",
+        "dolby",
+        "sound blaster",
     )
 
     display_rows = [r for r in rows if str(r.get("DeviceClass", "")).lower() == "display"]
@@ -1094,13 +1180,37 @@ def _collect_bios_and_drivers(
         None,
     )
     media_rows = [r for r in rows if str(r.get("DeviceClass", "")).lower() == "media"]
-    audio = next(
-        (
-            r
-            for r in media_rows
-            if not any(stok in str(r.get("DeviceName", "")).lower() for stok in secondary_audio_tokens)
-        ),
-        media_rows[0] if media_rows else None,
+    non_proxy_audio = [
+        r
+        for r in media_rows
+        if not any(ptok in str(r.get("DeviceName", "")).lower() for ptok in proxy_virtual_audio_tokens)
+    ]
+    primary_hw_audio = [
+        r
+        for r in non_proxy_audio
+        if not str(r.get("DeviceName", "")).strip().lower().startswith("microsoft ")
+        and not any(stok in str(r.get("DeviceName", "")).lower() for stok in secondary_audio_tokens)
+    ]
+    audio = (
+        next(
+            (
+                r
+                for r in primary_hw_audio
+                if any(vtok in str(r.get("DeviceName", "")).lower() for vtok in hw_audio_vendor_tokens)
+            ),
+            None,
+        )
+        or (primary_hw_audio[0] if primary_hw_audio else None)
+        or next(
+            (
+                r
+                for r in non_proxy_audio
+                if not str(r.get("DeviceName", "")).strip().lower().startswith("microsoft ")
+                and str(r.get("DeviceName", "")).strip().lower() != "high definition audio device"
+            ),
+            None,
+        )
+        or (non_proxy_audio[0] if non_proxy_audio else None)
     )
 
     for key, row in (("gpu", gpu), ("wifi", wifi), ("audio", audio)):
@@ -1144,7 +1254,32 @@ def _collect_bios_and_drivers(
 def _collect_tpm_and_secure_boot(
     prefetched_tpm: tuple[Any, str | None] | None = None,
     prefetched_sb: tuple[Any, str | None] | None = None,
+    *,
+    include_admin_queries: bool = True,
 ) -> tuple[list[Metric], list[str]]:
+    if not include_admin_queries:
+        return (
+            [
+                Metric(
+                    "hardware.tpm.ready",
+                    None,
+                    "bool",
+                    MetricStatus.PERMISSION_DENIED,
+                    "cim:Get-Tpm",
+                    "Administrator privileges required to query TPM status",
+                ),
+                Metric(
+                    "hardware.secure_boot.enabled",
+                    None,
+                    "bool",
+                    MetricStatus.PERMISSION_DENIED,
+                    "powershell:Confirm-SecureBootUEFI",
+                    "Administrator privileges required to query Secure Boot status",
+                ),
+            ],
+            [],
+        )
+
     metrics: list[Metric] = []
     errors: list[str] = []
 
@@ -1365,7 +1500,11 @@ def collect_hardware_smart() -> CheckResult:
     except OSError:
         has_battery = True
 
-    batch, batch_err = _fetch_hardware_cim_batch(include_battery=has_battery)
+    elevated = is_admin()
+    batch, batch_err = _fetch_hardware_cim_batch(
+        include_battery=has_battery,
+        include_admin_queries=elevated,
+    )
     if isinstance(batch, dict):
         disk_err = str(batch.get("DiskError") or "").strip() or None
         rel_err = str(batch.get("ReliabilityError") or "").strip() or None
@@ -1381,6 +1520,7 @@ def collect_hardware_smart() -> CheckResult:
         disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
             prefetched_disks=(_as_dict_list(batch.get("PhysicalDisks")), disk_err),
             prefetched_counters=(_as_dict_list(batch.get("ReliabilityCounters")), rel_err),
+            include_admin_queries=elevated,
         )
         batt_metrics, batt_alerts, batt_errors = _collect_battery(
             prefetched_static=(_as_dict_list(batch.get("BatteryStatic")), batt_static_err),
@@ -1399,16 +1539,21 @@ def collect_hardware_smart() -> CheckResult:
         sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
             prefetched_tpm=(batch.get("Tpm"), tpm_err_in),
             prefetched_sb=(batch.get("SecureBoot"), sb_err_in),
+            include_admin_queries=elevated,
         )
     else:
         if batch_err:
             errors.append(f"Batched hardware CIM query failed (falling back): {batch_err}")
-        disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability()
+        disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
+            include_admin_queries=elevated,
+        )
         batt_metrics, batt_alerts, batt_errors = _collect_battery()
         thermal_metric, thermal_err = _collect_thermal()
         cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
         bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
-        sec_metrics, sec_errors = _collect_tpm_and_secure_boot()
+        sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
+            include_admin_queries=elevated,
+        )
 
     metrics.extend(disk_metrics)
     alerts.extend(disk_alerts)

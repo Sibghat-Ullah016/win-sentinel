@@ -995,6 +995,10 @@ class TestHardwareSmartCollector:
                 return_value=None,
             ),
             patch(
+                "src.collectors.hardware_smart.is_admin",
+                return_value=True,
+            ),
+            patch(
                 "src.collectors.hardware_smart.run_powershell_json",
                 return_value=(batched_payload, None),
             ) as mock_ps,
@@ -1025,6 +1029,7 @@ class TestHardwareSmartCollector:
         }
         with (
             patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.is_admin", return_value=True),
             patch("src.collectors.hardware_smart.run_powershell_json", return_value=(partial_payload, None)),
         ):
             partial_res = hardware_smart.collect_hardware_smart()
@@ -1039,6 +1044,222 @@ class TestHardwareSmartCollector:
         batch_cmd = mock_ps.call_args.args[0]
         assert batch_cmd.count("try {") >= 8
         assert "ExceptionType" in batch_cmd
+
+    def test_audio_driver_excludes_streaming_proxies_and_selects_real_hardware_driver(self) -> None:
+        drivers = [
+            {"DeviceClass": "MEDIA", "DeviceName": "AMD High Definition Audio Device", "DriverVersion": "10.0.1.24"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Streaming Clock Proxy", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Streaming Quality Manager Proxy", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Streaming Service Proxy", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Streaming Tee/Sink-to-Sink Converter", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Trusted Audio Drivers", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "Senary Audio", "DriverVersion": "3.48.56.21"},
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (drivers, None)],
+        ):
+            metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        audio = next(m for m in metrics if m.name == "hardware.driver.audio.version")
+        assert audio.status == MetricStatus.HEALTHY
+        assert audio.value == "3.48.56.21"
+        assert "Senary Audio" in audio.reason
+        assert "Streaming Service Proxy" not in audio.reason
+
+        # If ONLY streaming/virtual proxies exist, never report a proxy as hardware audio
+        proxies_only = [d for d in drivers if d["DeviceName"].startswith("Microsoft ")]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (proxies_only, None)],
+        ):
+            proxy_metrics, _ = hardware_smart._collect_bios_and_drivers()
+        proxy_audio = next(m for m in proxy_metrics if m.name == "hardware.driver.audio.version")
+        assert proxy_audio.value is None
+        assert proxy_audio.status == MetricStatus.UNAVAILABLE
+
+    def test_audio_driver_falls_back_to_generic_microsoft_hd_audio_when_only_option(self) -> None:
+        drivers = [
+            {"DeviceClass": "MEDIA", "DeviceName": "Microsoft Streaming Service Proxy", "DriverVersion": "10.0.26100.1"},
+            {"DeviceClass": "MEDIA", "DeviceName": "High Definition Audio Device", "DriverVersion": "10.0.26100.1150"},
+        ]
+        with patch(
+            "src.collectors.hardware_smart.run_powershell_json",
+            side_effect=[(HW_FIXTURES["bios_valid"], None), (drivers, None)],
+        ):
+            metrics, _errors = hardware_smart._collect_bios_and_drivers()
+
+        audio = next(m for m in metrics if m.name == "hardware.driver.audio.version")
+        assert audio.status == MetricStatus.HEALTHY
+        assert audio.value == "10.0.26100.1150"
+        assert "High Definition Audio Device" in audio.reason
+
+    def test_non_admin_fast_path_skips_admin_queries_and_emits_five_permission_denied_metrics(
+        self,
+    ) -> None:
+        non_admin_batch = {
+            "PhysicalDisks": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "MediaType": "SSD",
+                    "HealthStatus": "Healthy",
+                    "OperationalStatus": "OK",
+                }
+            ],
+            "DiskError": None,
+            "ReliabilityCounters": [],
+            "ReliabilityError": None,
+            "BatteryStatic": [],
+            "BatteryStaticError": None,
+            "BatteryFull": [],
+            "BatteryFullError": None,
+            "Thermal": [],
+            "ThermalError": None,
+            "CpuPerf": {
+                "Name": "_Total",
+                "PercentProcessorPerformance": 95,
+                "PercentofMaximumFrequency": 100,
+                "PercentProcessorTime": 10,
+            },
+            "CpuPerfError": None,
+            "Bios": {"SMBIOSBIOSVersion": "F.20", "Manufacturer": "AMI"},
+            "BiosError": None,
+            "Drivers": [
+                {"DeviceClass": "Display", "DeviceName": "AMD Radeon (TM) Graphics", "DriverVersion": "31.0.12042.4"},
+                {"DeviceClass": "MEDIA", "DeviceName": "Senary Audio", "DriverVersion": "3.48.56.21"},
+            ],
+            "DriversError": None,
+            "Tpm": None,
+            "TpmError": None,
+            "SecureBoot": None,
+            "SecureBootError": None,
+        }
+
+        with (
+            patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.is_admin", return_value=False),
+            patch("src.collectors.hardware_smart.run_powershell_json", return_value=(non_admin_batch, None)) as mock_ps,
+        ):
+            res = hardware_smart.collect_hardware_smart()
+
+        assert mock_ps.call_count == 1
+        batch_cmd = mock_ps.call_args.args[0]
+        assert "Get-StorageReliabilityCounter" not in batch_cmd
+        assert "Get-Tpm" not in batch_cmd
+        assert "Confirm-SecureBootUEFI" not in batch_cmd
+
+        m_map = {m.name: m for m in res.metrics}
+        expected_denied = (
+            "hardware.disk.0.wear_percent",
+            "hardware.disk.0.temperature_c",
+            "hardware.disk.0.uncorrected_errors",
+            "hardware.tpm.ready",
+            "hardware.secure_boot.enabled",
+        )
+        for name in expected_denied:
+            assert name in m_map, f"Missing expected metric {name}"
+            assert m_map[name].status == MetricStatus.PERMISSION_DENIED
+            assert m_map[name].value is None
+            assert "administrator" in m_map[name].reason.lower()
+
+        assert m_map["hardware.disk.0.health_status"].status == MetricStatus.HEALTHY
+        assert res.errors == []
+        assert res.status == ModuleStatus.PARTIAL
+
+        # Fallback (non-batched) path must also never spawn admin-only subprocesses when is_admin() is False
+        with (
+            patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.is_admin", return_value=False),
+            patch("src.collectors.hardware_smart._fetch_hardware_cim_batch", return_value=(None, None)),
+            patch(
+                "src.collectors.hardware_smart.run_powershell_json",
+                side_effect=[
+                    (HW_FIXTURES["physical_disks_healthy"], None),
+                    ([], None),  # thermal
+                    ({"Name": "_Total", "PercentProcessorPerformance": 95, "PercentofMaximumFrequency": 100, "PercentProcessorTime": 10}, None),  # cpu
+                    (HW_FIXTURES["bios_valid"], None),  # bios
+                    ([{"DeviceClass": "MEDIA", "DeviceName": "Senary Audio", "DriverVersion": "3.48.56.21"}], None),  # drivers
+                ],
+            ) as mock_fb_ps,
+        ):
+            fb_res = hardware_smart.collect_hardware_smart()
+
+        all_fb_cmds = "\n".join(call.args[0] for call in mock_fb_ps.call_args_list)
+        assert "Get-StorageReliabilityCounter" not in all_fb_cmds
+        assert "Get-Tpm" not in all_fb_cmds
+        assert "Confirm-SecureBootUEFI" not in all_fb_cmds
+        fb_map = {m.name: m for m in fb_res.metrics}
+        for name in expected_denied:
+            assert fb_map[name].status == MetricStatus.PERMISSION_DENIED
+
+    def test_admin_mode_invokes_storage_reliability_tpm_and_secure_boot_queries(self) -> None:
+        admin_batch = {
+            "PhysicalDisks": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "MediaType": "SSD",
+                    "HealthStatus": "Healthy",
+                    "OperationalStatus": "OK",
+                }
+            ],
+            "DiskError": None,
+            "ReliabilityCounters": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "NVMe SSD",
+                    "Wear": 5,
+                    "Temperature": 39,
+                    "ReadErrorsUncorrected": 0,
+                    "WriteErrorsUncorrected": 0,
+                    "Error": None,
+                    "Category": None,
+                }
+            ],
+            "ReliabilityError": None,
+            "BatteryStatic": [],
+            "BatteryStaticError": None,
+            "BatteryFull": [],
+            "BatteryFullError": None,
+            "Thermal": [],
+            "ThermalError": None,
+            "CpuPerf": {
+                "Name": "_Total",
+                "PercentProcessorPerformance": 95,
+                "PercentofMaximumFrequency": 100,
+                "PercentProcessorTime": 10,
+            },
+            "CpuPerfError": None,
+            "Bios": {"SMBIOSBIOSVersion": "F.20", "Manufacturer": "AMI"},
+            "BiosError": None,
+            "Drivers": [
+                {"DeviceClass": "MEDIA", "DeviceName": "Senary Audio", "DriverVersion": "3.48.56.21"},
+            ],
+            "DriversError": None,
+            "Tpm": {"TpmPresent": True, "TpmReady": True, "TpmEnabled": True, "RawError": None},
+            "TpmError": None,
+            "SecureBoot": {"Supported": True, "Enabled": True, "Error": None, "ExceptionType": None},
+            "SecureBootError": None,
+        }
+        with (
+            patch("src.collectors.hardware_smart.psutil.sensors_battery", return_value=None),
+            patch("src.collectors.hardware_smart.is_admin", return_value=True),
+            patch("src.collectors.hardware_smart.run_powershell_json", return_value=(admin_batch, None)) as mock_ps,
+        ):
+            res = hardware_smart.collect_hardware_smart()
+
+        batch_cmd = mock_ps.call_args.args[0]
+        assert "Get-StorageReliabilityCounter" in batch_cmd
+        assert "Get-Tpm" in batch_cmd
+        assert "Confirm-SecureBootUEFI" in batch_cmd
+
+        m_map = {m.name: m for m in res.metrics}
+        assert m_map["hardware.disk.0.wear_percent"].value == 5
+        assert m_map["hardware.disk.0.temperature_c"].value == 39
+        assert m_map["hardware.disk.0.uncorrected_errors"].value == 0
+        assert m_map["hardware.tpm.ready"].value is True
+        assert m_map["hardware.secure_boot.enabled"].value is True
 
 
 class TestPowerStabilityCollector:
