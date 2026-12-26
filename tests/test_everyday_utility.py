@@ -1465,3 +1465,171 @@ class TestPr2PowerShellScripts:
         assert whatif_proc.returncode == 0, whatif_proc.stderr or whatif_proc.stdout
         assert "DisallowStartIfOnBatteries=True" in whatif_proc.stdout
         assert "StopIfGoingOnBatteries=False" in whatif_proc.stdout
+
+
+class TestStartBatLauncher:
+    def test_start_bat_exists_encoding_and_safety_contract(self) -> None:
+        launcher = Path(__file__).resolve().parent.parent / "start.bat"
+        assert launcher.exists(), "start.bat must exist in repository root"
+
+        raw = launcher.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "start.bat must be UTF-8 without BOM"
+        assert b"\r\n" in raw, "start.bat must use CRLF line endings"
+        assert b"\n" not in raw.replace(b"\r\n", b""), "start.bat must not contain bare LF line endings"
+
+        text = raw.decode("utf-8")
+        non_empty_lines = [line.strip() for line in text.splitlines() if line.strip()]
+        assert non_empty_lines[:3] == [
+            "@echo off",
+            "setlocal EnableExtensions",
+            'cd /d "%~dp0"',
+        ]
+
+        assert r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" in text
+        assert "-NoProfile" in text
+        assert "-ExecutionPolicy Bypass" in text
+        assert r'-File "%~dp0scripts\win_sentinel_menu.ps1"' in text
+        assert r".venv\Scripts\python.exe" in text
+        assert r"data\baseline.json" in text
+        assert r".\.venv\Scripts\python.exe -m src.main --init" in text
+        assert "py -3" in text
+        assert "python " in text or "python.exe" in text
+        assert "requirements.txt" in text
+        assert "python.org" in text
+
+        lower = text.lower()
+        for forbidden in (
+            "iex",
+            "invoke-expression",
+            "runas",
+            "invoke-webrequest",
+            "invoke-restmethod",
+            "downloadstring",
+            "downloadfile",
+            "bitsadmin",
+            "certutil",
+        ):
+            assert forbidden not in lower, f"start.bat must not contain forbidden token {forbidden!r}"
+
+    def test_start_bat_launches_menu_and_reports_missing_python_cleanly(self, tmp_path: Path) -> None:
+        launcher = Path(__file__).resolve().parent.parent / "start.bat"
+        assert launcher.exists(), "start.bat must exist in repository root"
+        launcher_bytes = launcher.read_bytes()
+
+        # 1. Existing .venv and baseline -> launches scripts\win_sentinel_menu.ps1 even in path with spaces
+        ready_dir = tmp_path / "win sentinel test"
+        (ready_dir / ".venv" / "Scripts").mkdir(parents=True)
+        (ready_dir / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+        (ready_dir / "data").mkdir(parents=True)
+        (ready_dir / "data" / "baseline.json").write_text("{}", encoding="utf-8")
+        (ready_dir / "scripts").mkdir(parents=True)
+        (ready_dir / "scripts" / "win_sentinel_menu.ps1").write_text(
+            'Write-Output "MENU_LAUNCHED"\r\n', encoding="utf-8"
+        )
+        ready_bat = ready_dir / "start.bat"
+        ready_bat.write_bytes(launcher_bytes)
+
+        launch_proc = subprocess.run(
+            ["cmd.exe", "/c", str(ready_bat)],
+            cwd=str(ready_dir),
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert launch_proc.returncode == 0, launch_proc.stderr or launch_proc.stdout
+        assert "MENU_LAUNCHED" in launch_proc.stdout
+
+        # 2. Missing .venv and no Python on PATH -> prints friendly python.org guidance, pauses, exits 1
+        no_py_dir = tmp_path / "missing_python"
+        no_py_dir.mkdir()
+        no_py_bat = no_py_dir / "start.bat"
+        no_py_bat.write_bytes(launcher_bytes)
+        empty_path_dir = tmp_path / "empty_path"
+        empty_path_dir.mkdir()
+
+        minimal_env = {
+            "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+            "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            "PATH": str(empty_path_dir),
+        }
+        missing_proc = subprocess.run(
+            ["cmd.exe", "/c", str(no_py_bat)],
+            cwd=str(no_py_dir),
+            env=minimal_env,
+            input="\n",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert missing_proc.returncode == 1
+        combined = missing_proc.stdout + "\n" + missing_proc.stderr
+        assert "3.11" in combined
+        assert "python.org" in combined.lower()
+        assert "add python to path" in combined.lower()
+
+
+class TestReadmeDocumentation:
+    def test_readme_dual_audience_quickstart_and_v130_accuracy(self) -> None:
+        readme_path = Path(__file__).resolve().parent.parent / "README.md"
+        assert readme_path.exists(), "README.md must exist in repository root"
+
+        raw = readme_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "README.md must be UTF-8 without BOM"
+        text = raw.decode("utf-8")
+
+        # No stale placeholder URL; includes real ZIP download and git clone URLs
+        assert "<your-repo-url>" not in text
+        assert "https://github.com/Sibghat-Ullah016/win-sentinel/archive/refs/heads/main.zip" in text
+        assert "https://github.com/Sibghat-Ullah016/win-sentinel.git" in text
+
+        # Everyday Quick Start documents start.bat and ZIP extraction
+        assert "start.bat" in text
+        assert "Extract All" in text
+        assert "Python 3.11+" in text
+
+        # Layered bottom section uses collapsible <details> blocks
+        assert text.count("<details>") >= 5
+        assert text.count("<summary>") >= 5
+
+        # Preserves verified v1.3.0 CLI commands and flags
+        for flag in (
+            "win-sentinel 1.3.0",
+            "--version",
+            "--dry-run",
+            "--portable-audit",
+            "--init",
+            "--run",
+            "--bundle",
+            "--why-slow",
+            "--preflight",
+            "--fix-safe",
+            "--clean-preview",
+            "--data-dir",
+            "--json",
+        ):
+            assert flag in text, f"README.md missing v1.3.0 CLI reference {flag!r}"
+
+        # Preserves exact CSP, privacy boundaries, automation, sample playbook, and dev links
+        for fact in (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';",
+            "script-src 'sha256-...'",
+            "data/reports/*.html",
+            "data/reports/*.md",
+            "%SystemRoot%",
+            "%ProgramFiles%",
+            "%ProgramData%",
+            "register_task.ps1",
+            "-RunLevel Limited",
+            "-RunLevel Highest",
+            "-Unregister",
+            "create_shortcut.ps1",
+            "storage.windows_old_present",
+            "requirements-dev.txt",
+            r".\.venv\Scripts\pytest.exe -q",
+            r".\.venv\Scripts\ruff.exe check src tests",
+            "docs/PRD_AND_TECH_SPEC.md",
+        ):
+            assert fact in text, f"README.md missing v1.3.0 accuracy detail {fact!r}"
