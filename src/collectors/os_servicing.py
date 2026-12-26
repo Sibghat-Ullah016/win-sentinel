@@ -215,7 +215,7 @@ def collect_os_servicing() -> CheckResult:
                 Alert(
                     alert_id="servicing.pending_reboot_indicators",
                     category=AlertCategory.CONFIG,
-                    severity=AlertSeverity.INFO,
+                    severity=AlertSeverity.WARNING,
                     summary=f"{indicator_count} pending-reboot indicator(s) present",
                     evidence=f"winreg: cbs={cbs_val}, windows_update={wu_val}, file_rename={pfr_val} (advisory indicators, not absolute proof)",
                     confidence="medium",
@@ -298,8 +298,8 @@ def collect_os_servicing() -> CheckResult:
                     if f_key == s_key:
                         return True
                     continue
-                # Fallback when titles are absent (e.g., minimal event payloads)
-                if not f_key and not s_is_def:
+                # Fallback when titles are absent (single failure followed by non-Defender success)
+                if not f_key and not s_is_def and wu_count == 1:
                     return True
             return False
 
@@ -349,32 +349,43 @@ def collect_os_servicing() -> CheckResult:
                 )
             )
         else:
-            wu_ev_status = (
-                MetricStatus.CRITICAL
-                if wu_count >= 5
-                else (MetricStatus.WARNING if wu_count > 0 else MetricStatus.HEALTHY)
+            has_newer_success = (
+                wu_count > 0
+                and latest_fail is not None
+                and latest_succ is not None
+                and latest_succ[0] > latest_fail[0]
             )
-            fail_suffix = f" (last failure at {latest_fail[1]})" if latest_fail is not None else ""
-            metrics.append(
-                Metric(
-                    "servicing.windows_update_failures.7d",
-                    wu_count,
-                    "events",
-                    wu_ev_status,
-                    "eventlog:WindowsUpdateClient",
-                    f"{wu_count} Windows Update failure event(s) in last 7 days{fail_suffix}" if wu_count else "",
+            if has_newer_success and latest_fail is not None and latest_succ is not None:
+                wu_ev_status = MetricStatus.WARNING
+                wu_reason = (
+                    f"{wu_count} Windows Update failure event(s) in last 7 days — "
+                    f"newer update(s) succeeded after last failure "
+                    f"(last_failure={latest_fail[1]}, last_success={latest_succ[1]}); "
+                    "verify Update History in case a specific KB is retrying"
                 )
-            )
-            if wu_count > 0:
+                metrics.append(
+                    Metric(
+                        "servicing.windows_update_failures.7d",
+                        wu_count,
+                        "events",
+                        wu_ev_status,
+                        "eventlog:WindowsUpdateClient",
+                        wu_reason,
+                    )
+                )
                 alerts.append(
                     Alert(
                         alert_id="servicing.windows_update_failures_7d",
                         category=AlertCategory.STABILITY,
-                        severity=AlertSeverity.CRITICAL if wu_count >= 5 else AlertSeverity.WARNING,
-                        summary=f"{wu_count} Windows Update installation failure(s) in last 7 days",
+                        severity=AlertSeverity.WARNING,
+                        summary=(
+                            f"{wu_count} Windows Update installation failure(s) in last 7 days "
+                            "(newer update(s) succeeded after last failure)"
+                        ),
                         evidence=(
-                            f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count}"
-                            + (f" last_failure={latest_fail[1]}" if latest_fail is not None else "")
+                            f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count} "
+                            f"last_failure={latest_fail[1]} last_success={latest_succ[1]} "
+                            "(verify Update History in case a specific KB is retrying)"
                         ),
                         confidence="high",
                         fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
@@ -382,6 +393,40 @@ def collect_os_servicing() -> CheckResult:
                         dedup_key="servicing.windows_update_failures_7d",
                     )
                 )
+            else:
+                wu_ev_status = (
+                    MetricStatus.CRITICAL
+                    if wu_count >= 5
+                    else (MetricStatus.WARNING if wu_count > 0 else MetricStatus.HEALTHY)
+                )
+                fail_suffix = f" (last failure at {latest_fail[1]})" if latest_fail is not None else ""
+                metrics.append(
+                    Metric(
+                        "servicing.windows_update_failures.7d",
+                        wu_count,
+                        "events",
+                        wu_ev_status,
+                        "eventlog:WindowsUpdateClient",
+                        f"{wu_count} Windows Update failure event(s) in last 7 days{fail_suffix}" if wu_count else "",
+                    )
+                )
+                if wu_count > 0:
+                    alerts.append(
+                        Alert(
+                            alert_id="servicing.windows_update_failures_7d",
+                            category=AlertCategory.STABILITY,
+                            severity=AlertSeverity.CRITICAL if wu_count >= 5 else AlertSeverity.WARNING,
+                            summary=f"{wu_count} Windows Update installation failure(s) in last 7 days",
+                            evidence=(
+                                f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count}"
+                                + (f" last_failure={latest_fail[1]}" if latest_fail is not None else "")
+                            ),
+                            confidence="high",
+                            fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
+                            blast_radius=BlastRadius.SAFE,
+                            dedup_key="servicing.windows_update_failures_7d",
+                        )
+                    )
 
     # 3. Structured 7-day CBS / Servicing error events
     cbs_events, cbs_err = _query_structured_events(

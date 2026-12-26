@@ -808,6 +808,109 @@ class TestBaselineSafetyAndTrends:
         assert not any(a["alert_id"] == "servicing.windows_update_resolved" for a in report.active_alerts)
         assert any(a["alert_id"] == "servicing.windows_update_resolved" for a in report.resolved_alerts)
 
+    def test_stability_penalty_reduced_for_recovered_windows_update_warning_vs_critical(self) -> None:
+        unrecovered_snap = _make_snapshot()
+        unrecovered_snap["collectors"][4]["metrics"].append(
+            {
+                "name": "servicing.windows_update_failures.7d",
+                "value": 13,
+                "unit": "events",
+                "status": "critical",
+                "source": "eventlog:WindowsUpdateClient",
+                "reason": "13 Windows Update failure event(s) in last 7 days (last failure at 2026-12-24T11:20:59Z)",
+            }
+        )
+        unrec_rep = analyze_snapshot(unrecovered_snap)
+        assert unrec_rep.stability.status == "watch"
+        assert unrec_rep.stability.penalty_points == 10
+
+        recovered_snap = _make_snapshot()
+        recovered_snap["collectors"][4]["metrics"].append(
+            {
+                "name": "servicing.windows_update_failures.7d",
+                "value": 13,
+                "unit": "events",
+                "status": "warning",
+                "source": "eventlog:WindowsUpdateClient",
+                "reason": (
+                    "13 Windows Update failure event(s) in last 7 days — newer update(s) succeeded after last failure "
+                    "(last_failure=2026-12-24T11:20:59Z, last_success=2026-12-24T18:27:10Z); verify Update History"
+                ),
+            }
+        )
+        rec_rep = analyze_snapshot(recovered_snap)
+        assert rec_rep.stability.status == "watch"
+        assert 0 < rec_rep.stability.penalty_points < 10
+
+    def test_windows_old_and_pending_reboot_warning_alerts_do_not_degrade_health_or_stability(
+        self,
+    ) -> None:
+        snap = _make_snapshot()
+        snap["collectors"][1]["metrics"].extend(
+            [
+                {
+                    "name": "storage.windows_old.present",
+                    "value": True,
+                    "unit": "bool",
+                    "status": "warning",
+                    "source": "filesystem",
+                    "reason": "Previous Windows installation folder exists",
+                },
+                {
+                    "name": "storage.windows_old.size_gb",
+                    "value": 8.5,
+                    "unit": "GB",
+                    "status": "warning",
+                    "source": "filesystem",
+                    "reason": "Previous Windows installation folder present",
+                },
+            ]
+        )
+        snap["collectors"][1]["alerts"].append(
+            {
+                "alert_id": "storage.windows_old_present",
+                "category": "config",
+                "severity": "warning",
+                "summary": "Windows.old folder detected (~8.50 GB bounded estimate)",
+                "evidence": r"filesystem:C:\Windows.old",
+                "confidence": "high",
+                "fix_hint": "Clean Windows.old",
+                "blast_radius": "backup_first",
+                "dedup_key": "storage.windows_old_present",
+            }
+        )
+        snap["collectors"][4]["metrics"].append(
+            {
+                "name": "servicing.pending_reboot.indicator_count",
+                "value": 1,
+                "unit": "count",
+                "status": "warning",
+                "source": "winreg",
+                "reason": "1 of 3 checked pending-reboot indicators active",
+            }
+        )
+        snap["collectors"][4]["alerts"].append(
+            {
+                "alert_id": "servicing.pending_reboot_indicators",
+                "category": "config",
+                "severity": "warning",
+                "summary": "1 pending-reboot indicator(s) present",
+                "evidence": "winreg: cbs=True",
+                "confidence": "medium",
+                "fix_hint": "Restart Windows",
+                "blast_radius": "safe",
+                "dedup_key": "servicing.pending_reboot_indicators",
+            }
+        )
+
+        report = analyze_snapshot(snap)
+        assert report.health.status == "healthy"
+        assert report.stability.status == "stable"
+        assert report.stability.penalty_points == 0
+        alert_sevs = {a["alert_id"]: a["severity"] for a in report.active_alerts}
+        assert alert_sevs["storage.windows_old_present"] == "warning"
+        assert alert_sevs["servicing.pending_reboot_indicators"] == "warning"
+
 
 class TestAlertCooldownAndEscalation:
     def test_suppresses_unchanged_repeat_within_7_days_but_surfaces_escalation(self) -> None:

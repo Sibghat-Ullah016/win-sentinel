@@ -1342,6 +1342,104 @@ class TestOsServicingCollector:
         assert ind.status == MetricStatus.HEALTHY
         assert not any(a.alert_id == "servicing.pending_reboot_indicators" for a in res.alerts)
 
+    def test_windows_update_unrecovered_failures_stay_critical(self) -> None:
+        # Case A1: 6 failures with NO Id=19 -> CRITICAL metric & CRITICAL alert
+        no_success_events = [
+            {"Provider": "Microsoft-Windows-WindowsUpdateClient", "Id": 20, "TimeUtc": f"2026-12-24T1{i}:00:00Z", "Title": "-2147009278"}
+            for i in range(6)
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(no_success_events, None), ([], None)]),
+        ):
+            res_no_succ = os_servicing.collect_os_servicing()
+
+        wu_no_succ = next(m for m in res_no_succ.metrics if m.name == "servicing.windows_update_failures.7d")
+        alert_no_succ = next(a for a in res_no_succ.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert wu_no_succ.status == MetricStatus.CRITICAL
+        assert alert_no_succ.severity == AlertSeverity.CRITICAL
+
+        # Case A2: 6 failures with an older or equal Id=19 (last_success <= last_failure) -> stays CRITICAL
+        older_success_events = [
+            *no_success_events,
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T15:00:00Z",
+                "Title": "2026-12 Update (KB5143899)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(older_success_events, None), ([], None)]),
+        ):
+            res_older = os_servicing.collect_os_servicing()
+
+        wu_older = next(m for m in res_older.metrics if m.name == "servicing.windows_update_failures.7d")
+        alert_older = next(a for a in res_older.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert wu_older.status == MetricStatus.CRITICAL
+        assert alert_older.severity == AlertSeverity.CRITICAL
+
+    def test_windows_update_recovered_after_newer_event_19_downgrades_critical_to_warning(self) -> None:
+        # Case B: 6 failures followed by strictly newer Id=19 (last_success > last_failure)
+        recovered_events = [
+            *[
+                {
+                    "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                    "Id": 20 if i % 2 == 0 else 25,
+                    "TimeUtc": f"2026-12-24T1{i}:00:00Z",
+                    "Title": "-2147009278",
+                }
+                for i in range(6)
+            ],
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-24T18:27:10Z",
+                "Title": "2026-12 Update (KB5143899) (26300.10253)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(recovered_events, None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        alert = next(a for a in res.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert wu.value == 6
+        assert wu.status == MetricStatus.WARNING
+        assert "2026-12-24T15:00:00Z" in wu.reason
+        assert "2026-12-24T18:27:10Z" in wu.reason
+        assert "last_success=" in wu.reason
+
+        assert alert.severity == AlertSeverity.WARNING
+        assert "newer update" in alert.summary.lower()
+        assert "succeeded" in alert.summary.lower()
+        assert "last_failure=2026-12-24T15:00:00Z" in alert.evidence
+        assert "last_success=2026-12-24T18:27:10Z" in alert.evidence
+        assert "update history" in alert.evidence.lower() or "update history" in wu.reason.lower()
+
+    def test_pending_reboot_alert_severity_matches_warning_metric(self) -> None:
+        with (
+            patch(
+                "src.collectors.os_servicing._check_reg_key_exists",
+                side_effect=[(True, MetricStatus.HEALTHY, ""), (False, MetricStatus.HEALTHY, "")],
+            ),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[([], None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing()
+
+        ind = next(m for m in res.metrics if m.name == "servicing.pending_reboot.indicator_count")
+        alert = next(a for a in res.alerts if a.alert_id == "servicing.pending_reboot_indicators")
+        assert ind.status == MetricStatus.WARNING
+        assert alert.severity == AlertSeverity.WARNING
+        assert alert.category.value == "config"
+
 
 class TestSecurityTasksCollector:
     def test_defender_keeps_rtp_and_tamper_separate_and_preserves_unavailable(self) -> None:

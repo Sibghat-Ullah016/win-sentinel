@@ -355,17 +355,30 @@ def _assess_stability(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
 
     for metric_name, per_event, cap, label in servicing_specs:
         metric_obj = metrics.get(metric_name)
+        m_status = str(metric_obj.get("status") or "") if isinstance(metric_obj, dict) else ""
         # Skip resolved Windows Update failures (marked healthy by later Event ID 19)
-        if isinstance(metric_obj, dict) and str(metric_obj.get("status") or "") == "healthy":
+        if m_status == "healthy":
             continue
         val = _as_number(metric_obj)
         if val is None:
             continue
         count = int(val)
         if count > 0:
-            pts = min(count * per_event, cap)
-            penalty_points += pts
-            reasons.append(f"{count} {label} (+{pts} capped/{cap})")
+            reason_low = str(metric_obj.get("reason") or "").lower() if isinstance(metric_obj, dict) else ""
+            is_recovered_wu = (
+                metric_name == "servicing.windows_update_failures.7d"
+                and m_status == "warning"
+                and ("last_success=" in reason_low or "newer update" in reason_low or count >= 5)
+            )
+            if is_recovered_wu:
+                eff_per_event, eff_cap = 1, 3
+                pts = min(count * eff_per_event, eff_cap)
+                penalty_points += pts
+                reasons.append(f"{count} {label} — newer update(s) succeeded (+{pts} capped/{eff_cap})")
+            else:
+                pts = min(count * per_event, cap)
+                penalty_points += pts
+                reasons.append(f"{count} {label} (+{pts} capped/{cap})")
 
     if penalty_points >= 30:
         return DomainAssessment(status="unstable", reasons=reasons, penalty_points=penalty_points)

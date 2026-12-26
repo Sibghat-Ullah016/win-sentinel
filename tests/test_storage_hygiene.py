@@ -568,6 +568,9 @@ class TestBoundedCulpritScan:
         assert len(alerts) == 1
         alert = alerts[0]
         assert alert.alert_id == "storage.windows_old_present"
+        assert alert.severity == AlertSeverity.WARNING
+        assert alert.category.value == "config"
+        assert all(m.status == MetricStatus.WARNING for m in _metrics)
         assert "ms-settings:storagesense" in alert.fix_hint
         assert "cleanmgr" in alert.fix_hint.lower()
         assert "clean up system files" in alert.fix_hint.lower()

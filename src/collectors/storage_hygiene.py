@@ -477,7 +477,7 @@ def _collect_windows_old(system_drive: str | None = None) -> tuple[list[Metric],
         Alert(
             alert_id="storage.windows_old_present",
             category=AlertCategory.CONFIG,
-            severity=AlertSeverity.INFO,
+            severity=AlertSeverity.WARNING,
             summary=f"Windows.old folder detected (~{size_gb:.2f} GB bounded estimate)",
             evidence=f"filesystem:{win_old_path}: {scan_note}",
             confidence="medium" if (stats.hit_depth_cap or stats.hit_file_cap) else "high",
