@@ -85,7 +85,7 @@ class TestHtmlXssProtection:
 
         assert (
             '<meta http-equiv="Content-Security-Policy" '
-            "content=\"default-src 'none'; style-src 'unsafe-inline';\">"
+            "content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">"
         ) in html_out
         # Zero raw script tags or unescaped HTML injection payloads
         assert "<script>" not in html_out.lower()
@@ -98,6 +98,70 @@ class TestHtmlXssProtection:
         # Zero external CDN or remote asset references
         assert "http://" not in html_out.lower()
         assert "https://" not in html_out.lower()
+
+    def test_html_csp_enforces_base_uri_and_form_action_none_with_and_without_copy_script(self) -> None:
+        import base64
+        import hashlib
+        import re
+
+        # 1. Without copy buttons
+        no_copy_snap = _sample_xss_and_sensitive_snapshot()
+        no_copy_html = render_html_report(no_copy_snap, analysis=analyze_snapshot(no_copy_snap))
+        assert (
+            '<meta http-equiv="Content-Security-Policy" '
+            "content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">"
+        ) in no_copy_html
+        assert "script-src" not in no_copy_html
+
+        # 2. With playbook copy buttons
+        copy_snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-26T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 3,
+                            "unit": "events",
+                            "status": "warning",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "3 failures",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "3 Windows Update failures in last 7 days",
+                            "evidence": "eventlog:WindowsUpdateClient count=3",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        copy_html = render_html_report(copy_snap, analysis=analyze_snapshot(copy_snap))
+        script_match = re.search(r"<script>(.*?)</script>", copy_html, flags=re.DOTALL)
+        assert script_match is not None
+        expected_hash = base64.b64encode(
+            hashlib.sha256(script_match.group(1).encode("utf-8")).digest()
+        ).decode("ascii")
+        assert (
+            '<meta http-equiv="Content-Security-Policy" '
+            f"content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{expected_hash}'; "
+            "base-uri 'none'; form-action 'none';\">"
+        ) in copy_html
 
     def test_executive_html_report_has_redaction_hero_verdict_kpis_and_collapsed_details(
         self,
@@ -776,6 +840,131 @@ class TestRedactedZipBundle:
                 tmp_path / "tiny.zip",
                 max_bundle_bytes=100,
             )
+
+    @pytest.mark.parametrize("adv_host", ["Surface", "card"])
+    def test_export_bundle_adversarial_username_and_hostname_preserve_html_css_js_and_csp_hash(
+        self, tmp_path: Path, adv_host: str
+    ) -> None:
+        import base64
+        import hashlib
+        import re
+
+        adv_user = "copy"
+        snapshot = {
+            "schema_version": 1,
+            "collected_at": "2026-12-26T10:00:00Z",
+            "mode": "bundle",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 150,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 4,
+                            "unit": "events",
+                            "status": "warning",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": rf"Update failure for C:\Users\{adv_user}\AppData on {adv_host}",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": f"4 Windows Update failures for user={adv_user} on host={adv_host}",
+                            "evidence": rf"Path C:\Users\{adv_user}\Logs on {adv_host} ip=192.168.10.25",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        analysis = analyze_snapshot(snapshot)
+        out_zip = tmp_path / f"bundle_{adv_host}.zip"
+
+        export_redacted_bundle(
+            snapshot,
+            analysis,
+            out_zip,
+            username=adv_user,
+            computer_name=adv_host,
+        )
+
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            html_out = zf.read("report.html").decode("utf-8")
+
+        # 1. Data fields are redacted AND HTML-escaped (&lt;USER&gt; / &lt;HOST&gt;), with zero raw tags
+        assert "&lt;USER&gt;" in html_out
+        assert "&lt;HOST&gt;" in html_out
+        assert "<USER>" not in html_out
+        assert "<HOST>" not in html_out
+        assert "192.168.10.25" not in html_out
+        assert rf"C:\Users\{adv_user}" not in html_out
+
+        # 2. CSS variables/classes and HTML structure remain completely intact
+        style_match = re.search(r"<style>(.*?)</style>", html_out, flags=re.DOTALL)
+        assert style_match is not None
+        css = style_match.group(1)
+        assert "--surface:" in css
+        assert ".card" in css
+        assert ".copy-btn" in css
+        assert 'class="card' in html_out
+        assert 'class="copy-btn"' in html_out
+
+        # 3. Inline copy script and its exact CSP sha256 hash remain byte-for-byte intact
+        script_match = re.search(r"<script>(.*?)</script>", html_out, flags=re.DOTALL)
+        assert script_match is not None
+        script_body = script_match.group(1)
+        assert 'closest(".copy-btn")' in script_body
+        expected_hash = base64.b64encode(
+            hashlib.sha256(script_body.encode("utf-8")).digest()
+        ).decode("ascii")
+        assert (
+            '<meta http-equiv="Content-Security-Policy" '
+            f"content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{expected_hash}'; "
+            "base-uri 'none'; form-action 'none';\">"
+        ) in html_out
+
+    def test_validate_bundle_output_path_rejects_dangling_symlink_and_relative_cwd_symlink_ancestor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.reporter import _validate_bundle_output_path
+
+        # 1. Dangling symlink at target path (exists() is False, is_symlink() is True)
+        dangling_target = tmp_path / "dangling_bundle.zip"
+        assert not dangling_target.exists()
+        real_is_symlink = Path.is_symlink
+
+        def _fake_is_symlink(self_path: Path) -> bool:
+            if self_path == dangling_target:
+                return True
+            return real_is_symlink(self_path)
+
+        with patch.object(Path, "is_symlink", _fake_is_symlink):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected as bundle output target"):
+                _validate_bundle_output_path(dangling_target)
+
+        # 2. Relative output path with symlink/junction ancestor ABOVE Path.cwd()
+        sym_ancestor = tmp_path / "sym_ancestor"
+        workspace_dir = sym_ancestor / "workspace"
+        workspace_dir.mkdir(parents=True)
+        monkeypatch.chdir(workspace_dir)
+
+        rel_target = Path("bundles") / "audit.zip"
+        with patch(
+            "src.reporter._is_reparse_or_symlink",
+            side_effect=lambda p: p == sym_ancestor,
+        ):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected in bundle output parent"):
+                _validate_bundle_output_path(rel_target)
 
 
 class TestCliPhase4Features:

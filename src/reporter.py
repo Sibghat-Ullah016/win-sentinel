@@ -1954,13 +1954,39 @@ def render_html_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
     analysis: AnalysisReport | dict[str, Any] | None = None,
+    *,
+    username: str | None = None,
+    computer_name: str | None = None,
+    strict_ipv4: bool = False,
 ) -> str:
     """Render an offline-first, strictly redacted & HTML-escaped executive HTML report."""
     # Redact all dynamic fields before HTML escaping (preserves driver versions via redact_payload)
-    safe_snapshot = redact_payload(snapshot)
+    safe_snapshot = redact_payload(
+        snapshot,
+        username=username,
+        computer_name=computer_name,
+        strict_ipv4=strict_ipv4,
+    )
     raw_analysis = _normalize_analysis(analysis)
-    analysis_dict = redact_payload(raw_analysis) if raw_analysis is not None else None
-    safe_notes = [redact_text(str(n), redact_ipv4=False) for n in notes]
+    analysis_dict = (
+        redact_payload(
+            raw_analysis,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=strict_ipv4,
+        )
+        if raw_analysis is not None
+        else None
+    )
+    safe_notes = [
+        redact_text(
+            str(n),
+            username=username,
+            computer_name=computer_name,
+            redact_ipv4=strict_ipv4,
+        )
+        for n in notes
+    ]
 
     mode = _esc(safe_snapshot.get("mode", "audit"))
     raw_collected = str(safe_snapshot.get("collected_at", ""))
@@ -2300,9 +2326,10 @@ def render_html_report(
     body_parts.append("</div>")
 
     csp_content = (
-        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{_HTML_COPY_JS_SHA256}';"
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{_HTML_COPY_JS_SHA256}'; "
+        "base-uri 'none'; form-action 'none';"
         if has_copy_buttons
-        else "default-src 'none'; style-src 'unsafe-inline';"
+        else "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"
     )
     parts: list[str] = [
         "<!DOCTYPE html>",
@@ -2367,10 +2394,11 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 def _validate_bundle_output_path(out_path: Path) -> None:
     if ".." in out_path.parts:
         raise ValueError("Path traversal ('..') is not allowed in bundle output path")
-    if out_path.exists() and _is_reparse_or_symlink(out_path):
+    anchored = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
+    if _is_reparse_or_symlink(anchored):
         raise ValueError("Symlink or reparse point rejected as bundle output target")
-    for parent in (out_path.parent, *out_path.parent.parents):
-        if parent.exists() and _is_reparse_or_symlink(parent):
+    for parent in anchored.parents:
+        if _is_reparse_or_symlink(parent):
             raise ValueError(f"Symlink or reparse point rejected in bundle output parent: {parent}")
 
 
@@ -2414,15 +2442,13 @@ def export_redacted_bundle(
         computer_name=computer_name,
         redact_ipv4=False,
     )
-    html_text = redact_text(
-        render_html_report(
-            redacted_snapshot,
-            notes=("Redacted shareable diagnostic bundle (usernames, hostnames, IPs, MACs, serials removed).",),
-            analysis=redacted_analysis,
-        ),
+    html_text = render_html_report(
+        redacted_snapshot,
+        notes=("Redacted shareable diagnostic bundle (usernames, hostnames, IPs, MACs, serials removed).",),
+        analysis=redacted_analysis,
         username=username,
         computer_name=computer_name,
-        redact_ipv4=False,
+        strict_ipv4=True,
     )
     snapshot_bytes = (json.dumps(redacted_snapshot, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     md_bytes = md_text.encode("utf-8")
