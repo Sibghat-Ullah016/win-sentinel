@@ -155,6 +155,8 @@ function New-EventTriggerCim {
         [Parameter(Mandatory = $true)][string]$SubscriptionXml,
         [string]$Delay = "PT2M"
     )
+    # Function-scoped: prevents CimCmdlets module auto-import from printing Set-Alias WhatIf noise
+    $WhatIfPreference = $false
     $cimClass = Get-CimClass -ClassName "MSFT_TaskEventTrigger" -Namespace "Root/Microsoft/Windows/TaskScheduler"
     $trigger = New-CimInstance -CimClass $cimClass -ClientOnly
     $trigger.Subscription = $SubscriptionXml
@@ -192,40 +194,40 @@ if ($Register) {
     $ServicingSubscription = "<QueryList><Query Id='0' Path='Setup'><Select Path='Setup'>*[System[Provider[@Name='Microsoft-Windows-Servicing'] and (EventID=2)]]</Select></Query></QueryList>"
     $CrashSubscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41)]]</Select></Query></QueryList>"
 
+    $Action = New-ScheduledTaskAction `
+        -Execute $QuotedPythonExe `
+        -Argument "-m src.main --run --notify" `
+        -WorkingDirectory $RepoRoot
+
+    $WeeklyTrigger = New-ScheduledTaskTrigger `
+        -Weekly `
+        -DaysOfWeek $DayOfWeek `
+        -At $ParsedTime
+
+    $ServicingTrigger = New-EventTriggerCim -SubscriptionXml $ServicingSubscription -Delay "PT5M"
+    $CrashTrigger = New-EventTriggerCim -SubscriptionXml $CrashSubscription -Delay "PT2M"
+
+    # Omitting -AllowStartIfOnBatteries keeps DisallowStartIfOnBatteries = $true by default.
+    $Settings = New-ScheduledTaskSettingsSet `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
+        -MultipleInstances IgnoreNew `
+        -DontStopIfGoingOnBatteries
+
+    $Principal = New-ScheduledTaskPrincipal `
+        -UserId $CurrentUser `
+        -LogonType Interactive `
+        -RunLevel $RunLevel
+
     Write-Output "Task Name         : $TaskName"
     Write-Output "Triggers          : (1) Weekly $DayOfWeek at $Time | (2) Post-OS-Servicing Setup/Microsoft-Windows-Servicing EventID=2 (PT5M) | (3) Post-Crash Kernel-Power EventID=41 (PT2M)"
     Write-Output "Command           : $QuotedPythonExe -m src.main --run --notify"
     Write-Output "Working Directory : $RepoRoot"
-    Write-Output "Battery Policy    : DisallowStartIfOnBatteries, DontStopIfGoingOnBatteries"
-    Write-Output "Concurrency       : MultipleInstances = IgnoreNew"
+    Write-Output "Battery Policy    : DisallowStartIfOnBatteries=$($Settings.DisallowStartIfOnBatteries), DontStopIfGoingOnBatteries (StopIfGoingOnBatteries=$($Settings.StopIfGoingOnBatteries))"
+    Write-Output "Concurrency       : MultipleInstances = $($Settings.MultipleInstances)"
     Write-Output "Run Level         : $RunLevel (invisible pythonw.exe scheduled runs after registration) for user '$CurrentUser'"
 
     if ($PSCmdlet.ShouldProcess($TaskName, "Register event-driven win-sentinel audit ($DayOfWeek at $Time, RunLevel=$RunLevel)")) {
-        $Action = New-ScheduledTaskAction `
-            -Execute $QuotedPythonExe `
-            -Argument "-m src.main --run --notify" `
-            -WorkingDirectory $RepoRoot
-
-        $WeeklyTrigger = New-ScheduledTaskTrigger `
-            -Weekly `
-            -DaysOfWeek $DayOfWeek `
-            -At $ParsedTime
-
-        $ServicingTrigger = New-EventTriggerCim -SubscriptionXml $ServicingSubscription -Delay "PT5M"
-        $CrashTrigger = New-EventTriggerCim -SubscriptionXml $CrashSubscription -Delay "PT2M"
-
-        $Settings = New-ScheduledTaskSettingsSet `
-            -StartWhenAvailable `
-            -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
-            -MultipleInstances IgnoreNew `
-            -DisallowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries
-
-        $Principal = New-ScheduledTaskPrincipal `
-            -UserId $CurrentUser `
-            -LogonType Interactive `
-            -RunLevel $RunLevel
-
         Register-ScheduledTask `
             -TaskName $TaskName `
             -Action $Action `

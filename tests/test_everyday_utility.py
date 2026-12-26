@@ -1381,3 +1381,87 @@ class TestPr2PowerShellScripts:
         for line in menu_text.splitlines():
             if "-EncodedCommand" in line:
                 assert "Bypass" not in line, f"Unnecessary -ExecutionPolicy Bypass with -EncodedCommand: {line}"
+
+    def test_register_task_cmdlet_parameters_exist_via_get_command_and_settings_default_disallow_battery(
+        self,
+    ) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        reg_script = scripts_dir / "register_task.ps1"
+        reg_text = reg_script.read_text(encoding="utf-8")
+
+        # 1. Every named parameter passed to any ScheduledTask cmdlet in register_task.ps1
+        #    must exist in live Get-Command metadata (prevents ParameterBindingException)
+        ps_validate_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{reg_script}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { Write-Error 'Parse failed'; exit 2 }; "
+            "$cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true); "
+            "$bad = New-Object System.Collections.Generic.List[string]; "
+            "$checked = 0; "
+            "foreach ($c in $cmds) { "
+            "  $name = $c.GetCommandName(); "
+            "  if ($name -notmatch '^(New|Register|Get|Unregister)-ScheduledTask') { continue }; "
+            "  $cmdInfo = Get-Command -Name $name -ErrorAction Stop; "
+            "  foreach ($el in $c.CommandElements) { "
+            "    if ($el -is [System.Management.Automation.Language.CommandParameterAst]) { "
+            "      $checked++; "
+            "      if (-not $cmdInfo.Parameters.ContainsKey($el.ParameterName)) { "
+            "        $bad.Add(\"$name -$($el.ParameterName)\"); "
+            "      } "
+            "    } "
+            "  } "
+            "}; "
+            "if ($checked -eq 0) { Write-Error 'No ScheduledTask parameters inspected'; exit 3 }; "
+            "if ($bad.Count -gt 0) { Write-Output ('INVALID_PARAMS:' + ($bad -join ', ')); exit 1 }; "
+            "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) "
+            "-MultipleInstances IgnoreNew -DontStopIfGoingOnBatteries; "
+            "Write-Output ('OK checked=' + $checked + ' DisallowStartIfOnBatteries=' + $s.DisallowStartIfOnBatteries "
+            "+ ' StopIfGoingOnBatteries=' + $s.StopIfGoingOnBatteries + ' MultipleInstances=' + $s.MultipleInstances)"
+        )
+        validate_proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_validate_cmd],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert validate_proc.returncode == 0, validate_proc.stdout or validate_proc.stderr
+        assert "DisallowStartIfOnBatteries=True" in validate_proc.stdout
+        assert "StopIfGoingOnBatteries=False" in validate_proc.stdout
+        assert "MultipleInstances=IgnoreNew" in validate_proc.stdout
+
+        # 2. Read-only task objects must be constructed BEFORE $PSCmdlet.ShouldProcess so -WhatIf validates them
+        should_process_idx = reg_text.index("$PSCmdlet.ShouldProcess($TaskName, \"Register")
+        for ctor in (
+            "New-ScheduledTaskAction",
+            "New-ScheduledTaskTrigger",
+            "New-EventTriggerCim -SubscriptionXml",
+            "New-ScheduledTaskSettingsSet",
+            "New-ScheduledTaskPrincipal",
+        ):
+            assert reg_text.index(ctor) < should_process_idx, (
+                f"{ctor} must be constructed before ShouldProcess so -WhatIf validates its parameters"
+            )
+        assert reg_text.index("Register-ScheduledTask") > should_process_idx
+
+        # 3. Live -Register -WhatIf constructs the settings object and reports DisallowStartIfOnBatteries=True
+        whatif_proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(reg_script),
+                "-Register",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert whatif_proc.returncode == 0, whatif_proc.stderr or whatif_proc.stdout
+        assert "DisallowStartIfOnBatteries=True" in whatif_proc.stdout
+        assert "StopIfGoingOnBatteries=False" in whatif_proc.stdout
