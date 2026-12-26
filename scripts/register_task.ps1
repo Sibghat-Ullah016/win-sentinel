@@ -1,10 +1,11 @@
 <#
 .SYNOPSIS
-    Register or unregister an elevated, event-driven local Windows Scheduled Task for win-sentinel.
+    Register or unregister an event-driven local Windows Scheduled Task for win-sentinel.
 
 .DESCRIPTION
-    Configures a battery-aware Windows Task Scheduler job (default RunLevel Highest after a one-time
-    Admin approval during -Register) that runs invisibly via pythonw.exe with full hardware telemetry visibility:
+    Configures a battery-aware Windows Task Scheduler job (default RunLevel Limited for safety on
+    user-writable workspaces; optional -RunLevel Highest for Administrator/SYSTEM-locked directories)
+    that runs invisibly via pythonw.exe:
         .venv\Scripts\pythonw.exe -m src.main --run --notify
     Attaches 3 native triggers (zero background daemon):
       1. Weekly schedule (default Sunday at 10:00 AM)
@@ -32,7 +33,7 @@ param(
     [ValidatePattern("^([01]\d|2[0-3]):[0-5]\d$")]
     [string]$Time = "10:00",
     [ValidateSet("Highest", "Limited")]
-    [string]$RunLevel = "Highest"
+    [string]$RunLevel = "Limited"
 )
 
 Set-StrictMode -Version Latest
@@ -57,6 +58,98 @@ function Test-IsAdministrator {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-HasReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $false
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Assert-ElevatedWorkspaceHardened {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRootPath,
+        [Parameter(Mandatory = $true)][string]$PythonExePath
+    )
+    $allowedAdminSids = @(
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    )
+    $allowedAdminNames = @(
+        "NT AUTHORITY\SYSTEM",
+        "BUILTIN\Administrators",
+        "NT SERVICE\TrustedInstaller"
+    )
+    # Atomic write/delete/ACL-change bits only (never composite Modify/FullControl, which include Read/Execute bits)
+    $dangerousWriteMask = (
+        [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+        [System.Security.AccessControl.FileSystemRights]::CreateFiles -bor
+        [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+        [System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor
+        [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+        [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+        [System.Security.AccessControl.FileSystemRights]::Delete -bor
+        [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
+    $dangerousInt = ([int64]([int]$dangerousWriteMask)) -bor 0x10000000 -bor 0x40000000
+
+    $pathsToCheck = @(
+        $RepoRootPath,
+        $PythonExePath,
+        (Join-Path $RepoRootPath ".venv"),
+        (Join-Path $RepoRootPath "src")
+    )
+
+    $unsafeFindings = New-Object System.Collections.Generic.List[string]
+    foreach ($checkPath in $pathsToCheck) {
+        if (-not (Test-Path -LiteralPath $checkPath)) {
+            throw "Refusing -RunLevel Highest: required workspace path is missing: '$checkPath'."
+        }
+        if (Test-HasReparsePoint -Path $checkPath) {
+            throw "Refusing -RunLevel Highest: NTFS symlink or reparse point detected at '$checkPath'. Elevated scheduled tasks cannot target symlinked paths. Use '-RunLevel Limited' or install into a hardened local directory."
+        }
+        $acl = Get-Acl -LiteralPath $checkPath
+        foreach ($rule in $acl.Access) {
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                continue
+            }
+            $rightsInt = [int64]([int]$rule.FileSystemRights)
+            if (($rightsInt -band $dangerousInt) -eq 0) {
+                continue
+            }
+            $idName = $rule.IdentityReference.Value
+            $sidValue = $null
+            try {
+                $sidValue = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } catch {
+                $sidValue = $null
+            }
+            $isAllowed = (
+                ($null -ne $sidValue -and $allowedAdminSids -contains $sidValue) -or
+                ($allowedAdminNames -contains $idName)
+            )
+            if (-not $isAllowed) {
+                $unsafeFindings.Add("'$checkPath' grants $($rule.FileSystemRights) to '$idName'")
+            }
+        }
+    }
+
+    if ($unsafeFindings.Count -gt 0) {
+        $sample = ($unsafeFindings | Select-Object -Unique -First 4) -join "; "
+        throw (
+            "Refusing -RunLevel Highest: workspace is user-writable (Local Privilege Escalation risk - " +
+            "non-privileged identities can modify code executed as Administrator). " +
+            "Unsafe NTFS ACL(s): $sample. " +
+            "Recommendation: use '-RunLevel Limited' for user-writable dev folders, or move win-sentinel to an " +
+            "Administrators/SYSTEM-only directory (e.g., '%ProgramFiles%\win-sentinel') and lock down NTFS ACLs before using '-RunLevel Highest'."
+        )
+    }
+}
+
 function New-EventTriggerCim {
     param(
         [Parameter(Mandatory = $true)][string]$SubscriptionXml,
@@ -74,12 +167,19 @@ if ($Register) {
     if (-not (Test-Path -LiteralPath $PythonExe)) {
         throw "Virtual environment Python not found at '$PythonwExe' or '$PythonCliExe'. Create .venv and install requirements.txt first."
     }
+    if ($PythonExe -match '["'']') {
+        throw "Refusing unsafe Python executable path containing quotes: '$PythonExe'"
+    }
+    $QuotedPythonExe = "`"$PythonExe`""
 
-    if ($RunLevel -eq "Highest" -and -not (Test-IsAdministrator)) {
-        if ($WhatIfPreference) {
-            Write-Warning "Current terminal is not elevated. Previewing -WhatIf only; re-run PowerShell as Administrator (or pass -RunLevel Limited) to register with -RunLevel Highest."
-        } else {
-            throw "Registering with -RunLevel Highest requires an Administrator PowerShell terminal. Right-click PowerShell -> 'Run as administrator' and re-run, or pass '-RunLevel Limited' for a non-elevated task."
+    if ($RunLevel -eq "Highest") {
+        Assert-ElevatedWorkspaceHardened -RepoRootPath $RepoRoot -PythonExePath $PythonExe
+        if (-not (Test-IsAdministrator)) {
+            if ($WhatIfPreference) {
+                Write-Warning "Current terminal is not elevated. Previewing -WhatIf only; re-run PowerShell as Administrator (or pass -RunLevel Limited) to register with -RunLevel Highest."
+            } else {
+                throw "Registering with -RunLevel Highest requires an Administrator PowerShell terminal. Right-click PowerShell -> 'Run as administrator' and re-run, or pass '-RunLevel Limited' for a non-elevated task."
+            }
         }
     }
 
@@ -94,7 +194,7 @@ if ($Register) {
 
     Write-Output "Task Name         : $TaskName"
     Write-Output "Triggers          : (1) Weekly $DayOfWeek at $Time | (2) Post-OS-Servicing Setup/Microsoft-Windows-Servicing EventID=2 (PT5M) | (3) Post-Crash Kernel-Power EventID=41 (PT2M)"
-    Write-Output "Command           : `"$PythonExe`" -m src.main --run --notify"
+    Write-Output "Command           : $QuotedPythonExe -m src.main --run --notify"
     Write-Output "Working Directory : $RepoRoot"
     Write-Output "Battery Policy    : DisallowStartIfOnBatteries, DontStopIfGoingOnBatteries"
     Write-Output "Concurrency       : MultipleInstances = IgnoreNew"
@@ -102,7 +202,7 @@ if ($Register) {
 
     if ($PSCmdlet.ShouldProcess($TaskName, "Register event-driven win-sentinel audit ($DayOfWeek at $Time, RunLevel=$RunLevel)")) {
         $Action = New-ScheduledTaskAction `
-            -Execute $PythonExe `
+            -Execute $QuotedPythonExe `
             -Argument "-m src.main --run --notify" `
             -WorkingDirectory $RepoRoot
 

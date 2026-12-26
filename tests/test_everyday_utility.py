@@ -1191,3 +1191,97 @@ class TestPr2PowerShellScripts:
         )
         assert eof_run.returncode == 0, eof_run.stderr or eof_run.stdout
         assert "null-valued expression" not in (eof_run.stderr or "").lower()
+
+    def test_register_task_defaults_limited_enforces_highest_acl_and_reparse_guards_and_quotes_python_exe(
+        self,
+    ) -> None:
+        import re
+
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        reg_script = scripts_dir / "register_task.ps1"
+        reg_text = reg_script.read_text(encoding="utf-8")
+
+        # 1. Default -RunLevel must be "Limited"
+        assert re.search(r'\[string\]\$RunLevel\s*=\s*"Limited"', reg_text) is not None
+
+        # 2. Must check ReparsePoint + Get-Acl + privileged SIDs for -RunLevel Highest
+        assert "ReparsePoint" in reg_text
+        assert "Get-Acl" in reg_text
+        assert "S-1-5-18" in reg_text
+        assert "S-1-5-32-544" in reg_text
+
+        # 3. Must safely quote PythonExe in New-ScheduledTaskAction -Execute
+        assert re.search(r"-Execute\s+\$PythonExe\b", reg_text) is None
+        assert re.search(r"-Execute\s+\$QuotedPythonExe\b", reg_text) is not None
+
+        # 4. Default -Register -WhatIf must succeed cleanly with RunLevel Limited
+        limited_whatif = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(reg_script),
+                "-Register",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert limited_whatif.returncode == 0, limited_whatif.stderr or limited_whatif.stdout
+        assert "Run Level         : Limited" in limited_whatif.stdout
+
+        # 5. -Register -RunLevel Highest -WhatIf must reject a user-writable workspace
+        highest_whatif = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(reg_script),
+                "-Register",
+                "-RunLevel",
+                "Highest",
+                "-WhatIf",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        combined = (highest_whatif.stdout + "\n" + highest_whatif.stderr).lower()
+        assert highest_whatif.returncode != 0
+        assert "limited" in combined
+        assert "writable" in combined or "acl" in combined or "reparse" in combined
+        # Read-only ACEs (e.g. BUILTIN\Users ReadAndExecute) must NOT be falsely flagged as writable
+        assert "readandexecute" not in combined
+
+    def test_menu_script_hardens_elevated_open_reparse_guard_and_removes_encoded_command_bypass(
+        self,
+    ) -> None:
+        import re
+
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        menu_script = scripts_dir / "win_sentinel_menu.ps1"
+        menu_text = menu_script.read_text(encoding="utf-8")
+
+        # 1. Elevated invocations must NEVER pass --open (avoid spawning browser as Administrator)
+        elevated_calls = re.findall(r"Invoke-SentinelElevated\b[^\r\n]*", menu_text)
+        assert elevated_calls, "Expected at least one Invoke-SentinelElevated call"
+        for call_line in elevated_calls:
+            assert "--open" not in call_line, f"Elevated call must not pass --open: {call_line}"
+
+        # 2. Report launcher checks ReparsePoint before Start-Process
+        assert "ReparsePoint" in menu_text
+        assert "Open-LatestHtmlReport" in menu_text
+
+        # 3. Unnecessary -ExecutionPolicy Bypass removed from -EncodedCommand Start-Process
+        for line in menu_text.splitlines():
+            if "-EncodedCommand" in line:
+                assert "Bypass" not in line, f"Unnecessary -ExecutionPolicy Bypass with -EncodedCommand: {line}"
