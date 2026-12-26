@@ -23,7 +23,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
-from src.utils import is_running_as_admin
+from src.utils import get_powercfg_exe, is_running_as_admin
 
 
 def is_admin() -> bool:
@@ -533,7 +533,7 @@ def _collect_battery_via_powercfg() -> tuple[float | None, float | None, int | N
     xml_path = tmp_dir / "battery_report.xml"
     try:
         _out, err = run_command_text(
-            ["powercfg", "/batteryreport", "/xml", "/output", str(xml_path)]
+            [get_powercfg_exe(), "/batteryreport", "/xml", "/output", str(xml_path)]
         )
         if err is not None:
             return None, None, None, f"powercfg /batteryreport failed: {err}"

@@ -19,6 +19,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+from src.utils import get_powercfg_exe
 
 _FAST_STARTUP_SUBKEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
 _GUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
@@ -66,7 +67,7 @@ def _collect_power_config() -> tuple[list[Metric], list[Alert], list[str]]:
     errors: list[str] = []
 
     # Active power plan (parse invariant GUID, never rely on localized label text alone)
-    scheme_out, scheme_err = run_command_text(["powercfg", "/getactivescheme"])
+    scheme_out, scheme_err = run_command_text([get_powercfg_exe(), "/getactivescheme"])
     if scheme_err is not None or scheme_out is None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -116,7 +117,7 @@ def _collect_power_config() -> tuple[list[Metric], list[Alert], list[str]]:
 
     # PCIe ASPM (AC and DC) via hex setting indices (locale-independent)
     aspm_out, aspm_err = run_command_text(
-        ["powercfg", "/q", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"]
+        [get_powercfg_exe(), "/q", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"]
     )
     if aspm_err is not None or aspm_out is None:
         status = (

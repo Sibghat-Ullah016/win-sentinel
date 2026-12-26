@@ -7,7 +7,6 @@ import json
 import os
 import re
 import socket
-import stat
 import tempfile
 import zipfile
 from collections.abc import Sequence
@@ -18,6 +17,7 @@ from typing import Any
 from src.analyzer import AnalysisReport
 from src.fix_guides import get_fix_guide
 from src.models import SCHEMA_VERSION, utc_now_iso
+from src.utils import is_reparse_or_symlink, validate_safe_write_path
 
 MAX_BUNDLE_BYTES: int = 5_000_000
 BUNDLE_ALLOWLIST: tuple[str, ...] = (
@@ -2352,6 +2352,7 @@ def render_html_report(
 
 def atomic_write_text(path: Path, content: str) -> Path:
     """Atomically write UTF-8 (no BOM) text via a same-directory temp file and os.replace."""
+    validate_safe_write_path(path, label="report")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -2379,16 +2380,7 @@ def atomic_write_text(path: Path, content: str) -> Path:
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        if hasattr(path, "is_junction") and path.is_junction():
-            return True
-        st = os.lstat(path)
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-        return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
-    except OSError:
-        return False
+    return is_reparse_or_symlink(path)
 
 
 def _validate_bundle_output_path(out_path: Path) -> None:

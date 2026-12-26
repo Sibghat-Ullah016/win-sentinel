@@ -2183,3 +2183,112 @@ class TestSchedulerScriptSyntax:
         script_text = script_path.read_text(encoding="utf-8")
         assert "WindowsIdentity]::GetCurrent().Name" in script_text
         assert "InvariantCulture" in script_text
+
+
+class TestDataDirSymlinkGuards:
+    def test_atomic_write_json_and_text_refuse_symlink_target_and_symlinked_ancestors(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+        import stat as stat_mod
+        from unittest.mock import MagicMock
+
+        from src.reporter import atomic_write_text
+        from src.storage import atomic_write_json
+
+        # 1. Dangling symlink target (does not exist on disk) rejected by atomic_write_json & atomic_write_text
+        dangling_json = tmp_path / "dangling_state.json"
+        dangling_html = tmp_path / "dangling_report.html"
+        real_is_symlink = Path.is_symlink
+
+        def _fake_is_symlink(self_path: Path) -> bool:
+            if self_path in (dangling_json, dangling_html):
+                return True
+            return real_is_symlink(self_path)
+
+        with patch.object(Path, "is_symlink", _fake_is_symlink):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                atomic_write_json(dangling_json, {"schema_version": 1})
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                atomic_write_text(dangling_html, "<html></html>")
+
+        # 2. Junction/reparse-point data/ ancestor (mocked via os.lstat FILE_ATTRIBUTE_REPARSE_POINT)
+        junction_data = tmp_path / "data_junction"
+        junction_data.mkdir()
+        real_lstat = os.lstat
+        reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+        def _fake_lstat(p, *args, **kwargs):
+            st = real_lstat(p, *args, **kwargs)
+            if Path(p) == junction_data:
+                mock_st = MagicMock(wraps=st)
+                mock_st.st_mode = st.st_mode
+                mock_st.st_file_attributes = reparse_flag
+                return mock_st
+            return st
+
+        with patch("src.utils.os.lstat", side_effect=_fake_lstat):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                atomic_write_json(junction_data / "state.json", {"schema_version": 1})
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                atomic_write_text(junction_data / "reports" / "sentinel_report_test.html", "<html/>")
+
+    def test_save_history_snapshot_refuses_junction_dir_and_skips_symlink_stale_files(
+        self, tmp_path: Path
+    ) -> None:
+        from src.storage import save_history_snapshot
+
+        # 1. Junction history directory is rejected before creating/writing
+        data_dir = tmp_path / "data"
+        history_dir = data_dir / "history"
+        history_dir.mkdir(parents=True)
+        with patch("src.utils.is_reparse_or_symlink", side_effect=lambda p: p == history_dir):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                save_history_snapshot({"schema_version": 1, "seq": 1}, data_dir=data_dir)
+
+        # 2. Symlinked stale snapshot is never unlinked during pruning
+        sym_stale = history_dir / "snapshot_20250101T000000_000000Z_00.json"
+        normal_stale = history_dir / "snapshot_20250102T000000_000000Z_00.json"
+        sym_stale.write_text('{"schema_version": 1}', encoding="utf-8")
+        normal_stale.write_text('{"schema_version": 1}', encoding="utf-8")
+
+        with patch("src.storage.is_reparse_or_symlink", side_effect=lambda p: p == sym_stale):
+            save_history_snapshot({"schema_version": 1, "seq": 99}, data_dir=data_dir, max_runs=1)
+
+        assert sym_stale.exists(), "Symlinked snapshot must never be unlinked"
+        assert not normal_stale.exists(), "Normal stale snapshot should still be pruned"
+
+    def test_prune_old_reports_refuses_junction_dir_and_skips_symlink_files(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        from src.main import _prune_old_reports
+
+        reports_dir = tmp_path / "data" / "reports"
+        reports_dir.mkdir(parents=True)
+
+        # 1. Symlink/junction reports_dir rejected
+        with patch("src.utils.is_reparse_or_symlink", side_effect=lambda p: p == reports_dir):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                _prune_old_reports(reports_dir, max_keep=1)
+
+        # 2. Symlinked report file skipped while normal oldest report pair is pruned
+        sym_old = reports_dir / "sentinel_report_2025-01-01_01-00-AM.html"
+        norm_old = reports_dir / "sentinel_report_2025-01-02_01-00-AM.html"
+        norm_new = reports_dir / "sentinel_report_2025-01-03_01-00-AM.html"
+        for idx, p in enumerate((sym_old, norm_old, norm_new)):
+            p.write_text(f"report {idx}", encoding="utf-8")
+            ts = 1_700_000_000 + idx * 3600
+            os.utime(p, (ts, ts))
+
+        with (
+            patch("src.utils.is_reparse_or_symlink", side_effect=lambda p: p == sym_old),
+            patch("src.main.is_reparse_or_symlink", side_effect=lambda p: p == sym_old),
+        ):
+            removed = _prune_old_reports(reports_dir, max_keep=1)
+
+        assert removed == 1
+        assert sym_old.exists(), "Symlinked report file must not be unlinked"
+        assert not norm_old.exists(), "Oldest normal report file should be pruned"
+        assert norm_new.exists(), "Newest report file should be retained"

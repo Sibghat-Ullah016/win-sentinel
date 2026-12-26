@@ -17,7 +17,7 @@ from src.collectors.power_stability import _ASPM_LABELS, _HEX_INDEX_RE, _read_fa
 from src.config import MAX_SCAN_DEPTH, MAX_SCAN_FILES, _safe_local_dir
 from src.models import SCHEMA_VERSION
 from src.storage import load_baseline
-from src.utils import index_snapshot_metrics, is_running_as_admin
+from src.utils import get_powercfg_exe, index_snapshot_metrics, is_running_as_admin
 
 SAFE_FIX_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -82,7 +82,7 @@ def _index_baseline_metrics(baseline: dict[str, Any]) -> dict[str, dict[str, Any
 
 def _read_current_pcie_aspm_ac() -> str | None:
     aspm_out, aspm_err = run_command_text(
-        ["powercfg", "/q", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"]
+        [get_powercfg_exe(), "/q", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"]
     )
     if aspm_err is not None or aspm_out is None:
         return None
@@ -225,11 +225,11 @@ def _set_pcie_aspm_ac(mode: str) -> tuple[bool, str]:
             return False, f"Unsupported ASPM mode: {mode!r}"
 
     _out1, err1 = run_command_text(
-        ["powercfg", "/SETACVALUEINDEX", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM", str(idx)]
+        [get_powercfg_exe(), "/SETACVALUEINDEX", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM", str(idx)]
     )
     if err1 is not None:
         return False, err1
-    _out2, err2 = run_command_text(["powercfg", "/SETACTIVE", "SCHEME_CURRENT"])
+    _out2, err2 = run_command_text([get_powercfg_exe(), "/SETACTIVE", "SCHEME_CURRENT"])
     if err2 is not None:
         return False, err2
     return True, ""

@@ -153,7 +153,9 @@ class TestCollectorRunner:
         call_args, call_kwargs = mock_run.call_args
         cmd = call_args[0]
         assert isinstance(cmd, list)
-        assert cmd[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+        assert Path(cmd[0]).is_absolute()
+        assert cmd[0].lower().endswith(r"\windowspowershell\v1.0\powershell.exe")
+        assert cmd[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
         assert call_kwargs.get("shell", False) is False
 
     def test_normalizes_single_dict_to_list_when_expect_list_true(self) -> None:
@@ -528,3 +530,90 @@ class TestStorage:
         assert isinstance(state["alerts"], dict)
         assert state["alerts"] == {}
         assert len(list(tmp_path.glob("*.corrupt.bak"))) == 1
+
+
+class TestCanonicalSystem32Executables:
+    def test_system32_helpers_derive_canonical_paths_from_get_system_directory_w(self) -> None:
+        from unittest.mock import MagicMock
+
+        from src.utils import get_powercfg_exe, get_powershell_exe, get_windows_system32_dir
+
+        fake_sys32 = r"D:\CustomWin\System32"
+
+        def _fake_get_sys_dir(buf, size):
+            buf.value = fake_sys32
+            return len(fake_sys32)
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GetSystemDirectoryW.side_effect = _fake_get_sys_dir
+
+        with patch("src.utils.ctypes.windll", create=True) as mock_windll:
+            mock_windll.kernel32 = fake_kernel32
+            assert get_windows_system32_dir() == Path(fake_sys32)
+            assert get_powershell_exe() == str(
+                Path(fake_sys32) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            )
+            assert get_powercfg_exe() == str(Path(fake_sys32) / "powercfg.exe")
+
+        # Fallback rejects UNC/relative SystemRoot env overrides
+        with (
+            patch("src.utils.ctypes.windll", create=True) as mock_windll_fail,
+            patch.dict("os.environ", {"SystemRoot": r"\\evil\share", "SYSTEMROOT": r"relative\win"}, clear=False),
+        ):
+            mock_windll_fail.kernel32.GetSystemDirectoryW.side_effect = OSError("unavailable")
+            assert get_windows_system32_dir() == Path(r"C:\Windows\System32")
+
+    def test_all_subprocess_callers_use_canonical_system32_paths_not_bare_names(self) -> None:
+        from src.collectors.hardware_smart import _collect_battery_via_powercfg
+        from src.collectors.power_stability import _collect_power_config
+        from src.notifier import send_windows_toast
+        from src.remediation import _read_current_pcie_aspm_ac, _set_pcie_aspm_ac
+        from src.utils import get_powercfg_exe, get_powershell_exe
+
+        expected_ps = get_powershell_exe()
+        expected_pcfg = get_powercfg_exe()
+        assert Path(expected_ps).is_absolute()
+        assert Path(expected_pcfg).is_absolute()
+
+        # 1. collector_runner.run_powershell_json
+        completed_ps = subprocess.CompletedProcess(args=[], returncode=0, stdout=b'{"ok": true}', stderr=b"")
+        with patch("src.collector_runner.subprocess.run", return_value=completed_ps) as mock_ps_run:
+            run_powershell_json("Get-Date | ConvertTo-Json", expect_list=False)
+        assert mock_ps_run.call_args.args[0][0] == expected_ps
+
+        # 2. hardware_smart._collect_battery_via_powercfg
+        with patch("src.collectors.hardware_smart.run_command_text", return_value=(None, "err")) as mock_hw:
+            _collect_battery_via_powercfg()
+        assert mock_hw.call_args.args[0][0] == expected_pcfg
+
+        # 3. power_stability._collect_power_config (both powercfg calls)
+        with (
+            patch("src.collectors.power_stability.run_command_text", return_value=("", None)) as mock_pwr,
+            patch("src.collectors.power_stability._read_fast_startup", return_value=(False, MetricStatus.HEALTHY, "")),
+        ):
+            _collect_power_config()
+        assert mock_pwr.call_count == 2
+        for call in mock_pwr.call_args_list:
+            assert call.args[0][0] == expected_pcfg
+
+        # 4. remediation._read_current_pcie_aspm_ac and _set_pcie_aspm_ac
+        with patch("src.remediation.run_command_text", return_value=("", None)) as mock_rem:
+            _read_current_pcie_aspm_ac()
+            _set_pcie_aspm_ac("off")
+        assert mock_rem.call_count == 3
+        for call in mock_rem.call_args_list:
+            assert call.args[0][0] == expected_pcfg
+
+        # 5. notifier.send_windows_toast ignores hijacked SystemRoot env var
+        issue_analysis = {
+            "active_alerts": [{"severity": "critical", "summary": "Test issue"}],
+            "config_drift": [],
+            "new_startup_items": [],
+        }
+        completed_toast = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        with (
+            patch.dict("os.environ", {"SystemRoot": r"\\evil\share", "SYSTEMROOT": r"\\evil\share"}, clear=False),
+            patch("src.notifier.subprocess.run", return_value=completed_toast) as mock_toast,
+        ):
+            assert send_windows_toast(issue_analysis, "report.html") is True
+        assert mock_toast.call_args.args[0][0] == expected_ps

@@ -1,19 +1,17 @@
 from __future__ import annotations
 
 import base64
-import os
 import subprocess
-from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from src.analyzer import AnalysisReport, SEVERITY_RANK
 from src.reporter import redact_text
+from src.utils import get_powershell_exe
 
 
 def _powershell_exe() -> str:
-    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
-    return str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    return get_powershell_exe()
 
 
 def _as_dict(analysis: AnalysisReport | dict[str, Any]) -> dict[str, Any]:

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from src.config import PS_MAX_OUTPUT_BYTES, PS_TIMEOUT_SEC
+from src.utils import get_powershell_exe
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _READ_CHUNK_BYTES = 65_536
@@ -304,7 +305,7 @@ def run_powershell_json(
         f"{command}"
     )
     argv = [
-        "powershell",
+        get_powershell_exe(),
         "-NoProfile",
         "-NonInteractive",
         "-Command",

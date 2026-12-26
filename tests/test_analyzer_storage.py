@@ -1207,7 +1207,10 @@ class TestCliInitAndRunLifecycle:
             for c in current_snap["collectors"]
         ]
 
-        with patch("src.main.run_collectors", return_value=fake_results):
+        with (
+            patch("src.main.run_collectors", return_value=fake_results),
+            patch("src.main.psutil.sensors_battery", return_value=None),
+        ):
             rc = main(["--run", "--data-dir", str(data_dir)])
 
         assert rc == 0

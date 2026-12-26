@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import webbrowser
@@ -44,7 +45,7 @@ from src.remediation import (
     run_fix_safe_cli,
     scan_disposable_caches,
 )
-from src.utils import is_running_as_admin
+from src.utils import is_reparse_or_symlink, is_running_as_admin, validate_safe_write_path
 from src.reporter import (
     atomic_write_text,
     compute_verdict,
@@ -347,11 +348,14 @@ def _format_init_terminal_summary(
 
 def _prune_old_reports(reports_dir: Path, max_keep: int = MAX_REPORT_FILES) -> int:
     """Prune oldest generated Markdown/HTML report pairs beyond max_keep; return files deleted."""
+    validate_safe_write_path(reports_dir, label="reports directory")
     if not reports_dir.exists():
         return 0
     keep = max(1, int(max_keep))
     groups: dict[str, list[Path]] = {}
     for entry in reports_dir.iterdir():
+        if is_reparse_or_symlink(entry):
+            continue
         if not entry.is_file():
             continue
         if entry.suffix.lower() not in (".md", ".html"):
@@ -368,7 +372,7 @@ def _prune_old_reports(reports_dir: Path, max_keep: int = MAX_REPORT_FILES) -> i
         newest_mtime = 0.0
         for f in files:
             try:
-                newest_mtime = max(newest_mtime, f.stat().st_mtime)
+                newest_mtime = max(newest_mtime, os.lstat(f).st_mtime)
             except OSError:
                 continue
         return (newest_mtime, stem)
@@ -378,6 +382,8 @@ def _prune_old_reports(reports_dir: Path, max_keep: int = MAX_REPORT_FILES) -> i
     removed = 0
     for _stem, files in stale_groups:
         for f in files:
+            if is_reparse_or_symlink(f):
+                continue
             try:
                 f.unlink()
                 removed += 1

@@ -9,10 +9,12 @@ from typing import Any
 
 from src.config import DEFAULT_DATA_DIR, MAX_HISTORY_RUNS
 from src.models import SCHEMA_VERSION
+from src.utils import is_reparse_or_symlink, validate_safe_write_path
 
 
 def atomic_write_json(path: Path, payload: Any) -> Path:
     """Atomically write UTF-8 (no BOM) JSON via a same-directory temp file and os.replace."""
+    validate_safe_write_path(path, label="storage")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -41,6 +43,8 @@ def atomic_write_json(path: Path, payload: Any) -> Path:
 
 
 def _quarantine_corrupt_file(path: Path) -> tuple[Path | None, str | None]:
+    if is_reparse_or_symlink(path):
+        return None, "Symlink or reparse point rejected for quarantine"
     backup_path = path.with_name(f"{path.name}.corrupt.bak")
     try:
         os.replace(path, backup_path)
@@ -101,6 +105,7 @@ def save_baseline(
     data_dir: Path = DEFAULT_DATA_DIR,
 ) -> tuple[Path, Path | None]:
     """Explicitly save baseline.json, backing up any existing baseline to baseline.prev.json."""
+    validate_safe_write_path(data_dir, label="data directory")
     data_dir.mkdir(parents=True, exist_ok=True)
     baseline_path = data_dir / "baseline.json"
     prev_path: Path | None = None
@@ -151,9 +156,13 @@ def save_state(state: dict[str, Any], data_dir: Path = DEFAULT_DATA_DIR) -> Path
 def list_history_snapshots(data_dir: Path = DEFAULT_DATA_DIR) -> list[Path]:
     """Return sorted snapshot paths inside data/history/ (oldest to newest)."""
     history_dir = data_dir / "history"
-    if not history_dir.exists():
+    if is_reparse_or_symlink(data_dir) or is_reparse_or_symlink(history_dir) or not history_dir.exists():
         return []
-    return sorted(p for p in history_dir.glob("snapshot_*.json") if p.is_file())
+    return sorted(
+        p
+        for p in history_dir.glob("snapshot_*.json")
+        if not is_reparse_or_symlink(p) and p.is_file()
+    )
 
 
 def save_history_snapshot(
@@ -163,6 +172,7 @@ def save_history_snapshot(
 ) -> Path:
     """Save a snapshot into data/history/ and prune oldest snapshots beyond max_runs."""
     history_dir = data_dir / "history"
+    validate_safe_write_path(history_dir, label="history directory")
     history_dir.mkdir(parents=True, exist_ok=True)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
@@ -179,6 +189,8 @@ def save_history_snapshot(
     snapshots = list_history_snapshots(data_dir=data_dir)
     excess = len(snapshots) - max(1, max_runs)
     for stale in snapshots[: max(0, excess)]:
+        if is_reparse_or_symlink(stale):
+            continue
         try:
             stale.unlink()
         except OSError:
