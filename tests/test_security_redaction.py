@@ -814,6 +814,49 @@ class TestCliPhase4Features:
         assert len(list((data_dir / "reports").glob("sentinel_report_*.md"))) == 1
         assert len(list((data_dir / "reports").glob("sentinel_report_*.html"))) == 1
 
+    def test_cli_help_formats_without_value_error_and_displays_temp_cache(self) -> None:
+        from src.main import build_parser
+
+        help_text = build_parser().format_help()
+        assert "--clean-preview" in help_text
+        assert "%TEMP%" in help_text
+
+    def test_cli_version_and_dry_run_use_single_source_of_truth(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import src
+        from src.main import format_dry_run
+
+        assert getattr(src, "__version__", None) == "1.3.0"
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--version"])
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out.strip() == "win-sentinel 1.3.0"
+
+        dry_plan = format_dry_run(tmp_path)
+        assert "1.3.0" in dry_plan
+
+    def test_run_json_low_battery_deferral_emits_structured_json(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+        low_batt = FakeBattery(percent=14.0, secsleft=1200, power_plugged=False)
+
+        with (
+            patch("src.main.psutil.sensors_battery", return_value=low_batt),
+            patch("src.main.run_collectors") as mock_run,
+        ):
+            rc = main(["--run", "--json", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        mock_run.assert_not_called()
+        assert not data_dir.exists()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "deferred"
+        assert payload["deferred"] is True
+        assert "20%" in payload["reason"]
+
     def test_report_filenames_use_local_12h_format_with_collision_suffix(
         self, tmp_path: Path
     ) -> None:
@@ -1820,6 +1863,65 @@ class TestReportUiUxOverhaul:
         # Markdown output remains unaltered (no HTML span injected)
         assert "alert-summary-note" not in md_out
         assert "12 Windows Update installation failure(s) in last 7 days (newer update(s) succeeded after last failure" in md_out
+
+    def test_html_security_kpi_tile_handles_third_party_av_and_disabled_defender(self) -> None:
+        def _make_snap(rtp_value: bool, rtp_status: str, rtp_reason: str) -> dict:
+            return {
+                "schema_version": 1,
+                "collected_at": "2026-12-26T10:00:00Z",
+                "mode": "run",
+                "is_admin": True,
+                "collectors": [
+                    {
+                        "module": "security_tasks",
+                        "status": "ok",
+                        "duration_ms": 20,
+                        "metrics": [
+                            {
+                                "name": "security.defender.realtime_protection",
+                                "value": rtp_value,
+                                "unit": "bool",
+                                "status": rtp_status,
+                                "source": "cim:Get-MpComputerStatus",
+                                "reason": rtp_reason,
+                            },
+                            {
+                                "name": "hardware.secure_boot.enabled",
+                                "value": True,
+                                "unit": "bool",
+                                "status": "healthy",
+                                "source": "cim:Confirm-SecureBootUEFI",
+                                "reason": "",
+                            },
+                        ],
+                        "alerts": [],
+                        "errors": [],
+                    }
+                ],
+            }
+
+        # Active 3rd-party AV (value=False, status=healthy) -> "3rd-Party AV" with badge-ok
+        av_snap = _make_snap(
+            False,
+            MetricStatus.HEALTHY.value,
+            "Windows Defender RTP disabled; managed by active third-party AV (Bitdefender)",
+        )
+        av_html = render_html_report(av_snap, analysis=analyze_snapshot(av_snap))
+        assert (
+            '<div class="kpi-label">Security</div>'
+            '<div class="kpi-value"><span class="badge badge-ok">3rd-Party AV</span></div>'
+        ) in av_html
+        assert "Defender OFF" not in av_html
+
+        # Unprotected disabled Defender (CRITICAL and WARNING) -> red "Defender OFF" with badge-crit
+        for bad_status in (MetricStatus.CRITICAL.value, MetricStatus.WARNING.value):
+            off_snap = _make_snap(False, bad_status, "Windows Defender Real-Time Protection is disabled")
+            off_html = render_html_report(off_snap, analysis=analyze_snapshot(off_snap))
+            assert (
+                '<div class="kpi-label">Security</div>'
+                '<div class="kpi-value"><span class="badge badge-crit">Defender OFF</span></div>'
+            ) in off_html
+            assert "3rd-Party AV" not in off_html
 
 
 class TestSchedulerScriptSyntax:

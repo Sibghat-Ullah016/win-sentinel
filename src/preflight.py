@@ -209,6 +209,9 @@ def run_preflight() -> PreflightReport:
     rtp = next((m for m in def_metrics if m.name == "security.defender.realtime_protection"), None)
     if rtp is not None and rtp.value is True:
         checks.append(PreflightCheck("defender", "Defender Real-Time Protection", "PASS", "Enabled"))
+    elif rtp is not None and rtp.value is False and rtp.status == MetricStatus.HEALTHY:
+        detail = rtp.reason or "Managed by active third-party antivirus"
+        checks.append(PreflightCheck("defender", "Defender Real-Time Protection", "PASS", detail))
     elif rtp is not None and rtp.value is False:
         checks.append(
             PreflightCheck(

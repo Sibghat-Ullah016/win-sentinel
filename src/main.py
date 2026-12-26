@@ -13,6 +13,7 @@ from typing import Any
 
 import psutil
 
+from src import __version__
 from src.analyzer import analyze_snapshot
 from src.collectors.hardware_smart import collect_hardware_smart
 from src.collectors.memory_startup import collect_memory_startup
@@ -123,6 +124,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m src.main",
         description="win-sentinel: 100% local, read-only Windows diagnostic and drift monitor.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"win-sentinel {__version__}",
+    )
     mode = parser.add_mutually_exclusive_group(required=False)
     mode.add_argument(
         "--portable-audit",
@@ -157,7 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--clean-preview",
         action="store_true",
-        help="Preview and optionally reclaim space from 4 strictly allowlisted disposable caches (%TEMP%, pip, npm, CrashDumps).",
+        help="Preview and optionally reclaim space from 4 strictly allowlisted disposable caches (%%TEMP%%, pip, npm, CrashDumps).",
     )
     mode.add_argument(
         "--preflight",
@@ -211,7 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
 def format_dry_run(data_dir: Path) -> str:
     targets = get_allowlisted_culprit_targets()
     lines = [
-        "# win-sentinel — Dry Run Plan (v1.3)",
+        f"# win-sentinel — Dry Run Plan (v{__version__})",
         "",
         f"## Planned Collectors ({len(PLANNED_COLLECTORS)})",
         *[f"- `{name}` (read-only)" for name in PLANNED_COLLECTORS],
@@ -599,7 +605,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.run:
         deferred, defer_msg = _should_defer_for_battery(force=args.force)
         if deferred:
-            print(defer_msg)
+            if args.output_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "deferred",
+                            "deferred": True,
+                            "reason": defer_msg,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(defer_msg)
             return 0
 
         results = run_collectors()

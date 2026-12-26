@@ -803,6 +803,95 @@ class TestPreflightMode:
         assert statuses["power"] == "FAIL"
         assert statuses["defender"] == "FAIL"
 
+    def test_preflight_passes_for_active_third_party_av_and_fails_for_unprotected_defender_off(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.preflight import run_preflight
+
+        healthy_base = [
+            patch("src.preflight.psutil.disk_usage", return_value=FakeDiskUsage(256 * GB, 180 * GB, 76 * GB, 70.3)),
+            patch(
+                "src.preflight._collect_efi_free_mb",
+                return_value=(Metric("storage.efi_partition.free_mb", 120.0, "MB", MetricStatus.HEALTHY, "win32"), None),
+            ),
+            patch("src.preflight._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.preflight._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.preflight.psutil.sensors_battery", return_value=None),
+        ]
+
+        # 1. Active 3rd-party AV (value=False, status=HEALTHY) -> PASS and SAFE TO UPDATE (exit 0)
+        av_metric = Metric(
+            "security.defender.realtime_protection",
+            False,
+            "bool",
+            MetricStatus.HEALTHY,
+            "cim:Get-MpComputerStatus",
+            "Windows Defender RTP disabled; managed by active third-party AV (Bitdefender)",
+        )
+        with (
+            healthy_base[0],
+            healthy_base[1],
+            healthy_base[2],
+            healthy_base[3],
+            healthy_base[4],
+            patch("src.preflight._collect_defender", return_value=([av_metric], [], [])),
+        ):
+            report_av = run_preflight()
+
+        def_row = next(c for c in report_av.checks if c.key == "defender")
+        assert def_row.status == "PASS"
+        assert "third-party" in def_row.detail.lower() or "bitdefender" in def_row.detail.lower()
+        assert report_av.verdict == "SAFE TO UPDATE"
+        with patch("src.main.run_preflight", return_value=report_av):
+            assert main(["--preflight"]) == 0
+        capsys.readouterr()
+
+        # 2. Active 3rd-party AV with empty reason still PASSes with clear 3rd-party detail
+        av_metric_empty_reason = Metric(
+            "security.defender.realtime_protection",
+            False,
+            "bool",
+            MetricStatus.HEALTHY,
+            "cim:Get-MpComputerStatus",
+            "",
+        )
+        with (
+            healthy_base[0],
+            healthy_base[1],
+            healthy_base[2],
+            healthy_base[3],
+            healthy_base[4],
+            patch("src.preflight._collect_defender", return_value=([av_metric_empty_reason], [], [])),
+        ):
+            report_av_fallback = run_preflight()
+
+        def_row_fallback = next(c for c in report_av_fallback.checks if c.key == "defender")
+        assert def_row_fallback.status == "PASS"
+        assert "third-party" in def_row_fallback.detail.lower() or "3rd-party" in def_row_fallback.detail.lower()
+
+        # 3. Non-healthy Defender OFF (WARNING / CRITICAL) still FAILs with FIX THIS FIRST (exit 1)
+        for bad_status in (MetricStatus.CRITICAL, MetricStatus.WARNING):
+            off_metric = Metric(
+                "security.defender.realtime_protection",
+                False,
+                "bool",
+                bad_status,
+                "cim:Get-MpComputerStatus",
+                "Windows Defender Real-Time Protection is disabled",
+            )
+            with (
+                healthy_base[0],
+                healthy_base[1],
+                healthy_base[2],
+                healthy_base[3],
+                healthy_base[4],
+                patch("src.preflight._collect_defender", return_value=([off_metric], [], [])),
+            ):
+                report_fail = run_preflight()
+
+            assert next(c for c in report_fail.checks if c.key == "defender").status == "FAIL"
+            assert report_fail.verdict == "FIX THIS FIRST"
+
 
 class TestSmartToastNotifier:
     def test_silent_when_healthy_and_redacted_xml_escaped_on_issue_with_graceful_fallback(

@@ -1682,8 +1682,15 @@ def _build_kpi_tiles(
     rtp_m = metrics.get("security.defender.realtime_protection")
     sb_m = metrics.get("hardware.secure_boot.enabled")
     if rtp_m and isinstance(rtp_m.get("value"), bool):
-        sec_val = "Defender ON" if rtp_m["value"] else "Defender OFF"
-        sec_cls = "badge-ok" if rtp_m["value"] else "badge-crit"
+        if rtp_m["value"]:
+            sec_val = "Defender ON"
+            sec_cls = "badge-ok"
+        elif rtp_m.get("status") == "healthy":
+            sec_val = "3rd-Party AV"
+            sec_cls = "badge-ok"
+        else:
+            sec_val = "Defender OFF"
+            sec_cls = "badge-crit"
     elif rtp_m and rtp_m.get("status") == "permission_denied":
         sec_val = "Admin Needed"
         sec_cls = "badge-info"
