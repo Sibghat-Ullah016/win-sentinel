@@ -1684,6 +1684,143 @@ class TestReportUiUxOverhaul:
         assert f"script-src 'sha256-{expected_hash}';" in html_out
         assert "script-src 'unsafe-inline'" not in html_out
 
+    def test_html_uses_calm_eye_friendly_light_and_dark_color_tokens(self) -> None:
+        import re
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-26T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {
+                            "name": "storage.volume.c.free_gb",
+                            "value": 80.0,
+                            "unit": "GB",
+                            "status": "healthy",
+                            "source": "psutil",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                }
+            ],
+        }
+        html_out = render_html_report(snap, analysis=analyze_snapshot(snap))
+        style_match = re.search(r"<style>(.*?)</style>", html_out, flags=re.DOTALL)
+        assert style_match is not None
+        css = style_match.group(1)
+
+        # Light mode uses warm-paper neutral canvas (not sterile blue-gray #f5f7fb)
+        assert "--bg: #f6f5f2;" in css
+        assert "--bg: #f5f7fb;" not in css
+
+        # Dark mode uses calm warm charcoal neutrals (not harsh navy #0b1120)
+        dark_match = re.search(r"@media \(prefers-color-scheme: dark\)\s*\{(.*?)\n\}", css, flags=re.DOTALL)
+        assert dark_match is not None
+        dark_css = dark_match.group(1)
+        assert "--bg: #121417;" in dark_css
+        assert "--surface: #181b20;" in dark_css
+        assert "--bg: #0b1120;" not in dark_css
+
+        # No glaring solid dark-green (#14532d) or neon-purple (#2e1065) fills in dark mode
+        assert "#14532d" not in dark_css
+        assert "#2e1065" not in dark_css
+        assert "rgba(34, 197, 94, 0.12)" in dark_css
+        assert "--code-bg: #101318;" in dark_css
+
+        # Restrained outlined admin badge styling
+        admin_badge_match = re.search(r"\.badge-admin-yes\s*\{([^}]*)\}", css)
+        assert admin_badge_match is not None
+        assert "border:" in admin_badge_match.group(1)
+
+        # Muted summary recovery note styling present
+        note_rule = re.search(r"\.alert-summary-note\s*\{([^}]*)\}", css)
+        assert note_rule is not None
+        assert "var(--muted)" in note_rule.group(1)
+
+    def test_html_alert_header_declutters_metadata_and_styles_trailing_recovery_note(self) -> None:
+        import re
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-26T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 200,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 12,
+                            "unit": "events",
+                            "status": "warning",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "12 failures — newer update(s) succeeded",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": (
+                                "12 Windows Update installation failure(s) in last 7 days "
+                                "(newer update(s) succeeded after last failure <script>x</script>)"
+                            ),
+                            "evidence": "eventlog:WindowsUpdateClient count=12",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        html_out = render_html_report(snap, analysis=analysis)
+        md_out = render_markdown_report(snap, analysis=analysis)
+
+        # .alert-badges keeps ONLY high-signal Requires Admin pill (no category or blast_radius pills)
+        badges_match = re.search(r'<div class="alert-badges">(.*?)</div>', html_out, flags=re.DOTALL)
+        assert badges_match is not None
+        badges_html = badges_match.group(1)
+        assert "Requires Admin: No" in badges_html
+        assert ">stability<" not in badges_html
+        assert ">safe<" not in badges_html
+
+        # category and blast_radius appear as plain muted metadata inside .alert-meta
+        meta_match = re.search(r'<div class="alert-meta">(.*?)</div>', html_out, flags=re.DOTALL)
+        assert meta_match is not None
+        meta_html = meta_match.group(1)
+        assert "servicing.windows_update_failures_7d" in meta_html
+        assert "stability" in meta_html
+        assert "safe" in meta_html
+
+        # Trailing parenthetical recovery qualifier rendered in .alert-summary-note (HTML-escaped)
+        assert '<strong class="alert-summary">12 Windows Update installation failure(s) in last 7 days</strong>' in html_out
+        assert (
+            '<span class="alert-summary-note">'
+            "(newer update(s) succeeded after last failure &lt;script&gt;x&lt;/script&gt;)"
+            "</span>"
+        ) in html_out
+        assert "<script>x</script>" not in html_out
+
+        # Markdown output remains unaltered (no HTML span injected)
+        assert "alert-summary-note" not in md_out
+        assert "12 Windows Update installation failure(s) in last 7 days (newer update(s) succeeded after last failure" in md_out
+
 
 class TestSchedulerScriptSyntax:
     def test_register_task_ps1_parses_cleanly_in_powershell(self) -> None:

@@ -943,73 +943,85 @@ def render_markdown_report(
 _HTML_CSS = """
 :root {
   color-scheme: light dark;
-  --bg: #f5f7fb;
+  --bg: #f6f5f2;
   --surface: #ffffff;
-  --surface-alt: #f8fafc;
-  --border: #dde4ee;
-  --border-strong: #cbd5e1;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #2563eb;
+  --surface-alt: #faf9f7;
+  --border: #e5e2dc;
+  --border-strong: #d6d3cd;
+  --text: #1c1917;
+  --muted: #57534e;
+  --accent: #1d4ed8;
   --accent-soft: #eff6ff;
-  --ok-bg: #dcfce7;
-  --ok-fg: #166534;
-  --ok-border: #86efac;
-  --warn-bg: #fef3c7;
-  --warn-fg: #92400e;
-  --warn-border: #fcd34d;
-  --crit-bg: #fee2e2;
+  --ok-bg: #eef7f1;
+  --ok-fg: #1b5e3a;
+  --ok-border: #bddfc9;
+  --ok-accent: #2f855a;
+  --warn-bg: #fdf6e7;
+  --warn-fg: #854d0e;
+  --warn-border: #ecd49a;
+  --warn-accent: #c47f17;
+  --crit-bg: #fdf0f0;
   --crit-fg: #991b1b;
-  --crit-border: #fca5a5;
-  --info-bg: #e0f2fe;
-  --info-fg: #075985;
-  --info-border: #7dd3fc;
-  --admin-yes-bg: #ede9fe;
-  --admin-yes-fg: #5b21b6;
-  --muted-bg: #e2e8f0;
-  --muted-fg: #334155;
-  --code-bg: #0f172a;
-  --code-bar: #1e293b;
-  --code-fg: #e2e8f0;
-  --inline-code-bg: #eef2f7;
-  --row-crit-bg: rgba(239, 68, 68, 0.06);
-  --row-warn-bg: rgba(245, 158, 11, 0.07);
-  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --crit-border: #efc1c1;
+  --crit-accent: #c53030;
+  --info-bg: #eef5fb;
+  --info-fg: #1e4e79;
+  --info-border: #c1daf0;
+  --info-accent: #2b6cb0;
+  --admin-yes-bg: #f4f2ee;
+  --admin-yes-fg: #5c4b32;
+  --admin-yes-border: #d5cbb8;
+  --muted-bg: #eceae5;
+  --muted-fg: #44403c;
+  --code-bg: #1c1f24;
+  --code-bar: #252932;
+  --code-fg: #e6e8ec;
+  --inline-code-bg: #efede8;
+  --callout-code-bg: rgba(28, 25, 23, 0.07);
+  --row-crit-bg: rgba(197, 48, 48, 0.05);
+  --row-warn-bg: rgba(196, 127, 23, 0.06);
+  --shadow: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 3px rgba(28, 25, 23, 0.03);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-alt: #172033;
-    --border: #243045;
-    --border-strong: #334155;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --accent: #60a5fa;
-    --accent-soft: #172554;
-    --ok-bg: #14532d;
-    --ok-fg: #bbf7d0;
-    --ok-border: #166534;
-    --warn-bg: #451a03;
-    --warn-fg: #fde68a;
-    --warn-border: #92400e;
-    --crit-bg: #450a0a;
-    --crit-fg: #fecaca;
-    --crit-border: #991b1b;
-    --info-bg: #0c4a6e;
-    --info-fg: #bae6fd;
-    --info-border: #0369a1;
-    --admin-yes-bg: #2e1065;
-    --admin-yes-fg: #ddd6fe;
-    --muted-bg: #1e293b;
-    --muted-fg: #cbd5e1;
-    --code-bg: #070b14;
-    --code-bar: #131c2e;
-    --code-fg: #e2e8f0;
-    --inline-code-bg: #1e293b;
-    --row-crit-bg: rgba(239, 68, 68, 0.12);
-    --row-warn-bg: rgba(245, 158, 11, 0.11);
-    --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    --bg: #121417;
+    --surface: #181b20;
+    --surface-alt: #1e2229;
+    --border: #2b313b;
+    --border-strong: #3a424f;
+    --text: #e6e8ec;
+    --muted: #9aa3b2;
+    --accent: #7aa2f7;
+    --accent-soft: rgba(122, 162, 247, 0.12);
+    --ok-bg: rgba(34, 197, 94, 0.12);
+    --ok-fg: #86efac;
+    --ok-border: rgba(34, 197, 94, 0.35);
+    --ok-accent: #22c55e;
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --warn-fg: #fcd34d;
+    --warn-border: rgba(245, 158, 11, 0.35);
+    --warn-accent: #f59e0b;
+    --crit-bg: rgba(239, 68, 68, 0.13);
+    --crit-fg: #fca5a5;
+    --crit-border: rgba(239, 68, 68, 0.35);
+    --crit-accent: #ef4444;
+    --info-bg: rgba(56, 189, 248, 0.12);
+    --info-fg: #7dd3fc;
+    --info-border: rgba(56, 189, 248, 0.32);
+    --info-accent: #38bdf8;
+    --admin-yes-bg: rgba(245, 158, 11, 0.14);
+    --admin-yes-fg: #f5d08a;
+    --admin-yes-border: rgba(245, 158, 11, 0.35);
+    --muted-bg: #242933;
+    --muted-fg: #b6becb;
+    --code-bg: #101318;
+    --code-bar: #1a1f27;
+    --code-fg: #e6e8ec;
+    --inline-code-bg: #252b35;
+    --callout-code-bg: rgba(255, 255, 255, 0.08);
+    --row-crit-bg: rgba(239, 68, 68, 0.08);
+    --row-warn-bg: rgba(245, 158, 11, 0.08);
+    --shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   }
 }
 * { box-sizing: border-box; }
@@ -1039,9 +1051,9 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
   box-shadow: var(--shadow);
 }
 .hero { border-left: 5px solid var(--border-strong); }
-.hero-ok { border-left-color: var(--ok-fg); }
-.hero-warn { border-left-color: var(--warn-fg); }
-.hero-crit { border-left-color: var(--crit-fg); }
+.hero-ok { border-left-color: var(--ok-accent); }
+.hero-warn { border-left-color: var(--warn-accent); }
+.hero-crit { border-left-color: var(--crit-accent); }
 .hero-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .hero-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
 .exec-grid {
@@ -1098,9 +1110,9 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
   background: var(--surface-alt);
   min-width: 0;
 }
-.alert-crit { border-left-color: var(--crit-fg); }
-.alert-warn { border-left-color: var(--warn-fg); }
-.alert-info { border-left-color: var(--info-fg); }
+.alert-crit { border-left-color: var(--crit-accent); }
+.alert-warn { border-left-color: var(--warn-accent); }
+.alert-info { border-left-color: var(--info-accent); }
 .alert-head {
   display: flex;
   flex-wrap: wrap;
@@ -1112,6 +1124,7 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
 }
 .alert-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .alert-summary { font-size: 0.98rem; color: var(--text); }
+.alert-summary-note { color: var(--muted); font-weight: 500; font-size: 0.9em; }
 .alert-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .alert-meta {
   font-size: 0.84rem;
@@ -1220,9 +1233,9 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
 }
 .copy-btn {
   appearance: none;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
+  border: 1px solid rgba(154, 163, 178, 0.35);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e6e8ec;
   border-radius: 6px;
   padding: 3px 10px;
   font-size: 0.75rem;
@@ -1230,11 +1243,11 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
-.copy-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.copy-btn:hover { background: rgba(255, 255, 255, 0.13); border-color: rgba(154, 163, 178, 0.55); }
 .copy-btn.copied {
-  background: #15803d;
-  border-color: #22c55e;
-  color: #ffffff;
+  background: rgba(34, 197, 94, 0.22);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #bbf7d0;
 }
 .code-block pre {
   margin: 0;
@@ -1271,13 +1284,13 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
   background: var(--warn-bg);
   color: var(--warn-fg);
   border-color: var(--warn-border);
-  border-left-color: var(--warn-fg);
+  border-left-color: var(--warn-accent);
 }
 .callout-verify {
   background: var(--ok-bg);
   color: var(--ok-fg);
   border-color: var(--ok-border);
-  border-left-color: var(--ok-fg);
+  border-left-color: var(--ok-accent);
 }
 .empty-state {
   background: var(--ok-bg);
@@ -1339,13 +1352,13 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
   white-space: nowrap;
 }
 .badge-lg { font-size: 0.9rem; padding: 5px 13px; }
-.badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
-.badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
-.badge-crit { background: var(--crit-bg); color: var(--crit-fg); }
-.badge-info { background: var(--info-bg); color: var(--info-fg); }
-.badge-admin-yes { background: var(--admin-yes-bg); color: var(--admin-yes-fg); }
-.badge-admin-no { background: var(--muted-bg); color: var(--muted-fg); }
-.badge-muted { background: var(--muted-bg); color: var(--muted-fg); }
+.badge-ok { background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-border); }
+.badge-warn { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-border); }
+.badge-crit { background: var(--crit-bg); color: var(--crit-fg); border: 1px solid var(--crit-border); }
+.badge-info { background: var(--info-bg); color: var(--info-fg); border: 1px solid var(--info-border); }
+.badge-admin-yes { background: var(--admin-yes-bg); color: var(--admin-yes-fg); border: 1px solid var(--admin-yes-border); }
+.badge-admin-no { background: var(--muted-bg); color: var(--muted-fg); border: 1px solid var(--border); }
+.badge-muted { background: var(--muted-bg); color: var(--muted-fg); border: 1px solid var(--border); }
 details.accordion { padding: 0; overflow: hidden; }
 details.accordion-crit { border-color: var(--crit-border); }
 details.accordion-issue { border-color: var(--warn-border); }
@@ -1408,7 +1421,7 @@ code {
   padding: 1px 5px;
   border-radius: 4px;
 }
-.callout code { background: rgba(15, 23, 42, 0.08); }
+.callout code { background: var(--callout-code-bg); }
 .muted { color: var(--muted); }
 .section-heading { margin: 20px 0 10px 0; font-size: 1.08rem; }
 ul { margin: 8px 0; padding-left: 20px; }
@@ -1749,6 +1762,44 @@ def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
     return "\n".join(parts), has_copy_btn
 
 
+_SUMMARY_QUALIFIER_MARKERS: tuple[str, ...] = (
+    "succeeded",
+    "resolved",
+    "recovered",
+    "after last failure",
+    "retrying",
+    "cooldown",
+    "advisory",
+)
+
+
+def _format_alert_summary_html(summary_text: str) -> str:
+    """Render an alert summary with any trailing parenthetical recovery/status qualifier muted."""
+    cleaned = summary_text.strip()
+    if cleaned.endswith(")"):
+        depth = 0
+        open_idx = -1
+        for idx in range(len(cleaned) - 1, -1, -1):
+            ch = cleaned[idx]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    open_idx = idx
+                    break
+        if open_idx > 0:
+            main_part = cleaned[:open_idx].rstrip()
+            note_part = cleaned[open_idx:].strip()
+            note_low = note_part.lower()
+            if main_part and any(marker in note_low for marker in _SUMMARY_QUALIFIER_MARKERS):
+                return (
+                    f'<strong class="alert-summary">{_esc(main_part)}</strong> '
+                    f'<span class="alert-summary-note">{_esc(note_part)}</span>'
+                )
+    return f'<strong class="alert-summary">{_esc(summary_text)}</strong>'
+
+
 def _render_html_alerts(
     alerts: Sequence[dict[str, Any]],
     *,
@@ -1774,28 +1825,30 @@ def _render_html_alerts(
             admin_cls = "badge-admin-yes" if req_admin else "badge-admin-no"
             admin_txt = "Requires Admin: Yes" if req_admin else "Requires Admin: No"
             badge_chips.append(f'<span class="badge {admin_cls}">{admin_txt}</span>')
+
+        meta_parts: list[str] = [f'<code>{_esc(alert.get("alert_id", ""))}</code>']
         if alert.get("category"):
-            badge_chips.append(f'<span class="badge badge-muted">{_esc(alert.get("category", ""))}</span>')
+            meta_parts.append(f'<span>{_esc(alert.get("category", ""))}</span>')
         if alert.get("blast_radius"):
-            badge_chips.append(f'<span class="badge badge-muted">{_esc(alert.get("blast_radius", ""))}</span>')
+            meta_parts.append(f'<span>{_esc(alert.get("blast_radius", ""))}</span>')
+        meta_parts.append(f"<span><strong>Evidence:</strong> {_esc(evidence_text)}</span>")
 
         items.append(f'<article class="alert-card {card_sev_cls}">')
         items.append('<div class="alert-head">')
         items.append(
             '<div class="alert-title-row">'
             f'<span class="badge {_badge_class(sev)}">{_esc(_pill_label(sev))}</span>'
-            f'<strong class="alert-summary">{_esc(summary_text)}</strong>'
+            f"{_format_alert_summary_html(summary_text)}"
             f"{esc_note}"
             "</div>"
         )
-        items.append(f'<div class="alert-badges">{"".join(badge_chips)}</div>')
+        if badge_chips:
+            items.append(f'<div class="alert-badges">{"".join(badge_chips)}</div>')
         items.append("</div>")
         items.append(
             '<div class="alert-meta">'
-            f'<code>{_esc(alert.get("alert_id", ""))}</code>'
-            "<span>&middot;</span>"
-            f"<span><strong>Evidence:</strong> {_esc(evidence_text)}</span>"
-            "</div>"
+            + "<span>&middot;</span>".join(meta_parts)
+            + "</div>"
         )
         if show_cooldown and alert.get("cooldown_reason"):
             cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
