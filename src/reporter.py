@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
 import os
@@ -68,6 +70,56 @@ _ISO_UTC_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"
 )
 _INLINE_BACKTICK_RE = re.compile(r"`([^`\r\n]+)`")
+_INLINE_BOLD_RE = re.compile(r"\*\*([^*\r\n]+)\*\*")
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
+_ADMIN_UNLOCK_TIP: str = (
+    "Tip: Run your terminal as Administrator to unlock SMART disk wear, TPM, and Secure Boot checks."
+)
+_EXPECTED_LIMIT_ERROR_MARKERS: tuple[str, ...] = (
+    "permissiondenied",
+    "permission denied",
+    "access denied",
+    "access was denied",
+    "access to a cim resource was not available",
+    "administrator privilege",
+    "requires admin",
+    "elevation required",
+    "notimplemented",
+    "not implemented",
+    "not supported",
+    "unsupported",
+    "no battery",
+)
+_SEVERITY_ORDER: dict[str, int] = {"critical": 0, "warning": 1, "info": 2}
+_HTML_COPY_JS: str = (
+    '(function(){document.addEventListener("click",function(e){'
+    'var b=e.target&&e.target.closest?e.target.closest(".copy-btn"):null;'
+    "if(!b)return;"
+    'var w=b.closest(".code-block");'
+    'var c=w?w.querySelector("code"):null;'
+    "if(!c)return;"
+    'var t=c.textContent||"";'
+    "function ok(){"
+    'var l=b.getAttribute("data-label")||"Copy";'
+    'b.textContent="Copied!";b.classList.add("copied");'
+    'setTimeout(function(){b.textContent=l;b.classList.remove("copied");},1800);'
+    "}"
+    "function fb(){"
+    'var a=document.createElement("textarea");'
+    'a.value=t;a.setAttribute("readonly","");'
+    'a.style.position="fixed";a.style.opacity="0";'
+    "document.body.appendChild(a);a.select();"
+    'try{if(document.execCommand("copy"))ok();}catch(_){}'
+    "document.body.removeChild(a);"
+    "}"
+    "if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){"
+    "navigator.clipboard.writeText(t).then(ok,fb);"
+    "}else{fb();}"
+    "});})();"
+)
+_HTML_COPY_JS_SHA256: str = base64.b64encode(
+    hashlib.sha256(_HTML_COPY_JS.encode("utf-8")).digest()
+).decode("ascii")
 _COMMON_WORD_SAFELIST: frozenset[str] = frozenset(
     {
         "admin",
@@ -91,6 +143,7 @@ _PERMISSION_DENIED_LABELS: tuple[tuple[str, str], ...] = (
     (".temperature_c", "SSD Temp"),
     (".read_errors_uncorrected", "SSD Error Counters"),
     (".write_errors_uncorrected", "SSD Error Counters"),
+    (".uncorrected_errors", "SSD Error Counters"),
     ("hardware.secure_boot.enabled", "Secure Boot"),
     ("hardware.tpm.ready", "TPM Status"),
     ("storage.efi_partition.free_mb", "EFI Free MB"),
@@ -140,7 +193,8 @@ def format_display_timestamp(utc_iso: str | None, *, tz: tzinfo | None = None) -
     target_tz = tz if tz is not None else _local_tzinfo()
     local_dt = dt.astimezone(target_tz)
     tz_label = _format_tz_label(local_dt)
-    return f"{local_dt.strftime('%d %b %Y, %I:%M %p')} {tz_label} ({raw})"
+    clean_utc = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"{local_dt.strftime('%d %b %Y, %I:%M %p')} {tz_label} ({clean_utc})"
 
 
 def format_local_short_timestamp(utc_iso: str | None, *, tz: tzinfo | None = None) -> str:
@@ -155,8 +209,14 @@ def format_local_short_timestamp(utc_iso: str | None, *, tz: tzinfo | None = Non
     return f"{local_dt.strftime('%d %b %Y, %I:%M %p')} {tz_label}"
 
 
-def _format_embedded_timestamps(text: str, *, tz: tzinfo | None = None) -> str:
-    return _ISO_UTC_RE.sub(lambda m: format_display_timestamp(m.group(0), tz=tz), text)
+def _format_embedded_timestamps(
+    text: str,
+    *,
+    tz: tzinfo | None = None,
+    include_utc: bool = False,
+) -> str:
+    formatter = format_display_timestamp if include_utc else format_local_short_timestamp
+    return _ISO_UTC_RE.sub(lambda m: formatter(m.group(0), tz=tz), text)
 
 
 def compute_verdict(
@@ -221,6 +281,198 @@ def _esc(value: Any) -> str:
 def _format_inline_code_html(text: str) -> str:
     """HTML-escape text first, then render inline Markdown backticks as <code>...</code>."""
     return _INLINE_BACKTICK_RE.sub(r"<code>\1</code>", _esc(text))
+
+
+def _format_inline_rich_html(text: str) -> str:
+    """HTML-escape text first, then render inline `code` and **bold** safely."""
+    escaped = _esc(text)
+    parts: list[str] = []
+    last = 0
+    for match in _INLINE_BACKTICK_RE.finditer(escaped):
+        before = escaped[last : match.start()]
+        parts.append(_INLINE_BOLD_RE.sub(r"<strong>\1</strong>", before))
+        parts.append(f"<code>{match.group(1)}</code>")
+        last = match.end()
+    parts.append(_INLINE_BOLD_RE.sub(r"<strong>\1</strong>", escaped[last:]))
+    return "".join(parts)
+
+
+def _resolve_alert_playbook(alert: dict[str, Any]) -> dict[str, Any] | None:
+    playbook = alert.get("fix_playbook")
+    if isinstance(playbook, dict) and playbook.get("steps"):
+        return playbook
+    guide = get_fix_guide(
+        str(alert.get("alert_id") or ""),
+        category=str(alert.get("category") or "config"),
+    )
+    if guide.playbook is not None:
+        pb_dict = guide.playbook.to_dict()
+        if pb_dict.get("steps"):
+            return pb_dict
+    return None
+
+
+def _is_explanation_redundant(explanation: str, playbook: dict[str, Any] | None) -> bool:
+    """Return True when a playbook warning already communicates the same guidance as fix_explanation."""
+    if not explanation or not isinstance(playbook, dict):
+        return False
+    warning = str(playbook.get("warning") or "").strip()
+    if not warning:
+        return False
+    exp_tokens = {tok[:5] for tok in _WORD_TOKEN_RE.findall(explanation.lower())}
+    warn_tokens = {tok[:5] for tok in _WORD_TOKEN_RE.findall(warning.lower())}
+    if not exp_tokens or not warn_tokens:
+        return False
+    overlap = len(exp_tokens & warn_tokens) / len(exp_tokens)
+    return overlap >= 0.4
+
+
+def _sort_alerts_by_severity(alerts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        alerts,
+        key=lambda a: _SEVERITY_ORDER.get(str(a.get("severity") or "").lower(), 3),
+    )
+
+
+def _active_alerts_empty_summary(
+    suppressed: Sequence[dict[str, Any]],
+    *,
+    health_status: str = "",
+    stability_status: str = "",
+) -> tuple[str, str]:
+    """Return `(level, message)` explaining why Active Alerts is empty without misleading the user."""
+    if suppressed:
+        crit_count = sum(1 for a in suppressed if str(a.get("severity") or "").lower() == "critical")
+        warn_count = sum(1 for a in suppressed if str(a.get("severity") or "").lower() == "warning")
+        total = len(suppressed)
+        if crit_count > 0:
+            extra = f" ({total} total)" if total > crit_count else ""
+            return (
+                "crit",
+                f"No new active alerts — {crit_count} unresolved critical alert(s){extra} are in 7-day cooldown below.",
+            )
+        if warn_count > 0:
+            extra = f" ({total} total)" if total > warn_count else ""
+            return (
+                "warn",
+                f"No new active alerts — {warn_count} unresolved warning alert(s){extra} are in 7-day cooldown below.",
+            )
+        return (
+            "info",
+            f"No new active alerts — {total} informational alert(s) are in 7-day cooldown below.",
+        )
+
+    if health_status in ("critical", "warning") or stability_status in ("unstable", "watch"):
+        level = "crit" if health_status == "critical" or stability_status == "unstable" else "warn"
+        return (
+            level,
+            "No new active alerts triggered, but diagnostic status requires attention — "
+            "review Diagnostic Summary & Coverage and technical details below.",
+        )
+    return ("ok", "")
+
+
+def _is_expected_limit_error(error_text: str) -> bool:
+    lowered = error_text.lower()
+    return any(marker in lowered for marker in _EXPECTED_LIMIT_ERROR_MARKERS)
+
+
+def _partition_collector_errors(errors: Sequence[Any]) -> tuple[list[str], list[str]]:
+    expected: list[str] = []
+    unexpected: list[str] = []
+    for raw in errors:
+        cleaned = " ".join(str(raw).split())
+        if not cleaned:
+            continue
+        if _is_expected_limit_error(cleaned):
+            expected.append(cleaned)
+        else:
+            unexpected.append(cleaned)
+    return expected, unexpected
+
+
+def _format_duration_compact(total_ms: int) -> str:
+    if total_ms >= 1000:
+        return f"{total_ms / 1000.0:.1f}s"
+    return f"{total_ms}ms"
+
+
+def _has_permission_denied_metrics(collectors_list: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        str(metric.get("status") or "") == "permission_denied"
+        for collector in collectors_list
+        for metric in collector.get("metrics", [])
+    )
+
+
+def _collector_stats(collector: dict[str, Any]) -> dict[str, Any]:
+    metrics = collector.get("metrics", [])
+    crit = sum(1 for m in metrics if str(m.get("status") or "") == "critical")
+    warn = sum(1 for m in metrics if str(m.get("status") or "") == "warning")
+    healthy = sum(1 for m in metrics if str(m.get("status") or "") == "healthy")
+    perm_denied = sum(1 for m in metrics if str(m.get("status") or "") == "permission_denied")
+    unsupported = sum(1 for m in metrics if str(m.get("status") or "") == "unsupported")
+    other_unavail = sum(
+        1 for m in metrics if str(m.get("status") or "") in ("unavailable", "error")
+    )
+    expected_limits, unexpected_errors = _partition_collector_errors(collector.get("errors", []))
+    mod_status = str(collector.get("status") or "unknown")
+    duration_ms = int(collector.get("duration_ms") or 0)
+    duration_compact = _format_duration_compact(duration_ms)
+
+    has_issues = (
+        crit > 0
+        or warn > 0
+        or mod_status.lower() == "error"
+        or bool(unexpected_errors)
+    )
+
+    if crit > 0:
+        badge_status = "critical"
+    elif warn > 0:
+        badge_status = "warning"
+    elif mod_status.lower() == "error" or unexpected_errors:
+        badge_status = "error"
+    else:
+        badge_status = mod_status
+
+    summary_parts: list[str] = []
+    if has_issues:
+        if crit > 0:
+            summary_parts.append(f"{crit} critical")
+        if warn > 0:
+            summary_parts.append(f"{warn} warning")
+        if healthy > 0:
+            summary_parts.append(f"{healthy} healthy")
+    else:
+        if healthy > 0 or len(metrics) == 0:
+            unit_lbl = "healthy metric" if healthy == 1 else "healthy metrics"
+            summary_parts.append(f"{healthy} {unit_lbl}" if metrics else "0 metrics")
+    if perm_denied > 0:
+        summary_parts.append(f"{perm_denied} admin-restricted")
+    if unsupported > 0:
+        summary_parts.append(f"{unsupported} unsupported")
+    if other_unavail > 0:
+        summary_parts.append(f"{other_unavail} unavailable")
+    if unexpected_errors:
+        err_lbl = "error" if len(unexpected_errors) == 1 else "errors"
+        summary_parts.append(f"{len(unexpected_errors)} {err_lbl}")
+    summary_parts.append(duration_compact)
+
+    return {
+        "crit": crit,
+        "warn": warn,
+        "healthy": healthy,
+        "perm_denied": perm_denied,
+        "unsupported": unsupported,
+        "other_unavail": other_unavail,
+        "expected_limitations": expected_limits,
+        "unexpected_errors": unexpected_errors,
+        "has_issues": has_issues,
+        "badge_status": badge_status,
+        "duration_compact": duration_compact,
+        "summary_text": " · ".join(summary_parts),
+    }
 
 
 def _esc_md_cell(value: Any) -> str:
@@ -473,7 +725,7 @@ def _render_alert_bullets(
     show_cooldown: bool = False,
 ) -> list[str]:
     lines: list[str] = []
-    for alert in alerts:
+    for alert in _sort_alerts_by_severity(alerts):
         esc_tag = (
             f" · **ESCALATED from `{alert['escalated_from']}`**"
             if alert.get("escalated_from")
@@ -490,21 +742,15 @@ def _render_alert_bullets(
             cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
             lines.append(f"  - Cooldown: {cd_text}")
 
-        playbook = alert.get("fix_playbook")
-        if not isinstance(playbook, dict):
-            guide = get_fix_guide(
-                str(alert.get("alert_id") or ""),
-                category=str(alert.get("category") or "config"),
-            )
-            playbook = guide.playbook.to_dict() if guide.playbook is not None else None
-
-        if isinstance(playbook, dict) and playbook.get("steps"):
+        playbook = _resolve_alert_playbook(alert)
+        if playbook is not None:
             lines.extend(_render_playbook_markdown(playbook))
         else:
             lines.append(f"  - Manual fix hint: {alert['fix_hint']}")
 
-        if alert.get("fix_explanation"):
-            lines.append(f"  - Context: {alert['fix_explanation']}")
+        explanation = str(alert.get("fix_explanation") or "").strip()
+        if explanation and not _is_explanation_redundant(explanation, playbook):
+            lines.append(f"  - Context: {explanation}")
     return lines
 
 
@@ -515,6 +761,9 @@ def render_markdown_report(
 ) -> str:
     """Render a structured, readable local Markdown diagnostic report."""
     analysis_dict = _normalize_analysis(analysis)
+    collectors_list = snapshot["collectors"]
+    has_perm_denied = _has_permission_denied_metrics(collectors_list)
+
     if analysis_dict is not None:
         cov = analysis_dict["coverage"]
         coverage_line = (
@@ -522,18 +771,18 @@ def render_markdown_report(
             f"`{cov['metrics_available']}/{cov['metrics_total']}` metrics available"
         )
     else:
-        total_metrics = sum(len(c["metrics"]) for c in snapshot["collectors"])
+        total_metrics = sum(len(c["metrics"]) for c in collectors_list)
         available_metrics = sum(
             1
-            for c in snapshot["collectors"]
+            for c in collectors_list
             for m in c["metrics"]
             if m["status"] in ("healthy", "warning", "critical")
         )
         completed_collectors = sum(
-            1 for c in snapshot["collectors"] if c["status"] in ("ok", "partial")
+            1 for c in collectors_list if c["status"] in ("ok", "partial")
         )
         coverage_line = (
-            f"`{completed_collectors}/{len(snapshot['collectors'])}` collectors completed · "
+            f"`{completed_collectors}/{len(collectors_list)}` collectors completed · "
             f"`{available_metrics}/{total_metrics}` metrics available"
         )
 
@@ -568,16 +817,19 @@ def render_markdown_report(
         )
 
         unavail_domains = analysis_dict["coverage"].get("unavailable_domains", [])
-        if unavail_domains:
-            lines.extend(["", "### Unavailable / Permission-Denied Coverage"])
+        if unavail_domains or has_perm_denied:
+            lines.extend(["", "### Expected Coverage Limitations"])
             for dom in unavail_domains:
                 lines.append(f"- {dom}")
+            if has_perm_denied:
+                lines.append(f"> {_ADMIN_UNLOCK_TIP}")
 
         baseline_status = analysis_dict.get("baseline_status", "no_baseline")
         if snapshot["mode"] == "run" or baseline_status != "no_baseline":
             lines.extend(["", f"## Configuration Drift Observations (`{baseline_status}`)"])
             baseline_note_display = _format_embedded_timestamps(
-                str(analysis_dict.get("baseline_note", ""))
+                str(analysis_dict.get("baseline_note", "")),
+                include_utc=True,
             )
             lines.append(f"- {baseline_note_display}")
             drifts = analysis_dict.get("config_drift", [])
@@ -595,12 +847,20 @@ def render_markdown_report(
 
         lines.extend(["", "## Active Alerts & Manual Fix Guides"])
         active_alerts = analysis_dict.get("active_alerts", [])
+        suppressed = analysis_dict.get("suppressed_cooldown_alerts", [])
         if active_alerts:
             lines.extend(_render_alert_bullets(active_alerts))
         else:
-            lines.append("_No active alerts triggered._")
+            empty_level, empty_msg = _active_alerts_empty_summary(
+                suppressed,
+                health_status=str(health.get("status") or ""),
+                stability_status=str(stability.get("status") or ""),
+            )
+            if empty_level != "ok" and empty_msg:
+                lines.append(f"> **Attention:** {empty_msg}")
+            else:
+                lines.append("_No active alerts triggered._")
 
-        suppressed = analysis_dict.get("suppressed_cooldown_alerts", [])
         if suppressed:
             lines.extend(["", "## Suppressed Cooldown Alerts (7-Day Window)"])
             lines.extend(_render_alert_bullets(suppressed, show_cooldown=True))
@@ -609,38 +869,73 @@ def render_markdown_report(
         if resolved:
             lines.extend(["", "## Resolved Alerts"])
             lines.extend(_render_alert_bullets(resolved))
+    elif has_perm_denied:
+        lines.extend(["", "### Expected Coverage Limitations", f"> {_ADMIN_UNLOCK_TIP}"])
 
-    for collector in snapshot["collectors"]:
-        lines.extend(
-            [
-                "",
-                f"## Collector: `{collector['module']}` (`{collector['status']}` · {collector['duration_ms']} ms)",
-                "",
-                "| Metric | Value | Status | Source | Notes |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
+    lines.extend(["", "## Technical Diagnostics"])
+    collectors_with_stats = [(c, _collector_stats(c)) for c in collectors_list]
+    ordered_collectors = [
+        *[pair for pair in collectors_with_stats if pair[1]["has_issues"]],
+        *[pair for pair in collectors_with_stats if not pair[1]["has_issues"]],
+    ]
+
+    for collector, stats in ordered_collectors:
+        mod_name = collector["module"]
+        table_lines = [
+            "| Metric | Value | Status | Source | Notes |",
+            "| --- | --- | --- | --- | --- |",
+        ]
         for metric in collector["metrics"]:
             val_str = _esc_md_cell(_format_metric_value(metric["value"], metric["unit"]))
             reason = _esc_md_cell(_format_embedded_timestamps(str(metric["reason"])))
             name_cell = _esc_md_cell(metric["name"])
             status_cell = _esc_md_cell(metric["status"])
             source_cell = _esc_md_cell(metric["source"])
-            lines.append(
+            table_lines.append(
                 f"| `{name_cell}` | {val_str} | `{status_cell}` | `{source_cell}` | {reason} |"
             )
 
+        extra_lines: list[str] = []
         if analysis_dict is None:
             if collector["alerts"]:
-                lines.extend(["", "### Alerts"])
-                lines.extend(_render_alert_bullets(collector["alerts"]))
+                extra_lines.extend(["", "#### Alerts"])
+                extra_lines.extend(_render_alert_bullets(collector["alerts"]))
             else:
-                lines.extend(["", "_No alerts triggered._"])
+                extra_lines.extend(["", "_No alerts triggered._"])
 
-        if collector["errors"]:
-            lines.extend(["", "### Collection Errors"])
-            for err in collector["errors"]:
-                lines.append(f"- {' '.join(str(err).split())}")
+        if stats["expected_limitations"]:
+            extra_lines.extend(["", "#### Expected Coverage Limitations"])
+            for lim in stats["expected_limitations"]:
+                extra_lines.append(f"- {lim}")
+
+        if stats["unexpected_errors"]:
+            extra_lines.extend(["", "### Collection Errors"])
+            for err in stats["unexpected_errors"]:
+                extra_lines.append(f"- {err}")
+
+        if stats["has_issues"]:
+            lines.extend(
+                [
+                    "",
+                    f"### Collector: `{mod_name}` — {stats['summary_text']}",
+                    "",
+                    *table_lines,
+                    *extra_lines,
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "<details>",
+                    f"<summary><code>{_esc(mod_name)}</code> — {_esc(stats['summary_text'])}</summary>",
+                    "",
+                    *table_lines,
+                    *extra_lines,
+                    "",
+                    "</details>",
+                ]
+            )
 
     return "\n".join(lines)
 
@@ -648,79 +943,135 @@ def render_markdown_report(
 _HTML_CSS = """
 :root {
   color-scheme: light dark;
-  --bg: #f1f5f9;
-  --card: #ffffff;
-  --border: #cbd5e1;
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #dde4ee;
+  --border-strong: #cbd5e1;
   --text: #0f172a;
   --muted: #475569;
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
   --ok-bg: #dcfce7;
   --ok-fg: #166534;
+  --ok-border: #86efac;
   --warn-bg: #fef3c7;
   --warn-fg: #92400e;
+  --warn-border: #fcd34d;
   --crit-bg: #fee2e2;
   --crit-fg: #991b1b;
+  --crit-border: #fca5a5;
   --info-bg: #e0f2fe;
   --info-fg: #075985;
+  --info-border: #7dd3fc;
+  --admin-yes-bg: #ede9fe;
+  --admin-yes-fg: #5b21b6;
   --muted-bg: #e2e8f0;
   --muted-fg: #334155;
-  --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  --code-bg: #0f172a;
+  --code-bar: #1e293b;
+  --code-fg: #e2e8f0;
+  --inline-code-bg: #eef2f7;
+  --row-crit-bg: rgba(239, 68, 68, 0.06);
+  --row-warn-bg: rgba(245, 158, 11, 0.07);
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f172a;
-    --card: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-alt: #172033;
+    --border: #243045;
+    --border-strong: #334155;
+    --text: #e2e8f0;
     --muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-soft: #172554;
     --ok-bg: #14532d;
     --ok-fg: #bbf7d0;
-    --warn-bg: #78350f;
+    --ok-border: #166534;
+    --warn-bg: #451a03;
     --warn-fg: #fde68a;
-    --crit-bg: #7f1d1d;
+    --warn-border: #92400e;
+    --crit-bg: #450a0a;
     --crit-fg: #fecaca;
+    --crit-border: #991b1b;
     --info-bg: #0c4a6e;
     --info-fg: #bae6fd;
-    --muted-bg: #334155;
+    --info-border: #0369a1;
+    --admin-yes-bg: #2e1065;
+    --admin-yes-fg: #ddd6fe;
+    --muted-bg: #1e293b;
     --muted-fg: #cbd5e1;
-    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    --code-bg: #070b14;
+    --code-bar: #131c2e;
+    --code-fg: #e2e8f0;
+    --inline-code-bg: #1e293b;
+    --row-crit-bg: rgba(239, 68, 68, 0.12);
+    --row-warn-bg: rgba(245, 158, 11, 0.11);
+    --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
   }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  padding: 20px;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  padding: 24px 20px 40px 20px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   background: var(--bg);
   color: var(--text);
-  line-height: 1.5;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
 }
+a { color: var(--accent); text-decoration: none; font-weight: 600; }
+a:hover { text-decoration: underline; }
 .container { max-width: 1120px; margin: 0 auto; }
-h1, h2, h3 { margin: 0 0 0.5rem 0; line-height: 1.3; }
-h1 { font-size: 1.45rem; }
+h1, h2, h3, h4 { margin: 0 0 0.55rem 0; line-height: 1.3; letter-spacing: -0.01em; }
+h1 { font-size: 1.5rem; }
 h2 { font-size: 1.12rem; }
-h3 { font-size: 0.98rem; }
+h3 { font-size: 0.98rem; margin-top: 12px; }
+h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
 .card {
-  background: var(--card);
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 20px;
+  border-radius: 12px;
+  padding: 18px 20px;
   margin-bottom: 16px;
   box-shadow: var(--shadow);
 }
-.hero { border-left: 6px solid var(--border); }
+.hero { border-left: 5px solid var(--border-strong); }
 .hero-ok { border-left-color: var(--ok-fg); }
 .hero-warn { border-left-color: var(--warn-fg); }
 .hero-crit { border-left-color: var(--crit-fg); }
-.hero-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-.hero-meta { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 0.88rem; color: var(--muted); margin-top: 8px; }
+.hero-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.hero-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
+.exec-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.exec-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.exec-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
+.exec-val { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 1rem; }
+.exec-sub { font-size: 0.82rem; color: var(--muted); overflow-wrap: anywhere; }
 .banner {
   background: var(--info-bg);
   color: var(--info-fg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
-  margin-top: 12px;
-  font-size: 0.9rem;
+  border: 1px solid var(--info-border);
+  border-radius: 10px;
+  padding: 12px 15px;
+  margin-top: 14px;
+  font-size: 0.88rem;
+  line-height: 1.5;
 }
 .kpi-grid {
   display: grid;
@@ -729,25 +1080,209 @@ h3 { font-size: 0.98rem; }
   margin-bottom: 16px;
 }
 .kpi-tile {
-  background: var(--card);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 12px 14px;
   box-shadow: var(--shadow);
 }
-.kpi-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
-.kpi-value { font-size: 1.15rem; font-weight: 700; margin: 4px 0 2px 0; }
+.kpi-label { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+.kpi-value { font-size: 1.08rem; font-weight: 700; margin: 5px 0 3px 0; }
 .kpi-sub { font-size: 0.8rem; color: var(--muted); }
-.action-list { display: grid; gap: 10px; }
-.action-item {
+.action-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
+.alert-card {
   border: 1px solid var(--border);
+  border-left: 4px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--surface-alt);
+  min-width: 0;
+}
+.alert-crit { border-left-color: var(--crit-fg); }
+.alert-warn { border-left-color: var(--warn-fg); }
+.alert-info { border-left-color: var(--info-fg); }
+.alert-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+.alert-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.alert-summary { font-size: 0.98rem; color: var(--text); }
+.alert-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.alert-meta {
+  font-size: 0.84rem;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+.alert-cooldown {
+  font-size: 0.83rem;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.alert-hint {
+  margin-top: 8px;
+  font-size: 0.9rem;
+  padding: 9px 12px;
   border-radius: 8px;
-  padding: 12px 14px;
-  background: var(--bg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.alert-context {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.playbook {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+.playbook-steps-title {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  font-weight: 700;
+}
+.playbook-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step-counter;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+.playbook-steps > li {
+  counter-increment: step-counter;
+  position: relative;
+  padding-left: 34px;
+  min-width: 0;
+}
+.playbook-steps > li::before {
+  content: counter(step-counter);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--muted-bg);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-text { font-size: 0.9rem; overflow-wrap: anywhere; }
+.code-block {
+  margin-top: 6px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: var(--code-bg);
+  color: var(--code-fg);
+  min-width: 0;
+  max-width: 100%;
+}
+.code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  background: var(--code-bar);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  min-width: 0;
+  max-width: 100%;
+}
+.code-lang {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-weight: 600;
+}
+.copy-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.copy-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.copy-btn.copied {
+  background: #15803d;
+  border-color: #22c55e;
+  color: #ffffff;
+}
+.code-block pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+.code-block pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.callout {
+  border-radius: 8px;
+  padding: 10px 13px;
+  font-size: 0.87rem;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+}
+.callout-title {
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+.callout-warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+  border-left-color: var(--warn-fg);
+}
+.callout-verify {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: var(--ok-border);
+  border-left-color: var(--ok-fg);
 }
 .empty-state {
   background: var(--ok-bg);
   color: var(--ok-fg);
+  border: 1px solid var(--ok-border);
   border-radius: 8px;
   padding: 12px 14px;
   font-weight: 500;
@@ -755,38 +1290,65 @@ h3 { font-size: 0.98rem; }
 .empty-state-warn {
   background: var(--warn-bg);
   color: var(--warn-fg);
+  border: 1px solid var(--warn-border);
   border-radius: 8px;
   padding: 12px 14px;
   font-weight: 500;
 }
+.empty-state-crit {
+  background: var(--crit-bg);
+  color: var(--crit-fg);
+  border: 1px solid var(--crit-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-weight: 500;
+}
+.empty-state-crit a, .empty-state-warn a {
+  color: inherit;
+  text-decoration: underline;
+  margin-left: 6px;
+}
 .diag-bar {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 12px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
 .diag-box {
-  background: var(--bg);
+  background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   font-size: 0.88rem;
+}
+.limits-box {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 0.86rem;
 }
 .badge {
   display: inline-block;
   padding: 2px 9px;
   border-radius: 999px;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 700;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: nowrap;
 }
-.badge-lg { font-size: 0.92rem; padding: 4px 12px; }
+.badge-lg { font-size: 0.9rem; padding: 5px 13px; }
 .badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
 .badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
 .badge-crit { background: var(--crit-bg); color: var(--crit-fg); }
 .badge-info { background: var(--info-bg); color: var(--info-fg); }
+.badge-admin-yes { background: var(--admin-yes-bg); color: var(--admin-yes-fg); }
+.badge-admin-no { background: var(--muted-bg); color: var(--muted-fg); }
 .badge-muted { background: var(--muted-bg); color: var(--muted-fg); }
 details.accordion { padding: 0; overflow: hidden; }
+details.accordion-crit { border-color: var(--crit-border); }
+details.accordion-issue { border-color: var(--warn-border); }
 details.accordion > summary {
   cursor: pointer;
   padding: 13px 18px;
@@ -809,22 +1371,61 @@ details.accordion[open] > summary > span:first-child::before {
   content: "\\25BE ";
 }
 details.accordion[open] > summary { border-bottom: 1px solid var(--border); }
-.accordion-body { padding: 12px 18px 16px 18px; }
+.accordion-body { padding: 14px 18px 18px 18px; }
 .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; min-width: 580px; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { color: var(--muted); font-weight: 600; }
-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.86em; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+  table-layout: fixed;
+}
+th, td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+th {
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+col.col-metric { width: 27%; }
+col.col-value { width: 15%; }
+col.col-status { width: 10%; }
+col.col-source { width: 17%; }
+col.col-notes { width: 31%; }
+tr.row-crit { background: var(--row-crit-bg); }
+tr.row-warn { background: var(--row-warn-bg); }
+code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.85em;
+  background: var(--inline-code-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.callout code { background: rgba(15, 23, 42, 0.08); }
 .muted { color: var(--muted); }
+.section-heading { margin: 20px 0 10px 0; font-size: 1.08rem; }
 ul { margin: 8px 0; padding-left: 20px; }
+@media (max-width: 900px) {
+  .exec-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 640px) {
   body { padding: 12px; }
   .card { padding: 14px; }
+  .exec-grid { grid-template-columns: 1fr; }
+  table { table-layout: auto; min-width: 540px; }
 }
 @media print {
   body { background: #ffffff; color: #000000; padding: 0; }
-  .card, .kpi-tile { box-shadow: none; break-inside: avoid; }
+  .card, .kpi-tile, .exec-card { box-shadow: none; break-inside: avoid; }
   details.accordion { break-inside: avoid; }
+  .copy-btn { display: none; }
 }
 """
 
@@ -1093,35 +1694,200 @@ def _build_kpi_tiles(
     ]
 
 
-def _render_html_alerts(alerts: Sequence[dict[str, Any]], *, show_cooldown: bool = False) -> str:
+def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
+    """Render a structured fix playbook as an offline-safe HTML action card block."""
+    parts: list[str] = ['<div class="playbook">']
+    has_copy_btn = False
+
+    warning = str(playbook.get("warning") or "").strip()
+    if warning:
+        parts.append(
+            '<div class="callout callout-warn">'
+            '<div class="callout-title">Warning</div>'
+            f"<div>{_format_inline_rich_html(warning)}</div>"
+            "</div>"
+        )
+
+    raw_steps = playbook.get("steps") or []
+    step_items: list[str] = []
+    for step in raw_steps:
+        if not isinstance(step, dict):
+            continue
+        instruction = str(step.get("instruction") or "").strip()
+        if not instruction:
+            continue
+        li_parts = [f'<div class="step-text">{_format_inline_rich_html(instruction)}</div>']
+        command = str(step.get("command") or "").strip()
+        if command:
+            has_copy_btn = True
+            lang = str(step.get("language") or "").strip() or "shell"
+            li_parts.append(
+                '<div class="code-block">'
+                '<div class="code-bar">'
+                f'<span class="code-lang">{_esc(lang)}</span>'
+                '<button type="button" class="copy-btn" data-label="Copy" aria-label="Copy command">Copy</button>'
+                "</div>"
+                f"<pre><code>{_esc(command)}</code></pre>"
+                "</div>"
+            )
+        step_items.append(f"<li>{''.join(li_parts)}</li>")
+
+    if step_items:
+        parts.append('<div class="playbook-steps-title">Fix Steps</div>')
+        parts.append(f'<ol class="playbook-steps">{"".join(step_items)}</ol>')
+
+    verify = str(playbook.get("verify") or "").strip()
+    if verify:
+        parts.append(
+            '<div class="callout callout-verify">'
+            '<div class="callout-title">Verify</div>'
+            f"<div>{_format_inline_rich_html(verify)}</div>"
+            "</div>"
+        )
+
+    parts.append("</div>")
+    return "\n".join(parts), has_copy_btn
+
+
+def _render_html_alerts(
+    alerts: Sequence[dict[str, Any]],
+    *,
+    show_cooldown: bool = False,
+) -> tuple[str, bool]:
     if not alerts:
-        return '<p class="muted">No items in this section.</p>'
+        return '<p class="muted">No items in this section.</p>', False
+    has_copy_buttons = False
     items: list[str] = ['<div class="action-list">']
-    for alert in alerts:
-        sev = str(alert.get("severity") or "info")
+    for alert in _sort_alerts_by_severity(alerts):
+        sev = str(alert.get("severity") or "info").lower()
+        card_sev_cls = "alert-crit" if sev == "critical" else ("alert-warn" if sev == "warning" else "alert-info")
         esc_note = ""
         if alert.get("escalated_from"):
             esc_note = f' <span class="badge badge-crit">ESCALATED from {_esc(alert["escalated_from"])}</span>'
         evidence_text = _format_embedded_timestamps(str(alert.get("evidence", "")))
         summary_text = _format_embedded_timestamps(str(alert.get("summary", "")))
-        items.append('<div class="action-item">')
+        playbook = _resolve_alert_playbook(alert)
+
+        badge_chips: list[str] = []
+        if playbook is not None:
+            req_admin = bool(playbook.get("requires_admin"))
+            admin_cls = "badge-admin-yes" if req_admin else "badge-admin-no"
+            admin_txt = "Requires Admin: Yes" if req_admin else "Requires Admin: No"
+            badge_chips.append(f'<span class="badge {admin_cls}">{admin_txt}</span>')
+        if alert.get("category"):
+            badge_chips.append(f'<span class="badge badge-muted">{_esc(alert.get("category", ""))}</span>')
+        if alert.get("blast_radius"):
+            badge_chips.append(f'<span class="badge badge-muted">{_esc(alert.get("blast_radius", ""))}</span>')
+
+        items.append(f'<article class="alert-card {card_sev_cls}">')
+        items.append('<div class="alert-head">')
         items.append(
-            f'<span class="badge {_badge_class(sev)}">{_esc(_pill_label(sev))}</span> '
-            f'<code>{_esc(alert.get("alert_id", ""))}</code> '
-            f'<span class="muted">({_esc(alert.get("category", ""))}, blast radius: '
-            f'<code>{_esc(alert.get("blast_radius", ""))}</code>)</span>{esc_note}: '
-            f'<strong>{_esc(summary_text)}</strong>'
+            '<div class="alert-title-row">'
+            f'<span class="badge {_badge_class(sev)}">{_esc(_pill_label(sev))}</span>'
+            f'<strong class="alert-summary">{_esc(summary_text)}</strong>'
+            f"{esc_note}"
+            "</div>"
         )
-        items.append(f'<div class="muted">Evidence: {_esc(evidence_text)}</div>')
+        items.append(f'<div class="alert-badges">{"".join(badge_chips)}</div>')
+        items.append("</div>")
+        items.append(
+            '<div class="alert-meta">'
+            f'<code>{_esc(alert.get("alert_id", ""))}</code>'
+            "<span>&middot;</span>"
+            f"<span><strong>Evidence:</strong> {_esc(evidence_text)}</span>"
+            "</div>"
+        )
         if show_cooldown and alert.get("cooldown_reason"):
             cd_text = _format_embedded_timestamps(str(alert["cooldown_reason"]))
-            items.append(f'<div class="muted">Cooldown: {_esc(cd_text)}</div>')
-        items.append(f'<div>Next step: {_format_inline_code_html(str(alert.get("fix_hint", "")))}</div>')
-        if alert.get("fix_explanation"):
-            items.append(f'<div class="muted">Context: {_esc(alert["fix_explanation"])}</div>')
-        items.append("</div>")
+            items.append(f'<div class="alert-cooldown"><strong>Cooldown:</strong> {_esc(cd_text)}</div>')
+
+        if playbook is not None:
+            pb_html, pb_has_copy = _render_playbook_html(playbook)
+            has_copy_buttons = has_copy_buttons or pb_has_copy
+            items.append(pb_html)
+        else:
+            items.append(
+                f'<div class="alert-hint"><strong>Next step:</strong> '
+                f'{_format_inline_code_html(str(alert.get("fix_hint", "")))}</div>'
+            )
+
+        explanation = str(alert.get("fix_explanation") or "").strip()
+        if explanation and not _is_explanation_redundant(explanation, playbook):
+            items.append(f'<div class="alert-context">Context: {_esc(explanation)}</div>')
+        items.append("</article>")
     items.append("</div>")
-    return "\n".join(items)
+    return "\n".join(items), has_copy_buttons
+
+
+def _build_executive_summary_cards(
+    snapshot: dict[str, Any],
+    analysis_dict: dict[str, Any] | None,
+) -> list[tuple[str, str, str, str]]:
+    """Return 4 executive summary cards: `(label, badge_text, badge_cls, subtext)` for Health, Stability, Coverage, Drift."""
+    collectors_list = snapshot.get("collectors", [])
+    if analysis_dict is not None:
+        health = analysis_dict.get("health", {})
+        h_st = str(health.get("status") or "insufficient_data")
+        h_reasons = [str(r) for r in health.get("reasons", [])]
+        h_sub = h_reasons[0] if h_reasons else "All core hardware & protection checks healthy"
+
+        stab = analysis_dict.get("stability", {})
+        s_st = str(stab.get("status") or "insufficient_data")
+        s_reasons = [str(r) for r in stab.get("reasons", [])]
+        s_pts = int(stab.get("penalty_points") or 0)
+        if s_reasons:
+            s_sub = s_reasons[0]
+        elif s_pts > 0:
+            s_sub = f"7-day penalty: {s_pts} pts"
+        else:
+            s_sub = "No recent 7-day stability events"
+
+        cov = analysis_dict.get("coverage", {})
+        c_done = int(cov.get("collectors_completed") or 0)
+        c_tot = int(cov.get("collectors_total") or 0)
+        m_avail = int(cov.get("metrics_available") or 0)
+        m_tot = int(cov.get("metrics_total") or 0)
+        cov_val = f"{c_done}/{c_tot} collectors"
+        cov_cls = "badge-ok" if c_done == c_tot and m_avail == m_tot else ("badge-info" if c_done == c_tot else "badge-warn")
+        unavail_doms = [str(d) for d in cov.get("unavailable_domains", [])]
+        cov_sub = f"{m_avail}/{m_tot} metrics available" + (
+            f" · {len(unavail_doms)} limited" if unavail_doms else ""
+        )
+
+        drifts = analysis_dict.get("config_drift", [])
+        b_status = str(analysis_dict.get("baseline_status") or "no_baseline")
+        if drifts:
+            d_val = f"{len(drifts)} change" if len(drifts) == 1 else f"{len(drifts)} changes"
+            d_cls = "badge-warn"
+            d_sub = str(drifts[0].get("label") or "Config changed vs baseline")
+        elif b_status == "compared":
+            d_val = "No Drift"
+            d_cls = "badge-ok"
+            d_sub = "Matches saved baseline"
+        else:
+            d_val = b_status.replace("_", " ").title()
+            d_cls = "badge-muted"
+            d_sub = "Baseline comparison status"
+    else:
+        total_m = sum(len(c.get("metrics", [])) for c in collectors_list)
+        avail_m = sum(
+            1
+            for c in collectors_list
+            for m in c.get("metrics", [])
+            if str(m.get("status") or "") in ("healthy", "warning", "critical")
+        )
+        done_c = sum(1 for c in collectors_list if str(c.get("status") or "") in ("ok", "partial"))
+        h_st, h_sub = "N/A", "Snapshot without full analysis"
+        s_st, s_sub = "N/A", "Snapshot without full analysis"
+        cov_val, cov_cls, cov_sub = f"{done_c}/{len(collectors_list)} collectors", "badge-info", f"{avail_m}/{total_m} metrics available"
+        d_val, d_cls, d_sub = "No Baseline", "badge-muted", "Run --init to capture baseline"
+
+    return [
+        ("Health", h_st.replace("_", " ").title(), _badge_class(h_st), h_sub),
+        ("Stability", s_st.replace("_", " ").title(), _badge_class(s_st), s_sub),
+        ("Coverage", cov_val, cov_cls, cov_sub),
+        ("Drift", d_val, d_cls, d_sub),
+    ]
 
 
 def render_html_report(
@@ -1129,7 +1895,7 @@ def render_html_report(
     notes: Sequence[str] = (),
     analysis: AnalysisReport | dict[str, Any] | None = None,
 ) -> str:
-    """Render a 5-second executive, strictly redacted & HTML-escaped, zero-JS static HTML report."""
+    """Render an offline-first, strictly redacted & HTML-escaped executive HTML report."""
     # Redact all dynamic fields before HTML escaping (preserves driver versions via redact_payload)
     safe_snapshot = redact_payload(snapshot)
     raw_analysis = _normalize_analysis(analysis)
@@ -1141,7 +1907,8 @@ def render_html_report(
     collected_dt = _parse_iso_utc(raw_collected)
     if collected_dt is not None:
         local_collected = _esc(format_local_short_timestamp(raw_collected))
-        collected_html = f"<strong>{local_collected}</strong> (<code>{_esc(raw_collected)}</code>)"
+        clean_utc = _esc(collected_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        collected_html = f"<strong>{local_collected}</strong> (<code>{clean_utc}</code>)"
     else:
         collected_html = f"<code>{_esc(raw_collected)}</code>"
     schema_version = _esc(safe_snapshot.get("schema_version", SCHEMA_VERSION))
@@ -1151,6 +1918,7 @@ def render_html_report(
     is_admin = bool(safe_snapshot.get("is_admin", False))
     priv_label = "Admin Mode" if is_admin else "Standard Mode"
     priv_cls = "badge-ok" if is_admin else "badge-info"
+    has_perm_denied = _has_permission_denied_metrics(collectors_list)
 
     verdict_label, verdict_cls, verdict_summary = compute_verdict(safe_snapshot, analysis_dict)
     hero_border_cls = (
@@ -1159,19 +1927,10 @@ def render_html_report(
         else ("hero-crit" if verdict_cls == "badge-crit" else "hero-warn")
     )
 
-    parts: list[str] = [
-        "<!DOCTYPE html>",
-        '<html lang="en">',
-        "<head>",
-        '<meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
-        f"<title>win-sentinel Executive Report ({mode})</title>",
-        f"<style>{_HTML_CSS}</style>",
-        "</head>",
-        "<body>",
+    has_copy_buttons = False
+    body_parts: list[str] = [
         '<div class="container">',
-        # 1. 5-Second Hero Verdict Card
+        # 1. Hero Verdict Header
         f'<div class="card hero {hero_border_cls}">',
         '<div class="hero-header">',
         f'<div><h1>win-sentinel Audit Report</h1><p class="muted" style="margin:0;">{_esc(verdict_summary)}</p></div>',
@@ -1186,25 +1945,47 @@ def render_html_report(
     ]
 
     denied_labels = _collect_permission_denied_labels(collectors_list)
-    if not is_admin and denied_labels:
+    if has_perm_denied:
         formatted_labels = ", ".join(f"<strong>{_esc(lbl)}</strong>" for lbl in denied_labels)
-        parts.append(
-            '<div class="banner">'
-            "<strong>Standard Mode Notice:</strong> Some restricted telemetry returned access denied. "
-            f"Re-run from an elevated terminal (Run as Administrator) when needed to unlock {formatted_labels}."
-            "</div>"
-        )
+        if not is_admin:
+            body_parts.append(
+                '<div class="banner">'
+                "<strong>Standard Mode Notice:</strong> Some restricted telemetry returned access denied "
+                f"({formatted_labels}). {_esc(_ADMIN_UNLOCK_TIP)}"
+                "</div>"
+            )
+        else:
+            body_parts.append(
+                '<div class="banner">'
+                "<strong>Expected Coverage Limitations:</strong> Restricted telemetry returned access denied "
+                f"({formatted_labels}). {_esc(_ADMIN_UNLOCK_TIP)}"
+                "</div>"
+            )
 
     if safe_notes:
-        parts.append("<ul>")
+        body_parts.append("<ul>")
         for note in safe_notes:
-            parts.append(f"<li>{_format_inline_code_html(note)}</li>")
-        parts.append("</ul>")
-    parts.append("</div>")
+            body_parts.append(f"<li>{_format_inline_code_html(note)}</li>")
+        body_parts.append("</ul>")
+    body_parts.append("</div>")
+
+    # 1b. Executive Summary Cards (Health, Stability, Coverage, Drift)
+    exec_cards = _build_executive_summary_cards(safe_snapshot, analysis_dict)
+    body_parts.append('<div class="exec-grid" aria-label="Executive Summary">')
+    for label, val, cls, sub in exec_cards:
+        body_parts.append(
+            '<div class="exec-card">'
+            f'<div class="exec-label">{_esc(label)}</div>'
+            f'<div class="exec-val"><span class="badge {cls}">{_esc(val)}</span></div>'
+            f'<div class="exec-sub">{_esc(sub)}</div>'
+            "</div>"
+        )
+    body_parts.append("</div>")
 
     # 2. Action Needed & Recent Changes (Immediately Visible)
     active_alerts = analysis_dict.get("active_alerts", []) if analysis_dict else []
     suppressed = analysis_dict.get("suppressed_cooldown_alerts", []) if analysis_dict else []
+    resolved_items = analysis_dict.get("resolved_alerts", []) if analysis_dict else []
     raw_drifts = analysis_dict.get("config_drift", []) if analysis_dict else []
     new_bloat = analysis_dict.get("new_startup_items", []) if analysis_dict else []
     has_bloat_alert = any(str(a.get("alert_id") or "") == "startup.new_bloat_added" for a in active_alerts)
@@ -1216,25 +1997,38 @@ def render_html_report(
     show_standalone_bloat = bool(new_bloat) and not has_bloat_alert
     baseline_status = (analysis_dict or {}).get("baseline_status", "no_baseline")
     baseline_note_display = _format_embedded_timestamps(
-        str((analysis_dict or {}).get("baseline_note", ""))
+        str((analysis_dict or {}).get("baseline_note", "")),
+        include_utc=True,
     )
+    h_st_top = str((analysis_dict or {}).get("health", {}).get("status") or "")
+    s_st_top = str((analysis_dict or {}).get("stability", {}).get("status") or "")
+    crit_suppressed_count = sum(
+        1 for a in suppressed if str(a.get("severity") or "").lower() == "critical"
+    )
+    has_crit_suppressed = crit_suppressed_count > 0
 
-    parts.append('<div class="card">')
-    parts.append("<h2>Action Needed &amp; Recent Changes</h2>")
+    body_parts.append('<div class="card">')
+    body_parts.append("<h2>Action Needed &amp; Recent Changes</h2>")
     if not active_alerts and not drifts and not show_standalone_bloat:
-        if verdict_label == "All Good":
-            parts.append(
+        empty_level, empty_msg = _active_alerts_empty_summary(
+            suppressed,
+            health_status=h_st_top,
+            stability_status=s_st_top,
+        )
+        if verdict_label == "All Good" and empty_level == "ok":
+            body_parts.append(
                 '<div class="empty-state">Everything looks healthy &mdash; no active alerts, unexpected drift, or new startup bloat detected.</div>'
             )
         elif suppressed:
-            parts.append(
-                '<div class="empty-state-warn">'
-                "No new alerts surfaced on this run, but repeat alert(s) remain active under 7-day cooldown &mdash; "
-                "expand <strong>Resolved &amp; Cooldown Items</strong> and review <strong>Diagnostic Summary &amp; Coverage</strong> below."
+            state_cls = "empty-state-crit" if empty_level == "crit" else "empty-state-warn"
+            body_parts.append(
+                f'<div class="{state_cls}">'
+                f"{_esc(empty_msg)} "
+                '<a href="#cooldown-alerts">Review Cooldown Alerts &darr;</a>'
                 "</div>"
             )
         else:
-            parts.append(
+            body_parts.append(
                 '<div class="empty-state-warn">'
                 "No new alerts or drift surfaced on this run, but diagnostic status requires attention &mdash; "
                 "review <strong>Diagnostic Summary &amp; Coverage</strong> and technical details below."
@@ -1242,41 +2036,63 @@ def render_html_report(
             )
     else:
         if active_alerts:
-            parts.append("<h3>Active Alerts</h3>")
-            parts.append(_render_html_alerts(active_alerts))
+            body_parts.append("<h3>Active Alerts</h3>")
+            active_html, active_copy = _render_html_alerts(active_alerts)
+            has_copy_buttons = has_copy_buttons or active_copy
+            body_parts.append(active_html)
         if show_standalone_bloat:
-            parts.append("<h3>New Startup Bloat Detected</h3><ul>")
+            body_parts.append("<h3>New Startup Bloat Detected</h3><ul>")
             for item in new_bloat:
-                parts.append(f"<li><code>{_esc(item)}</code></li>")
-            parts.append("</ul>")
+                body_parts.append(f"<li><code>{_esc(item)}</code></li>")
+            body_parts.append("</ul>")
         if drifts:
-            parts.append(
+            body_parts.append(
                 f'<h3>Configuration Drift <span class="badge badge-muted">{_esc(baseline_status)}</span></h3>'
             )
             if baseline_note_display:
-                parts.append(f'<p class="muted">{_esc(baseline_note_display)}</p>')
-            parts.append("<ul>")
+                body_parts.append(f'<p class="muted">{_esc(baseline_note_display)}</p>')
+            body_parts.append("<ul>")
             for d in drifts:
-                parts.append(
+                body_parts.append(
                     f"<li><strong>{_esc(d['label'])}</strong> (<code>{_esc(d['metric'])}</code>): {_esc(d['summary'])}</li>"
                 )
-            parts.append("</ul>")
+            body_parts.append("</ul>")
     if baseline_note_display and not drifts and (safe_snapshot.get("mode") == "run" or baseline_status != "no_baseline"):
-        parts.append(f'<p class="muted" style="margin-top:10px;">Baseline: {_esc(baseline_note_display)}</p>')
-    parts.append("</div>")
+        body_parts.append(f'<p class="muted" style="margin-top:10px;margin-bottom:0;">Baseline: {_esc(baseline_note_display)}</p>')
+    body_parts.append("</div>")
+
+    # 2b. Urgent Suppressed Critical Alerts (Expanded by default right near the top!)
+    if has_crit_suppressed:
+        suppressed_html, supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
+        has_copy_buttons = has_copy_buttons or supp_copy
+        badge_txt = (
+            f"{crit_suppressed_count} critical · {len(suppressed)} total"
+            if len(suppressed) > crit_suppressed_count
+            else f"{crit_suppressed_count} critical"
+        )
+        body_parts.append('<details id="cooldown-alerts" class="card accordion accordion-crit" open>')
+        body_parts.append(
+            "<summary>"
+            "<span>Cooldown-Suppressed Alerts (7-Day Window)</span>"
+            f'<span class="badge badge-crit">{_esc(badge_txt)}</span>'
+            "</summary>"
+        )
+        body_parts.append('<div class="accordion-body">')
+        body_parts.append(suppressed_html)
+        body_parts.append("</div></details>")
 
     # 3. At-a-Glance Health Strip (6 compact KPI tiles)
     kpi_tiles = _build_kpi_tiles(safe_snapshot, analysis_dict)
-    parts.append('<div class="kpi-grid" aria-label="At-a-Glance Health">')
+    body_parts.append('<div class="kpi-grid" aria-label="At-a-Glance Health">')
     for title, val, sub, cls in kpi_tiles:
-        parts.append(
+        body_parts.append(
             '<div class="kpi-tile">'
             f'<div class="kpi-label">{_esc(title)}</div>'
             f'<div class="kpi-value"><span class="badge {cls}">{_esc(val)}</span></div>'
             f'<div class="kpi-sub">{_esc(sub)}</div>'
             "</div>"
         )
-    parts.append("</div>")
+    body_parts.append("</div>")
 
     # 3b. Compact Diagnostic Summary & Coverage Bar (parity with Markdown)
     if analysis_dict is not None:
@@ -1289,82 +2105,116 @@ def render_html_report(
         h_reasons = [str(r) for r in health_d.get("reasons", [])]
         s_reasons = [str(r) for r in stab_d.get("reasons", [])]
         unavail_doms = [str(d) for d in cov_d.get("unavailable_domains", [])]
-        parts.append('<div class="card">')
-        parts.append(
+        body_parts.append('<div class="card">')
+        body_parts.append(
             "<h2>Diagnostic Summary &amp; Coverage</h2>"
             f'<div class="muted">Coverage: <code>{_esc(cov_d.get("collectors_completed", 0))}/{_esc(cov_d.get("collectors_total", 0))}</code> collectors &middot; '
             f'<code>{_esc(cov_d.get("metrics_available", 0))}/{_esc(cov_d.get("metrics_total", 0))}</code> metrics available</div>'
         )
-        parts.append('<div class="diag-bar">')
-        parts.append(
+        body_parts.append('<div class="diag-bar">')
+        body_parts.append(
             '<div class="diag-box">'
             f'<div><strong>Health Assessment:</strong> <span class="badge {_badge_class(h_st)}">{_esc(h_st)}</span></div>'
             + ("<ul>" + "".join(f"<li>{_esc(r)}</li>" for r in h_reasons) + "</ul>" if h_reasons else "")
             + "</div>"
         )
         pts_note = f' <span class="muted">(penalty: {s_pts})</span>' if s_pts > 0 else ""
-        parts.append(
+        body_parts.append(
             '<div class="diag-box">'
             f'<div><strong>Stability Assessment:</strong> <span class="badge {_badge_class(s_st)}">{_esc(s_st)}</span>{pts_note}</div>'
             + ("<ul>" + "".join(f"<li>{_esc(r)}</li>" for r in s_reasons) + "</ul>" if s_reasons else "")
             + "</div>"
         )
-        parts.append("</div>")
+        body_parts.append("</div>")
         if unavail_doms:
-            parts.append(
-                f'<div class="muted" style="margin-top:8px;">Unavailable / restricted: {_esc(" · ".join(unavail_doms))}</div>'
+            body_parts.append(
+                '<div class="limits-box">'
+                f'<strong>Expected Coverage Limitations:</strong> {_esc(" · ".join(unavail_doms))}'
+                "</div>"
             )
-        parts.append("</div>")
+        body_parts.append("</div>")
 
     # Rolling short-term trends (when present)
     trends = analysis_dict.get("trends", []) if analysis_dict else []
     if trends:
-        parts.append('<div class="card"><h2>Rolling Short-Term Trends</h2><ul>')
+        body_parts.append('<div class="card"><h2>Rolling Short-Term Trends</h2><ul>')
         for trend in trends:
-            parts.append(f"<li>{_esc(trend['summary'])}</li>")
-        parts.append("</ul></div>")
+            body_parts.append(f"<li>{_esc(trend['summary'])}</li>")
+        body_parts.append("</ul></div>")
 
-    # 4. Resolved & Cooldown Items (Collapsed <details>)
-    resolved_items = analysis_dict.get("resolved_alerts", []) if analysis_dict else []
-    total_collapsed_items = len(resolved_items) + len(suppressed)
-    if total_collapsed_items > 0:
-        parts.append('<details class="card accordion">')
-        parts.append(
-            f'<summary><span>Resolved &amp; Cooldown Items</span>'
+    # 4. Resolved & Non-Critical Cooldown Items (Collapsed <details>)
+    if not has_crit_suppressed and (resolved_items or suppressed):
+        total_collapsed_items = len(resolved_items) + len(suppressed)
+        body_parts.append('<details id="cooldown-alerts" class="card accordion">')
+        body_parts.append(
+            "<summary><span>Resolved &amp; Cooldown Items</span>"
             f'<span class="badge badge-muted">{total_collapsed_items}</span></summary>'
         )
-        parts.append('<div class="accordion-body">')
-        if resolved_items:
-            parts.append("<h3>Resolved Items</h3>")
-            parts.append(_render_html_alerts(resolved_items))
+        body_parts.append('<div class="accordion-body">')
         if suppressed:
-            parts.append("<h3>Cooldown-Suppressed Alerts (7-Day Window)</h3>")
-            parts.append(_render_html_alerts(suppressed, show_cooldown=True))
-        parts.append("</div></details>")
-
-    # 5. Full Technical Diagnostics (Collapsed <details> per collector)
-    parts.append('<h2 style="margin:18px 0 10px 0;">Full Technical Diagnostics</h2>')
-    for collector in collectors_list:
-        mod_name = _esc(collector.get("module", "unknown"))
-        mod_status = str(collector.get("status", "unknown"))
-        duration = _esc(_format_duration_ms(int(collector.get("duration_ms") or 0)))
-        metric_count = len(collector.get("metrics", []))
-        parts.append('<details class="card accordion">')
-        parts.append(
-            f"<summary><span><code>{mod_name}</code> "
-            f'<span class="muted">({metric_count} metrics &middot; {duration})</span></span>'
-            f'<span class="badge {_badge_class(mod_status)}">{_esc(_pill_label(mod_status))}</span></summary>'
+            body_parts.append("<h3>Cooldown-Suppressed Alerts (7-Day Window)</h3>")
+            suppressed_html, supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
+            has_copy_buttons = has_copy_buttons or supp_copy
+            body_parts.append(suppressed_html)
+        if resolved_items:
+            body_parts.append("<h3>Resolved Items</h3>")
+            resolved_html, res_copy = _render_html_alerts(resolved_items)
+            has_copy_buttons = has_copy_buttons or res_copy
+            body_parts.append(resolved_html)
+        body_parts.append("</div></details>")
+    elif has_crit_suppressed and resolved_items:
+        body_parts.append('<details class="card accordion">')
+        body_parts.append(
+            "<summary><span>Resolved Items</span>"
+            f'<span class="badge badge-ok">{len(resolved_items)}</span></summary>'
         )
-        parts.append('<div class="accordion-body"><div class="table-wrap">')
-        parts.append(
-            "<table><thead><tr><th>Metric</th><th>Value</th><th>Status</th><th>Source</th><th>Notes</th></tr></thead><tbody>"
+        body_parts.append('<div class="accordion-body">')
+        resolved_html, res_copy = _render_html_alerts(resolved_items)
+        has_copy_buttons = has_copy_buttons or res_copy
+        body_parts.append(resolved_html)
+        body_parts.append("</div></details>")
+
+    # 5. Full Technical Diagnostics (Issue collectors expanded; healthy-only collectors collapsed)
+    body_parts.append('<h2 class="section-heading">Full Technical Diagnostics</h2>')
+    collectors_with_stats = [(c, _collector_stats(c)) for c in collectors_list]
+    ordered_collectors = [
+        *[pair for pair in collectors_with_stats if pair[1]["has_issues"]],
+        *[pair for pair in collectors_with_stats if not pair[1]["has_issues"]],
+    ]
+
+    for collector, stats in ordered_collectors:
+        raw_mod = str(collector.get("module", "unknown"))
+        mod_name = _esc(raw_mod)
+        badge_status = stats["badge_status"]
+        if stats["has_issues"]:
+            details_open_tag = (
+                f'<details class="card accordion accordion-issue" data-collector="{mod_name}" open>'
+            )
+        else:
+            details_open_tag = (
+                f'<details class="card accordion" data-collector="{mod_name}">'
+            )
+        body_parts.append(details_open_tag)
+        body_parts.append(
+            f"<summary><span><code>{mod_name}</code> "
+            f'<span class="muted">&mdash; {_esc(stats["summary_text"])}</span></span>'
+            f'<span class="badge {_badge_class(badge_status)}">{_esc(_pill_label(badge_status))}</span></summary>'
+        )
+        body_parts.append('<div class="accordion-body"><div class="table-wrap">')
+        body_parts.append(
+            "<table>"
+            '<colgroup><col class="col-metric"><col class="col-value"><col class="col-status">'
+            '<col class="col-source"><col class="col-notes"></colgroup>'
+            "<thead><tr><th>Metric</th><th>Value</th><th>Status</th><th>Source</th><th>Notes</th></tr></thead>"
+            "<tbody>"
         )
         for metric in collector.get("metrics", []):
             m_status = str(metric.get("status", "unavailable"))
+            row_cls = ' class="row-crit"' if m_status == "critical" else (' class="row-warn"' if m_status == "warning" else "")
             val_str = _format_metric_value(metric.get("value"), str(metric.get("unit", "")))
             reason_display = _format_embedded_timestamps(str(metric.get("reason", "")))
-            parts.append(
-                "<tr>"
+            body_parts.append(
+                f"<tr{row_cls}>"
                 f"<td><code>{_esc(metric.get('name', ''))}</code></td>"
                 f"<td>{_esc(val_str)}</td>"
                 f'<td><span class="badge {_badge_class(m_status)}">{_esc(_pill_label(m_status))}</span></td>'
@@ -1372,17 +2222,44 @@ def render_html_report(
                 f"<td>{_esc(reason_display)}</td>"
                 "</tr>"
             )
-        parts.append("</tbody></table></div>")
+        body_parts.append("</tbody></table></div>")
 
-        errors = collector.get("errors", [])
-        if errors:
-            parts.append("<h3>Collection Errors</h3><ul>")
-            for err in errors:
-                parts.append(f"<li>{_esc(err)}</li>")
-            parts.append("</ul>")
-        parts.append("</div></details>")
+        if stats["expected_limitations"]:
+            body_parts.append("<h4>Expected Coverage Limitations</h4><ul>")
+            for lim in stats["expected_limitations"]:
+                body_parts.append(f'<li class="muted">{_esc(lim)}</li>')
+            body_parts.append("</ul>")
 
-    parts.extend(["</div>", "</body>", "</html>", ""])
+        if stats["unexpected_errors"]:
+            body_parts.append("<h3>Collection Errors</h3><ul>")
+            for err in stats["unexpected_errors"]:
+                body_parts.append(f"<li>{_esc(err)}</li>")
+            body_parts.append("</ul>")
+        body_parts.append("</div></details>")
+
+    body_parts.append("</div>")
+
+    csp_content = (
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{_HTML_COPY_JS_SHA256}';"
+        if has_copy_buttons
+        else "default-src 'none'; style-src 'unsafe-inline';"
+    )
+    parts: list[str] = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f'<meta http-equiv="Content-Security-Policy" content="{csp_content}">',
+        f"<title>win-sentinel Executive Report ({mode})</title>",
+        f"<style>{_HTML_CSS}</style>",
+        "</head>",
+        "<body>",
+        *body_parts,
+    ]
+    if has_copy_buttons:
+        parts.append(f"<script>{_HTML_COPY_JS}</script>")
+    parts.extend(["</body>", "</html>", ""])
     return "\n".join(parts)
 
 

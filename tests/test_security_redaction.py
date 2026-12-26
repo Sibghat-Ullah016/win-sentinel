@@ -1087,7 +1087,7 @@ class TestCliPhase4Features:
         assert "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WindowsUpdateClient/Operational'; Id=19,20,25} -MaxEvents 15 | Format-List TimeCreated, Id, Message" in md
 
         # Suppressed alerts also render structured playbooks (Windows.old + pending reboot)
-        suppressed_section = md.split("## Suppressed Cooldown Alerts (7-Day Window)")[1].split("## Collector:")[0]
+        suppressed_section = md.split("## Suppressed Cooldown Alerts (7-Day Window)")[1].split("## Technical Diagnostics")[0]
         assert "cleanmgr" in suppressed_section
         assert "Fast Startup" in suppressed_section
         assert "**Requires Admin:** Yes" in suppressed_section
@@ -1096,6 +1096,593 @@ class TestCliPhase4Features:
 
         # Plain alert without structured playbook MUST keep existing Manual fix hint unchanged
         assert "  - Manual fix hint: Inspect Display / Event ID 4101 timestamps in Event Viewer (eventvwr.msc)." in md
+
+
+class TestReportUiUxOverhaul:
+    def test_html_renders_structured_playbooks_with_copy_buttons_and_escaping(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        two_days_ago = (now - timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 1500,
+                    "metrics": [
+                        {
+                            "name": "storage.efi_partition.free_mb",
+                            "value": 12.1,
+                            "unit": "MB",
+                            "status": "critical",
+                            "source": "win32:GetDiskFreeSpaceExW",
+                            "reason": "EFI critically low",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "storage.efi_low_space",
+                            "category": "health",
+                            "severity": "critical",
+                            "summary": "EFI System Partition free space is low (12.1 MB free)",
+                            "evidence": "win32: 12.1 MB free",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "storage.efi_low_space",
+                        },
+                        {
+                            "alert_id": "storage.windows_old_present",
+                            "category": "config",
+                            "severity": "info",
+                            "summary": "Windows.old detected",
+                            "evidence": r"filesystem:C:\Windows.old",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "backup_first",
+                            "dedup_key": "storage.windows_old_present",
+                        },
+                        {
+                            "alert_id": "custom.xss_playbook",
+                            "category": "config",
+                            "severity": "warning",
+                            "summary": "Custom playbook XSS test",
+                            "evidence": "test evidence",
+                            "confidence": "high",
+                            "fix_hint": "fallback hint",
+                            "blast_radius": "safe",
+                            "dedup_key": "custom.xss_playbook",
+                            "fix_playbook": {
+                                "requires_admin": False,
+                                "warning": "Beware <script>alert(9)</script> injection",
+                                "steps": [
+                                    {
+                                        "instruction": "Run <img src=x onerror=alert(9)> safely",
+                                        "command": "echo \"<script>alert(9)</script>\"",
+                                        "language": "cmd",
+                                    }
+                                ],
+                                "verify": "Confirm <script>alert(9)</script> is escaped",
+                            },
+                        },
+                    ],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 600,
+                    "metrics": [],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "Windows Update failures in 7d",
+                            "evidence": "WindowsUpdateClient IDs=20,25",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        },
+                        {
+                            "alert_id": "stability.gpu_driver_resets_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "GPU driver reset detected",
+                            "evidence": "Display 4101",
+                            "confidence": "high",
+                            "fix_hint": "Inspect Display / Event ID 4101 in Event Viewer (`eventvwr.msc`).",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "stability.gpu_driver_resets_7d",
+                        },
+                    ],
+                    "errors": [],
+                },
+            ],
+        }
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.windows_old_present": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "info",
+                },
+                "servicing.windows_update_failures_7d": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "warning",
+                },
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        html_out = render_html_report(snap, analysis=analysis)
+
+        # Structured playbook action cards rendered in BOTH Active and Suppressed sections
+        assert "Requires Admin: Yes" in html_out
+        assert "Requires Admin: No" in html_out
+        assert 'class="callout callout-warn"' in html_out
+        assert 'class="callout callout-verify"' in html_out
+        assert "<ol " in html_out or "<ol>" in html_out
+        assert "<pre><code>mountvol Y: /s</code></pre>" in html_out
+        assert "Get-WinEvent -FilterHashtable" in html_out
+        assert 'class="copy-btn"' in html_out
+        assert "Copied!" in html_out
+
+        # Offline-first strict CSP with SHA-256 script hash (zero unsafe-inline script-src, zero CDNs)
+        assert "script-src 'sha256-" in html_out
+        assert "script-src 'unsafe-inline'" not in html_out
+        assert "http://" not in html_out.lower()
+        assert "https://" not in html_out.lower()
+
+        # Playbook XSS payloads strictly escaped
+        assert "<script>alert(9)</script>" not in html_out
+        assert "<img src=x onerror=alert(9)>" not in html_out
+        assert "&lt;script&gt;alert(9)&lt;/script&gt;" in html_out
+        assert "&lt;img src=x onerror=alert(9)&gt;" in html_out
+
+        # Plain alert without structured playbook preserves fix_hint cleanly
+        assert "Inspect Display / Event ID 4101 in Event Viewer (<code>eventvwr.msc</code>)." in html_out
+
+        # Redundant Context overlapping windows_old_present warning is omitted
+        assert "Removing Windows.old reclaims disk space but disables rolling back" not in html_out
+
+    def test_healthy_collectors_collapsed_and_issue_collectors_expanded_in_html_and_markdown(
+        self,
+    ) -> None:
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "memory_startup",
+                    "status": "ok",
+                    "duration_ms": 3400,
+                    "metrics": [
+                        {"name": "memory.ram.total_gb", "value": 8.0, "unit": "GB", "status": "healthy", "source": "psutil", "reason": ""},
+                        {"name": "memory.ram.used_percent", "value": 55.0, "unit": "%", "status": "healthy", "source": "psutil", "reason": ""},
+                        {"name": "startup.user_installed.count", "value": 1, "unit": "count", "status": "healthy", "source": "aggregated", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 1200,
+                    "metrics": [
+                        {"name": "storage.volume.c.free_gb", "value": 75.0, "unit": "GB", "status": "healthy", "source": "psutil", "reason": ""},
+                        {"name": "storage.efi_partition.free_mb", "value": 12.1, "unit": "MB", "status": "critical", "source": "win32", "reason": "EFI low"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "hardware_smart",
+                    "status": "partial",
+                    "duration_ms": 2100,
+                    "metrics": [
+                        {"name": "hardware.disk.0.health_status", "value": "Healthy", "unit": "status", "status": "healthy", "source": "cim", "reason": ""},
+                        {"name": "hardware.tpm.ready", "value": None, "unit": "bool", "status": "permission_denied", "source": "cim:Get-Tpm", "reason": "Admin required"},
+                        {"name": "hardware.thermal.max_celsius", "value": None, "unit": "C", "status": "unsupported", "source": "wmi", "reason": "Not supported"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 500,
+                    "metrics": [
+                        {"name": "servicing.windows_update_failures.7d", "value": 2, "unit": "events", "status": "warning", "source": "eventlog", "reason": "2 failures"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        html_out = render_html_report(snap, analysis=analysis)
+        md_out = render_markdown_report(snap, analysis=analysis)
+
+        # HTML: healthy-only collectors (memory_startup, hardware_smart) are collapsed; critical/warning collectors are expanded (open)
+        tech_html = html_out.split("Full Technical Diagnostics")[1]
+        assert '<details class="card accordion" data-collector="memory_startup">' in tech_html
+        assert '<details class="card accordion" data-collector="hardware_smart">' in tech_html
+        assert '<details class="card accordion accordion-issue" data-collector="storage_hygiene" open>' in tech_html
+        assert '<details class="card accordion accordion-issue" data-collector="os_servicing" open>' in tech_html
+        assert "3 healthy metrics" in tech_html
+        assert "3.4s" in tech_html
+
+        # Markdown: healthy-only collectors wrapped in collapsed <details><summary>...</summary>
+        assert "<details>" in md_out
+        assert "memory_startup" in md_out
+        assert "3 healthy metrics" in md_out
+        assert "3.4s" in md_out
+        mem_idx = md_out.index("memory_startup")
+        assert "<details>" in md_out[max(0, mem_idx - 80) : mem_idx]
+        # Issue collectors remain expanded (not wrapped in <details> immediately before them)
+        stor_idx = md_out.index("storage_hygiene")
+        assert "<summary>" not in md_out[max(0, stor_idx - 40) : stor_idx]
+
+    def test_top_alert_section_flags_unresolved_critical_cooldown_alerts_and_expands_html_suppressed(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        two_days_ago = (now - timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {
+                            "name": "storage.efi_partition.free_mb",
+                            "value": 12.1,
+                            "unit": "MB",
+                            "status": "critical",
+                            "source": "win32",
+                            "reason": "EFI critically low",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "storage.efi_low_space",
+                            "category": "health",
+                            "severity": "critical",
+                            "summary": "EFI System Partition free space is low (12.1 MB free)",
+                            "evidence": "win32: 12.1 MB free",
+                            "confidence": "high",
+                            "fix_hint": "Inspect EFI",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "storage.efi_low_space",
+                        },
+                        {
+                            "alert_id": "storage.windows_old_present",
+                            "category": "config",
+                            "severity": "info",
+                            "summary": "Windows.old detected",
+                            "evidence": "C:\\Windows.old",
+                            "confidence": "high",
+                            "fix_hint": "Clean Windows.old",
+                            "blast_radius": "backup_first",
+                            "dedup_key": "storage.windows_old_present",
+                        },
+                    ],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 100,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 13,
+                            "unit": "events",
+                            "status": "critical",
+                            "source": "eventlog",
+                            "reason": "13 failures",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "critical",
+                            "summary": "13 Windows Update failures in last 7 days",
+                            "evidence": "WindowsUpdateClient IDs=20,25",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                },
+            ],
+        }
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "storage.efi_low_space": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "critical",
+                },
+                "servicing.windows_update_failures_7d": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "critical",
+                },
+                "storage.windows_old_present": {
+                    "last_seen_at": two_days_ago,
+                    "last_surfaced_at": two_days_ago,
+                    "last_severity": "info",
+                },
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        assert analysis.active_alerts == []
+        assert len(analysis.suppressed_cooldown_alerts) == 3
+
+        md_out = render_markdown_report(snap, analysis=analysis)
+        html_out = render_html_report(snap, analysis=analysis)
+
+        # Markdown Active Alerts must not mislead with plain "_No active alerts triggered._"
+        active_md = md_out.split("## Active Alerts & Manual Fix Guides")[1].split("## Suppressed Cooldown Alerts")[0]
+        assert "_No active alerts triggered._" not in active_md
+        assert "2 unresolved critical alert(s)" in active_md
+        assert "7-day cooldown" in active_md
+
+        # HTML flags unresolved critical cooldown alerts AND keeps Suppressed section expanded (open) by default
+        assert "2 unresolved critical alert(s)" in html_out
+        assert 'id="cooldown-alerts"' in html_out
+        cooldown_tag_start = html_out.index('<details id="cooldown-alerts"')
+        cooldown_tag_end = html_out.index(">", cooldown_tag_start)
+        assert " open" in html_out[cooldown_tag_start:cooldown_tag_end]
+
+        # Executive Summary cards at top (Health, Stability, Coverage, Drift)
+        assert 'aria-label="Executive Summary"' in html_out
+        exec_section = html_out.split('aria-label="Executive Summary"')[1].split("Action Needed")[0]
+        for heading in ("Health", "Stability", "Coverage", "Drift"):
+            assert heading in exec_section
+
+    def test_expected_permission_denied_and_unsupported_not_labeled_collection_errors_and_shows_admin_tip(
+        self,
+    ) -> None:
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "hardware_smart",
+                    "status": "partial",
+                    "duration_ms": 1500,
+                    "metrics": [
+                        {"name": "hardware.disk.0.health_status", "value": "Healthy", "unit": "status", "status": "healthy", "source": "cim", "reason": ""},
+                        {"name": "hardware.disk.0.wear_percent", "value": None, "unit": "%", "status": "permission_denied", "source": "cim:Get-StorageReliabilityCounter", "reason": "PermissionDenied"},
+                        {"name": "hardware.disk.0.uncorrected_errors", "value": None, "unit": "count", "status": "permission_denied", "source": "cim:Get-StorageReliabilityCounter", "reason": "PermissionDenied"},
+                        {"name": "hardware.tpm.ready", "value": None, "unit": "bool", "status": "permission_denied", "source": "cim:Get-Tpm", "reason": "Administrator privilege required"},
+                        {"name": "hardware.secure_boot.enabled", "value": None, "unit": "bool", "status": "permission_denied", "source": "powershell:Confirm-SecureBootUEFI", "reason": "Access was denied"},
+                        {"name": "hardware.thermal.max_celsius", "value": None, "unit": "C", "status": "unsupported", "source": "wmi", "reason": "Not supported"},
+                    ],
+                    "alerts": [],
+                    "errors": [
+                        "Get-StorageReliabilityCounter (disk 0) failed: PermissionDenied: Access to a CIM resource was not available to the client.",
+                        "Thermal query failed: NotImplemented: Not supported",
+                    ],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "partial",
+                    "duration_ms": 400,
+                    "metrics": [
+                        {"name": "servicing.cbs_errors.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": ["Unexpected WMI query timeout after 10s"],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        md_out = render_markdown_report(snap, analysis=analysis)
+        html_out = render_html_report(snap, analysis=analysis)
+
+        expected_tip = "Tip: Run your terminal as Administrator to unlock SMART disk wear, TPM, and Secure Boot checks."
+        for rendered in (md_out, html_out):
+            assert expected_tip in rendered
+            assert "Expected Coverage Limitations" in rendered
+            # Genuine unexpected error still appears under Collection Errors
+            assert "Unexpected WMI query timeout after 10s" in rendered
+
+        # hardware_smart section must NOT label expected permission_denied/unsupported as "Collection Errors"
+        tech_md = md_out.split("## Technical Diagnostics")[1]
+        hw_md = tech_md.split("<code>hardware_smart</code>")[1].split("</details>")[0]
+        assert "Collection Errors" not in hw_md
+        hw_html = html_out.split('data-collector="hardware_smart"')[1].split("</details>")[0]
+        assert "Collection Errors" not in hw_html
+        # Standard Mode Notice maps raw metric keys to friendly labels
+        banner_start = html_out.index("Standard Mode Notice:")
+        banner_end = html_out.index("</div>", banner_start)
+        assert "SSD Error Counters" in html_out[banner_start:banner_end]
+        assert "hardware.disk.0.uncorrected_errors" not in html_out[banner_start:banner_end]
+
+    def test_timestamps_strip_fractional_seconds_and_avoid_double_timestamps_in_alerts(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        pkt = timezone(timedelta(hours=5))
+        now = datetime(2026, 12, 25, 4, 49, 22, tzinfo=timezone.utc)
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T04:49:22.9555430Z",
+            "mode": "run",
+            "is_admin": True,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 300,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 13,
+                            "unit": "events",
+                            "status": "critical",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "13 failures (last failure at 2026-12-24T11:20:59.2015200Z)",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "critical",
+                            "summary": "13 Windows Update failures in last 7 days",
+                            "evidence": "eventlog:WindowsUpdateClient last_failure=2026-12-24T11:20:59.2015200Z",
+                            "confidence": "high",
+                            "fix_hint": "Check Update History",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        prior_state = {
+            "schema_version": 1,
+            "alerts": {
+                "servicing.windows_update_failures_7d": {
+                    "last_seen_at": "2026-12-24T18:19:00Z",
+                    "last_surfaced_at": "2026-12-24T18:19:00Z",
+                    "last_severity": "critical",
+                }
+            },
+        }
+        analysis = analyze_snapshot(snap, state=prior_state, now_utc=now)
+        with patch("src.reporter._local_tzinfo", return_value=pkt):
+            md_out = render_markdown_report(snap, analysis=analysis)
+            html_out = render_html_report(snap, analysis=analysis)
+
+        for rendered in (md_out, html_out):
+            # 7-digit fractional seconds must never leak into human-facing display text
+            assert ".2015200Z" not in rendered
+            assert ".9555430Z" not in rendered
+            # Clear local time displayed
+            assert "25 Dec 2026, 09:49 AM UTC+05:00" in rendered
+            assert "24 Dec 2026, 04:20 PM UTC+05:00" in rendered
+            assert "24 Dec 2026, 11:19 PM UTC+05:00" in rendered
+            # No redundant nested double-timestamp in cooldown/evidence lines
+            assert "(2026-12-24T11:20:59" not in rendered
+            assert "(2026-12-24T18:19:00Z))" not in rendered
+
+    def test_html_css_prevents_grid_clipping_and_copy_script_handles_file_origin_with_exact_csp_hash(
+        self,
+    ) -> None:
+        import base64
+        import hashlib
+        import re
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-25T10:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 200,
+                    "metrics": [
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 5,
+                            "unit": "events",
+                            "status": "critical",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "5 failures",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "servicing.windows_update_failures_7d",
+                            "category": "stability",
+                            "severity": "critical",
+                            "summary": "5 Windows Update failures in last 7 days",
+                            "evidence": "WindowsUpdateClient IDs=20,25",
+                            "confidence": "high",
+                            "fix_hint": "legacy hint",
+                            "blast_radius": "safe",
+                            "dedup_key": "servicing.windows_update_failures_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        html_out = render_html_report(snap, analysis=analysis)
+
+        style_match = re.search(r"<style>(.*?)</style>", html_out, flags=re.DOTALL)
+        assert style_match is not None
+        css = style_match.group(1)
+
+        # Grid containers prevent horizontal blowout and right-edge clipping
+        for selector in (r"\.action-list", r"\.playbook", r"\.playbook-steps"):
+            rule_match = re.search(rf"{selector}\s*\{{([^}}]*)\}}", css)
+            assert rule_match is not None, f"Missing CSS rule for {selector}"
+            rule_body = rule_match.group(1)
+            assert "grid-template-columns: minmax(0, 1fr);" in rule_body
+            assert "min-width: 0;" in rule_body
+
+        for selector in (r"\.alert-card", r"\.alert-head", r"\.playbook-steps > li", r"\.code-block"):
+            rule_match = re.search(rf"{selector}\s*\{{([^}}]*)\}}", css)
+            assert rule_match is not None, f"Missing CSS rule for {selector}"
+            assert "min-width: 0;" in rule_match.group(1)
+
+        code_block_match = re.search(r"\.code-block\s*\{([^}]*)\}", css)
+        assert code_block_match is not None
+        assert "max-width: 100%;" in code_block_match.group(1)
+
+        # Command blocks wrap cleanly inside card width (pre-wrap, not bare pre)
+        pre_code_match = re.search(r"\.code-block pre code\s*\{([^}]*)\}", css)
+        assert pre_code_match is not None
+        pre_code_body = pre_code_match.group(1)
+        assert "white-space: pre-wrap;" in pre_code_body
+        assert "white-space: pre;" not in pre_code_body
+        assert "overflow-wrap: anywhere;" in pre_code_body
+
+        # Inline Copy script checks window.isSecureContext before navigator.clipboard
+        script_match = re.search(r"<script>(.*?)</script>", html_out, flags=re.DOTALL)
+        assert script_match is not None
+        script_body = script_match.group(1)
+        assert "window.isSecureContext" in script_body
+        assert script_body.index("window.isSecureContext") < script_body.index("navigator.clipboard")
+
+        # CSP sha256 hash matches the rendered <script> body byte-for-byte
+        expected_hash = base64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+        assert f"script-src 'sha256-{expected_hash}';" in html_out
+        assert "script-src 'unsafe-inline'" not in html_out
 
 
 class TestSchedulerScriptSyntax:
