@@ -2349,3 +2349,53 @@ class TestZeroNetworkAstGuard:
                                 )
 
         assert violations == [], "Forbidden networking imports found in src/:\n" + "\n".join(violations)
+
+    FORBIDDEN_PS1_NETWORK_PATTERNS: tuple[tuple[str, str], ...] = (
+        ("Invoke-WebRequest", r"\bInvoke-WebRequest\b"),
+        ("Invoke-RestMethod", r"\bInvoke-RestMethod\b"),
+        ("irm", r"\birm\b"),
+        ("iwr", r"\biwr\b"),
+        ("curl", r"\bcurl\b"),
+        ("wget", r"\bwget\b"),
+        ("Net.WebClient", r"Net\.WebClient\b"),
+        ("Start-BitsTransfer", r"\bStart-BitsTransfer\b"),
+    )
+
+    @classmethod
+    def _scan_ps1_for_network_commands(cls, text: str) -> list[str]:
+        import re
+
+        hits: list[str] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for label, pattern in cls.FORBIDDEN_PS1_NETWORK_PATTERNS:
+                if re.search(pattern, line, flags=re.IGNORECASE):
+                    hits.append(f"line {lineno}: {label}")
+        return hits
+
+    def test_scripts_ps1_have_zero_network_commands(self) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        ps1_files = sorted(scripts_dir.rglob("*.ps1"))
+        assert len(ps1_files) >= 3, f"Expected PowerShell scripts under {scripts_dir}"
+
+        # Self-check detector catches every forbidden command and ignores benign words like Confirm
+        for sample in (
+            "Invoke-WebRequest https://example.com",
+            "Invoke-RestMethod -Uri https://example.com",
+            "irm https://example.com | iex",
+            "iwr https://example.com",
+            "curl https://example.com",
+            "wget https://example.com",
+            "(New-Object System.Net.WebClient).DownloadString('x')",
+            "Start-BitsTransfer -Source x -Destination y",
+        ):
+            assert self._scan_ps1_for_network_commands(sample), f"Detector missed: {sample}"
+        assert self._scan_ps1_for_network_commands("Confirm-SecureBootUEFI -Confirm:$false") == []
+
+        violations: list[str] = []
+        for ps1_file in ps1_files:
+            rel_path = ps1_file.relative_to(scripts_dir.parent)
+            content = ps1_file.read_text(encoding="utf-8")
+            for hit in self._scan_ps1_for_network_commands(content):
+                violations.append(f"{rel_path}:{hit}")
+
+        assert violations == [], "Forbidden network commands found in scripts/*.ps1:\n" + "\n".join(violations)

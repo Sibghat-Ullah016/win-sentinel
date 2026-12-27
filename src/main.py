@@ -775,10 +775,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(_format_run_terminal_summary(snapshot, analysis, md_path, html_path))
 
         if args.notify:
-            report_name = html_path.name if html_path is not None else (md_path.name if md_path is not None else "")
-            send_windows_toast(analysis, report_name)
+            target_report_path = html_path if html_path is not None else md_path
+            report_name = target_report_path.name if target_report_path is not None else ""
+            send_windows_toast(analysis, report_name, report_path=target_report_path)
 
-        if args.open_report and html_path is not None:
+        if args.open_report and user_cfg.auto_open and html_path is not None:
             webbrowser.open(html_path.resolve().as_uri())
         return 0
 

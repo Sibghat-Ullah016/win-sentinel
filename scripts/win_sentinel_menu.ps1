@@ -52,10 +52,43 @@ function Test-ReportPathSafe {
     return $true
 }
 
+function Get-SentinelConfig {
+    $cfg = @{
+        report_format = "both"
+        auto_open     = $true
+    }
+    Push-Location $RepoRoot
+    try {
+        $outputLines = & $PythonExe -m src.main --config show 2>$null
+        foreach ($line in $outputLines) {
+            $text = [string]$line
+            if ($text -match '^\s*report_format\s*=\s*(\S+)') {
+                $fmt = $Matches[1].Trim().ToLowerInvariant()
+                if ($fmt -in @("html", "md", "both")) {
+                    $cfg.report_format = $fmt
+                }
+            } elseif ($text -match '^\s*auto_open\s*=\s*(\S+)') {
+                $flag = $Matches[1].Trim().ToLowerInvariant()
+                if ($flag -eq "false") {
+                    $cfg.auto_open = $false
+                } elseif ($flag -eq "true") {
+                    $cfg.auto_open = $true
+                }
+            }
+        }
+    } catch {
+        # Fall back safely to defaults
+    } finally {
+        Pop-Location
+    }
+    return $cfg
+}
+
 function Open-LatestHtmlReport {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRootPath,
-        [Nullable[datetime]]$OnlyNewerThan = $null
+        [Nullable[datetime]]$OnlyNewerThan = $null,
+        [string]$ReportFormat = ""
     )
     $reportsDir = Join-Path $RepoRootPath "data\reports"
     if (-not (Test-Path -LiteralPath $reportsDir)) {
@@ -66,27 +99,35 @@ function Open-LatestHtmlReport {
         Write-Host "WARNING: Refusing to open report - symlink or NTFS reparse point detected on '$reportsDir' or its parent." -ForegroundColor Red
         return
     }
-    $candidates = Get-ChildItem -LiteralPath $reportsDir -Filter "*.html" -File -ErrorAction SilentlyContinue |
+    $effectiveFormat = if ([string]::IsNullOrWhiteSpace($ReportFormat)) {
+        (Get-SentinelConfig).report_format
+    } else {
+        $ReportFormat.Trim().ToLowerInvariant()
+    }
+    $filter = if ($effectiveFormat -eq "md") { "*.md" } else { "*.html" }
+    $label = if ($effectiveFormat -eq "md") { "Markdown" } else { "HTML" }
+
+    $candidates = Get-ChildItem -LiteralPath $reportsDir -Filter $filter -File -ErrorAction SilentlyContinue |
         Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
     if ($null -ne $OnlyNewerThan) {
         $cutoff = $OnlyNewerThan.AddSeconds(-2)
         $candidates = $candidates | Where-Object { $_.LastWriteTime -ge $cutoff }
     }
-    $latestHtml = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($null -eq $latestHtml) {
+    $latestReport = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($null -eq $latestReport) {
         if ($null -ne $OnlyNewerThan) {
-            Write-Host "No newly generated HTML report found in '$reportsDir'." -ForegroundColor Yellow
+            Write-Host "No newly generated $label report found in '$reportsDir'." -ForegroundColor Yellow
         } else {
-            Write-Host "No HTML reports found in '$reportsDir'. Run option [1] or [2] first." -ForegroundColor Yellow
+            Write-Host "No $label reports found in '$reportsDir'. Run option [1] or [2] first." -ForegroundColor Yellow
         }
         return
     }
-    if (-not (Test-ReportPathSafe -TargetPath $latestHtml.FullName -StopAtRoot $RepoRootPath)) {
-        Write-Host "WARNING: Refusing to open '$($latestHtml.FullName)' - symlink or NTFS reparse point detected." -ForegroundColor Red
+    if (-not (Test-ReportPathSafe -TargetPath $latestReport.FullName -StopAtRoot $RepoRootPath)) {
+        Write-Host "WARNING: Refusing to open '$($latestReport.FullName)' - symlink or NTFS reparse point detected." -ForegroundColor Red
         return
     }
-    Write-Host "Opening latest HTML report: $($latestHtml.FullName)" -ForegroundColor Green
-    Start-Process -FilePath $latestHtml.FullName
+    Write-Host "Opening latest $label report: $($latestReport.FullName)" -ForegroundColor Green
+    Start-Process -FilePath $latestReport.FullName
 }
 
 function Read-MenuInput {
@@ -151,7 +192,7 @@ function Show-SettingsMenu {
         Invoke-Sentinel -Arguments @("--config", "show")
         Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
         Write-Host "  [1] Set Report Format         (html | md | both)" -ForegroundColor White
-        Write-Host "  [2] Set Auto-Open HTML        (true | false)" -ForegroundColor White
+        Write-Host "  [2] Set Auto-Open Report      (true | false)" -ForegroundColor White
         Write-Host "  [3] Set Report Theme          (auto | dark | light)" -ForegroundColor White
         Write-Host "  [4] Set Battery Deferral %    (5..80)" -ForegroundColor White
         Write-Host "  [5] Set Report Retention      (5..365)" -ForegroundColor White
@@ -235,7 +276,7 @@ while ($true) {
     Write-Host "  [6] Pre-Update Safety Check                 (--preflight)" -ForegroundColor White
     Write-Host "  [7] Update Baseline                         (--init)" -ForegroundColor White
     Write-Host "  [8] Export Redacted Bundle                  (--bundle)" -ForegroundColor White
-    Write-Host "  [9] Open Latest HTML Report                 (data\reports\*.html)" -ForegroundColor White
+    Write-Host "  [9] Open Latest Report                      (data\reports\*.html / *.md)" -ForegroundColor White
     Write-Host " [10] Settings / Preferences                  (--config)" -ForegroundColor White
     Write-Host "  [0] Exit" -ForegroundColor DarkGray
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
@@ -251,14 +292,32 @@ while ($true) {
     switch ($choice) {
         "1" {
             Write-Host "Running Quick Health Check..." -ForegroundColor Green
-            Invoke-Sentinel -Arguments @("--run", "--open", "--force")
+            $cfg = Get-SentinelConfig
+            $runStartedAt = Get-Date
+            if ($cfg.auto_open) {
+                if ($cfg.report_format -eq "md") {
+                    Invoke-Sentinel -Arguments @("--run", "--force")
+                    if ($LASTEXITCODE -eq 0) {
+                        Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat "md"
+                    }
+                } else {
+                    Invoke-Sentinel -Arguments @("--run", "--open", "--force")
+                }
+            } else {
+                Invoke-Sentinel -Arguments @("--run", "--force")
+            }
         }
         "2" {
             Write-Host "Launching Full Hardware Check (Administrator)..." -ForegroundColor Yellow
+            $cfg = Get-SentinelConfig
             $runStartedAt = Get-Date
             $elevatedOk = Invoke-SentinelElevated -Arguments @("--run", "--force")
             if ($elevatedOk) {
-                Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt
+                if ($cfg.auto_open) {
+                    Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat $cfg.report_format
+                } else {
+                    Write-Host "Auto-open is disabled (auto_open=false). Use option [9] to open the latest report." -ForegroundColor DarkGray
+                }
             }
         }
         "3" {
@@ -297,7 +356,8 @@ while ($true) {
             Invoke-Sentinel -Arguments @("--bundle")
         }
         "9" {
-            Open-LatestHtmlReport -RepoRootPath $RepoRoot
+            $cfg = Get-SentinelConfig
+            Open-LatestHtmlReport -RepoRootPath $RepoRoot -ReportFormat $cfg.report_format
         }
         "10" {
             Show-SettingsMenu

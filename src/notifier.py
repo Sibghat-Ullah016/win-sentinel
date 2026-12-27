@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import base64
 import subprocess
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from src.analyzer import AnalysisReport, SEVERITY_RANK
 from src.reporter import redact_text
-from src.utils import get_powershell_exe
+from src.utils import get_powershell_exe, is_reparse_or_symlink
 
 
 def _powershell_exe() -> str:
@@ -35,9 +36,34 @@ def should_notify(analysis: AnalysisReport | dict[str, Any]) -> bool:
     return has_warn_or_crit or has_unsuppressed_drift or has_bloat
 
 
+def _build_local_file_uri(report_path: Path | str | None) -> str | None:
+    """Build a strictly local RFC-8089 file:/// URI for a report path, rejecting UNC and symlinks."""
+    if report_path is None:
+        return None
+    raw = str(report_path).strip()
+    if not raw or raw.startswith(("\\\\", "//")):
+        return None
+    candidate = Path(raw)
+    if candidate.drive.startswith("\\\\") or not candidate.is_absolute():
+        return None
+    if is_reparse_or_symlink(candidate):
+        return None
+    try:
+        resolved = candidate.resolve()
+        if is_reparse_or_symlink(resolved):
+            return None
+        uri = resolved.as_uri()
+    except (OSError, ValueError):
+        return None
+    if not uri.startswith("file:///"):
+        return None
+    return uri
+
+
 def build_toast_payload(
     analysis: AnalysisReport | dict[str, Any],
     report_name: str,
+    report_path: Path | str | None = None,
 ) -> tuple[str, str, str]:
     """Build redacted, strictly XML-escaped `(title, body, toast_xml)` for Windows ToastNotificationManager."""
     data = _as_dict(analysis)
@@ -89,26 +115,46 @@ def build_toast_payload(
     safe_title = xml_escape(redact_text(raw_title), {'"': "&quot;", "'": "&apos;"})
     safe_body = xml_escape(redact_text(raw_body), {'"': "&quot;", "'": "&apos;"})
 
-    toast_xml = (
-        "<toast>"
-        "<visual><binding template='ToastGeneric'>"
-        f"<text>{safe_title}</text>"
-        f"<text>{safe_body}</text>"
-        "</binding></visual>"
-        "</toast>"
-    )
+    effective_path: Path | str | None = report_path
+    if effective_path is None and report_name and Path(report_name).is_absolute():
+        effective_path = report_name
+    file_uri = _build_local_file_uri(effective_path)
+
+    if file_uri is not None:
+        safe_uri = xml_escape(file_uri, {'"': "&quot;", "'": "&apos;"})
+        toast_xml = (
+            f'<toast activationType="protocol" launch="{safe_uri}">'
+            "<visual><binding template='ToastGeneric'>"
+            f"<text>{safe_title}</text>"
+            f"<text>{safe_body}</text>"
+            "</binding></visual>"
+            "<actions>"
+            f'<action content="Open Report" activationType="protocol" arguments="{safe_uri}"/>'
+            "</actions>"
+            "</toast>"
+        )
+    else:
+        toast_xml = (
+            "<toast>"
+            "<visual><binding template='ToastGeneric'>"
+            f"<text>{safe_title}</text>"
+            f"<text>{safe_body}</text>"
+            "</binding></visual>"
+            "</toast>"
+        )
     return safe_title, safe_body, toast_xml
 
 
 def send_windows_toast(
     analysis: AnalysisReport | dict[str, Any],
     report_name: str,
+    report_path: Path | str | None = None,
 ) -> bool:
     """Emit a native Windows WinRT toast notification when issues exist; fail silently otherwise."""
     if not should_notify(analysis):
         return False
 
-    _title, _body, toast_xml = build_toast_payload(analysis, report_name)
+    _title, _body, toast_xml = build_toast_payload(analysis, report_name, report_path=report_path)
     encoded_xml = base64.b64encode(toast_xml.encode("utf-8")).decode("ascii")
     ps_script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "

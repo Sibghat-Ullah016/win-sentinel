@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 import winreg
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
@@ -22,13 +23,118 @@ from src.models import (
 _CBS_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
 _WU_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
 _SESSION_MANAGER_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager"
+_WINDOWS_CURRENT_VERSION_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 _KB_RE = re.compile(r"\b(KB\d{6,8})\b", re.IGNORECASE)
+_HEX_ERR_RE = re.compile(r"\b0x([0-9a-fA-F]{8})\b")
+_SIGNED_INT_RE = re.compile(r"^-?\d+$")
+_WIN10_LABEL_RE = re.compile(r"\bWindows\s+10\b", re.IGNORECASE)
+
+WU_LOOKBACK_DAYS: int = 7
+BENIGN_TRANSIENT_WU_CODES: dict[str, str] = {
+    "0x80240016": "concurrent installation in progress (WU_E_INSTALL_NOT_ALLOWED)",
+    "0x80073D02": "Microsoft Store app currently in use (ERROR_PACKAGES_IN_USE)",
+}
 _DEFENDER_DEF_MARKERS = (
     "security intelligence update",
     "definition update for microsoft defender",
     "definition update for windows defender",
     "kb2267602",
 )
+
+
+def format_windows_os_label(
+    product_name: str,
+    current_build_number: str | int | None,
+    display_version: str = "",
+    ubr: int | str | None = None,
+) -> str:
+    """Format a human-readable Windows OS version label, correcting lagging Windows 10 ProductName on Win11 builds."""
+    cleaned_product = " ".join(str(product_name or "").strip().split())
+    build_str = str(current_build_number or "").strip()
+    build_num: int | None = None
+    if build_str and build_str.isdigit():
+        build_num = int(build_str)
+
+    if build_num is not None and build_num >= 22000:
+        if cleaned_product:
+            cleaned_product = _WIN10_LABEL_RE.sub("Windows 11", cleaned_product)
+        else:
+            cleaned_product = "Windows 11"
+    elif not cleaned_product:
+        cleaned_product = "Windows 10" if (build_num is not None and build_num >= 10240) else "Windows"
+
+    parts: list[str] = [cleaned_product]
+    disp = str(display_version or "").strip()
+    if disp and disp.lower() not in cleaned_product.lower():
+        parts.append(disp)
+
+    ubr_str = str(ubr).strip() if ubr is not None else ""
+    if build_str:
+        full_build = f"{build_str}.{ubr_str}" if ubr_str.isdigit() else build_str
+        parts.append(f"(Build {full_build})")
+    return " ".join(parts)
+
+
+def _read_os_version_info() -> tuple[str | None, MetricStatus, str]:
+    """Read OS ProductName/Build/DisplayVersion/UBR from HKLM CurrentVersion and normalize Windows 11 labels."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            _WINDOWS_CURRENT_VERSION_KEY,
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            def _q(val_name: str) -> Any:
+                try:
+                    val, _ = winreg.QueryValueEx(key, val_name)
+                    return val
+                except FileNotFoundError:
+                    return None
+
+            product_name = str(_q("ProductName") or "")
+            build_num = _q("CurrentBuildNumber") or _q("CurrentBuild")
+            display_ver = str(_q("DisplayVersion") or _q("ReleaseId") or "")
+            ubr = _q("UBR")
+            label = format_windows_os_label(product_name, build_num, display_ver, ubr)
+            return label, MetricStatus.HEALTHY, ""
+    except PermissionError:
+        return None, MetricStatus.PERMISSION_DENIED, "Access denied reading Windows CurrentVersion registry key"
+    except OSError as exc:
+        return None, MetricStatus.UNAVAILABLE, f"Unable to read Windows CurrentVersion registry key: {exc}"
+
+
+def _normalize_error_code(raw: Any) -> str:
+    """Normalize hex or signed/unsigned 32-bit decimal HRESULT into uppercase 0xXXXXXXXX form."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        if raw == 0:
+            return ""
+        return f"0x{raw & 0xFFFFFFFF:08X}"
+    text = str(raw).strip()
+    if not text:
+        return ""
+    hex_match = _HEX_ERR_RE.search(text)
+    if hex_match:
+        return f"0x{hex_match.group(1).upper()}"
+    if _SIGNED_INT_RE.match(text):
+        val = int(text)
+        if val == 0:
+            return ""
+        return f"0x{val & 0xFFFFFFFF:08X}"
+    return ""
+
+
+def _compute_wu_failure_signature(
+    failures: list[tuple[datetime, str, str, str, str]],
+) -> str:
+    """Return a deterministic short SHA-256 signature for active actionable Windows Update failures."""
+    canonical = sorted(
+        (update_key or title.lower(), error_code, raw_ts)
+        for _dt, raw_ts, title, update_key, error_code in failures
+    )
+    payload = f"{len(failures)}|" + "|".join(f"{k}:{code}:{ts}" for k, code, ts in canonical)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def _is_defender_definition_update(title: str) -> bool:
@@ -103,7 +209,7 @@ def _parse_event_utc(raw: Any) -> tuple[datetime | None, str]:
 def _query_windows_update_events() -> tuple[list[dict[str, Any]] | None, str | None]:
     """Query both Event ID 19 (Succeeded) and IDs 20,25 (Failed) from WindowsUpdateClient logs."""
     cmd = (
-        "$start = (Get-Date).AddDays(-7); "
+        f"$start = (Get-Date).AddDays(-{WU_LOOKBACK_DAYS}); "
         "$all = @(); "
         "$logs = @('Microsoft-Windows-WindowsUpdateClient/Operational', 'System'); "
         "foreach ($log in $logs) { "
@@ -118,10 +224,15 @@ def _query_windows_update_events() -> tuple[list[dict[str, Any]] | None, str | N
         "throw } }; "
         "if ($all.Count -eq 0) { '[]' } else { "
         "$all | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { "
-        "$title = ''; "
-        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { "
-        "$title = [string]$_.Properties[0].Value }; "
-        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); Title=$title } "
+        "$p0 = ''; $p1 = ''; "
+        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { $p0 = [string]$_.Properties[0].Value }; "
+        "if ($_.Properties -and $_.Properties.Count -gt 1 -and $null -ne $_.Properties[1].Value) { $p1 = [string]$_.Properties[1].Value }; "
+        "$title = ''; $errCode = ''; "
+        "if ($_.Id -eq 19) { $title = $p0 } "
+        "elseif ($p0 -match '^(?:-?\\d+|0x[0-9a-fA-F]{1,8})$') { $errCode = $p0; $title = $p1 } "
+        "elseif ($p1 -match '^(?:-?\\d+|0x[0-9a-fA-F]{1,8})$') { $title = $p0; $errCode = $p1 } "
+        "else { $title = $p0 }; "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; LogName=$_.LogName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); Title=$title; ErrorCode=$errCode } "
         "} | ConvertTo-Json -Compress }"
     )
     return run_powershell_json(cmd, expect_list=True)
@@ -143,13 +254,32 @@ def _query_structured_events(log_name: str, provider: str, extra_filter: str) ->
     return run_powershell_json(cmd, expect_list=True)
 
 
-def collect_os_servicing() -> CheckResult:
+def collect_os_servicing(now_utc: datetime | None = None) -> CheckResult:
     """Run the read-only os_servicing collector."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
+    effective_now = (
+        now_utc.astimezone(timezone.utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+    lookback_cutoff = effective_now - timedelta(days=WU_LOOKBACK_DAYS)
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
+
+    # 0. OS version / build labeling (prevents Windows 11 Build >= 22000 mislabeling as Windows 10)
+    os_ver, os_status, os_reason = _read_os_version_info()
+    metrics.append(
+        Metric(
+            "servicing.os.version",
+            os_ver,
+            "version",
+            os_status,
+            "winreg:CurrentVersion",
+            os_reason,
+        )
+    )
 
     # 1. Pending reboot indicators (advisory signals, never absolute proof)
     cbs_val, cbs_status, cbs_reason = _check_reg_key_exists(_CBS_REBOOT_KEY)
@@ -262,30 +392,45 @@ def collect_os_servicing() -> CheckResult:
         )
     else:
         all_wu = wu_events or []
-        wu_failures = [e for e in all_wu if isinstance(e, dict) and e.get("Id") in (20, 25)]
-        wu_successes = [e for e in all_wu if isinstance(e, dict) and e.get("Id") == 19]
-
-        fail_records: list[tuple[datetime, str, str, str]] = []
-        for e in wu_failures:
-            dt, raw = _parse_event_utc(e.get("TimeUtc"))
-            if dt is not None:
-                title = str(e.get("Title") or "").strip()
-                fail_records.append((dt, raw, title, _extract_update_key(title)))
-
+        fail_records: list[tuple[datetime, str, str, str, str]] = []
         succ_records: list[tuple[datetime, str, str, str]] = []
-        for e in wu_successes:
-            dt, raw = _parse_event_utc(e.get("TimeUtc"))
-            if dt is not None:
-                title = str(e.get("Title") or "").strip()
-                succ_records.append((dt, raw, title, _extract_update_key(title)))
+        seen_event_keys: set[tuple[int, int, str, str]] = set()
 
-        latest_fail = max(fail_records, key=lambda rec: rec[0]) if fail_records else None
+        for e in all_wu:
+            if not isinstance(e, dict):
+                continue
+            ev_id = e.get("Id")
+            if ev_id not in (19, 20, 25):
+                continue
+            dt, raw = _parse_event_utc(e.get("TimeUtc"))
+            if dt is None or dt < lookback_cutoff:
+                continue
+
+            raw_title = str(e.get("Title") or "").strip()
+            norm_err = _normalize_error_code(e.get("ErrorCode"))
+            if ev_id in (20, 25) and not norm_err and raw_title:
+                # Legacy payload fallback: Properties[0] HRESULT captured as Title
+                inferred_err = _normalize_error_code(raw_title)
+                if inferred_err and (_SIGNED_INT_RE.match(raw_title) or _HEX_ERR_RE.fullmatch(raw_title)):
+                    norm_err = inferred_err
+                    raw_title = ""
+
+            update_key = _extract_update_key(raw_title)
+            dedup_sig = (int(ev_id), int(dt.timestamp()), norm_err, update_key)
+            if dedup_sig in seen_event_keys:
+                continue
+            seen_event_keys.add(dedup_sig)
+
+            if ev_id == 19:
+                succ_records.append((dt, raw, raw_title, update_key))
+            else:
+                fail_records.append((dt, raw, raw_title, update_key, norm_err))
+
+        total_fail_count = len(fail_records)
         latest_succ = max(succ_records, key=lambda rec: rec[0]) if succ_records else None
 
-        wu_count = len(wu_failures)
-
-        def _failure_is_resolved(fail_rec: tuple[datetime, str, str, str]) -> bool:
-            f_dt, _f_raw, f_title, f_key = fail_rec
+        def _failure_is_superseded(fail_rec: tuple[datetime, str, str, str, str]) -> bool:
+            f_dt, _f_raw, f_title, f_key, _f_err = fail_rec
             f_is_def = _is_defender_definition_update(f_title)
             for s_dt, _s_raw, s_title, s_key in succ_records:
                 if s_dt <= f_dt:
@@ -299,27 +444,69 @@ def collect_os_servicing() -> CheckResult:
                         return True
                     continue
                 # Fallback when titles are absent (single failure followed by non-Defender success)
-                if not f_key and not s_is_def and wu_count == 1:
+                if not f_key and not s_is_def and total_fail_count == 1:
                     return True
             return False
 
-        is_resolved = (
-            wu_count > 0
-            and bool(fail_records)
-            and latest_fail is not None
-            and latest_succ is not None
-            and all(_failure_is_resolved(rec) for rec in fail_records)
-        )
+        superseded_failures: list[tuple[datetime, str, str, str, str]] = []
+        unsuperseded_failures: list[tuple[datetime, str, str, str, str]] = []
+        for rec in fail_records:
+            if _failure_is_superseded(rec):
+                superseded_failures.append(rec)
+            else:
+                unsuperseded_failures.append(rec)
 
-        if is_resolved and latest_fail is not None and latest_succ is not None:
+        transient_failures = [
+            rec for rec in unsuperseded_failures if rec[4] in BENIGN_TRANSIENT_WU_CODES
+        ]
+        actionable_failures = [
+            rec for rec in unsuperseded_failures if rec[4] not in BENIGN_TRANSIENT_WU_CODES
+        ]
+
+        if transient_failures:
+            transient_codes = sorted({rec[4] for rec in transient_failures})
+            code_details = "; ".join(
+                f"{code}: {BENIGN_TRANSIENT_WU_CODES[code]}" for code in transient_codes
+            )
             metrics.append(
                 Metric(
-                    "servicing.windows_update_failures.7d",
-                    wu_count,
+                    "servicing.windows_update_transient.7d",
+                    len(transient_failures),
                     "events",
                     MetricStatus.HEALTHY,
                     "eventlog:WindowsUpdateClient",
-                    f"Resolved: {wu_count} failure(s) followed by successful update (Event ID 19) at {latest_succ[1]}",
+                    f"{len(transient_failures)} benign transient Windows Update event(s) in last {WU_LOOKBACK_DAYS} days "
+                    f"excluded from actionable alarms ({code_details})",
+                )
+            )
+
+        actionable_count = len(actionable_failures)
+        latest_actionable_fail = (
+            max(actionable_failures, key=lambda rec: rec[0]) if actionable_failures else None
+        )
+        latest_superseded_fail = (
+            max(superseded_failures, key=lambda rec: rec[0]) if superseded_failures else None
+        )
+
+        excluded_notes: list[str] = []
+        if superseded_failures:
+            excluded_notes.append(f"{len(superseded_failures)} superseded failure(s) excluded")
+        if transient_failures:
+            t_codes_csv = ", ".join(sorted({rec[4] for rec in transient_failures}))
+            excluded_notes.append(
+                f"{len(transient_failures)} benign transient event(s) excluded ({t_codes_csv})"
+            )
+        excluded_suffix = f" ({'; '.join(excluded_notes)})" if excluded_notes else ""
+
+        if actionable_count == 0 and superseded_failures and latest_superseded_fail is not None and latest_succ is not None:
+            metrics.append(
+                Metric(
+                    "servicing.windows_update_failures.7d",
+                    0,
+                    "events",
+                    MetricStatus.HEALTHY,
+                    "eventlog:WindowsUpdateClient",
+                    f"Resolved: {len(superseded_failures)} failure(s) superseded by successful update (Event ID 19) at {latest_succ[1]}{excluded_suffix}",
                 )
             )
             metrics.append(
@@ -329,7 +516,7 @@ def collect_os_servicing() -> CheckResult:
                     "timestamp",
                     MetricStatus.HEALTHY,
                     "eventlog:WindowsUpdateClient",
-                    f"Latest successful update after failure at {latest_fail[1]}",
+                    f"Latest successful update after failure at {latest_superseded_fail[1]}",
                 )
             )
             alerts.append(
@@ -337,10 +524,10 @@ def collect_os_servicing() -> CheckResult:
                     alert_id="servicing.windows_update_resolved",
                     category=AlertCategory.CONFIG,
                     severity=AlertSeverity.INFO,
-                    summary=f"{wu_count} earlier Windows Update failure(s) resolved by a later successful install",
+                    summary=f"{len(superseded_failures)} earlier Windows Update failure(s) resolved by a later successful install",
                     evidence=(
                         f"eventlog:WindowsUpdateClient latest Event ID 19 ({latest_succ[1]}) "
-                        f"> latest failure ({latest_fail[1]})"
+                        f"> latest failure ({latest_superseded_fail[1]})"
                     ),
                     confidence="high",
                     fix_hint="No action required; Windows Update succeeded after the earlier failure.",
@@ -348,25 +535,38 @@ def collect_os_servicing() -> CheckResult:
                     dedup_key="servicing.windows_update_resolved",
                 )
             )
-        else:
-            has_newer_success = (
-                wu_count > 0
-                and latest_fail is not None
-                and latest_succ is not None
-                and latest_succ[0] > latest_fail[0]
+        elif actionable_count == 0:
+            metrics.append(
+                Metric(
+                    "servicing.windows_update_failures.7d",
+                    0,
+                    "events",
+                    MetricStatus.HEALTHY,
+                    "eventlog:WindowsUpdateClient",
+                    f"0 actionable OS update failures in last {WU_LOOKBACK_DAYS} days{excluded_suffix}"
+                    if excluded_notes
+                    else "",
+                )
             )
-            if has_newer_success and latest_fail is not None and latest_succ is not None:
+        else:
+            wu_signature = _compute_wu_failure_signature(actionable_failures)
+            has_newer_success = (
+                latest_actionable_fail is not None
+                and latest_succ is not None
+                and latest_succ[0] > latest_actionable_fail[0]
+            )
+            if has_newer_success and latest_actionable_fail is not None and latest_succ is not None:
                 wu_ev_status = MetricStatus.WARNING
                 wu_reason = (
-                    f"{wu_count} Windows Update failure event(s) in last 7 days — "
+                    f"{actionable_count} Windows Update failure event(s) in last {WU_LOOKBACK_DAYS} days — "
                     f"newer update(s) succeeded after last failure "
-                    f"(last_failure={latest_fail[1]}, last_success={latest_succ[1]}); "
-                    "verify Update History in case a specific KB is retrying"
+                    f"(last_failure={latest_actionable_fail[1]}, last_success={latest_succ[1]}); "
+                    f"verify Update History in case a specific KB is retrying{excluded_suffix}"
                 )
                 metrics.append(
                     Metric(
                         "servicing.windows_update_failures.7d",
-                        wu_count,
+                        actionable_count,
                         "events",
                         wu_ev_status,
                         "eventlog:WindowsUpdateClient",
@@ -379,12 +579,13 @@ def collect_os_servicing() -> CheckResult:
                         category=AlertCategory.STABILITY,
                         severity=AlertSeverity.WARNING,
                         summary=(
-                            f"{wu_count} Windows Update installation failure(s) in last 7 days "
+                            f"{actionable_count} Windows Update installation failure(s) in last {WU_LOOKBACK_DAYS} days "
                             "(newer update(s) succeeded after last failure)"
                         ),
                         evidence=(
-                            f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count} "
-                            f"last_failure={latest_fail[1]} last_success={latest_succ[1]} "
+                            f"eventlog:WindowsUpdateClient IDs=20,25 count={actionable_count} "
+                            f"last_failure={latest_actionable_fail[1]} last_success={latest_succ[1]} "
+                            f"signature={wu_signature} "
                             "(verify Update History in case a specific KB is retrying)"
                         ),
                         confidence="high",
@@ -396,37 +597,45 @@ def collect_os_servicing() -> CheckResult:
             else:
                 wu_ev_status = (
                     MetricStatus.CRITICAL
-                    if wu_count >= 5
-                    else (MetricStatus.WARNING if wu_count > 0 else MetricStatus.HEALTHY)
+                    if actionable_count >= 5
+                    else MetricStatus.WARNING
                 )
-                fail_suffix = f" (last failure at {latest_fail[1]})" if latest_fail is not None else ""
+                fail_suffix = (
+                    f" (last failure at {latest_actionable_fail[1]})"
+                    if latest_actionable_fail is not None
+                    else ""
+                )
                 metrics.append(
                     Metric(
                         "servicing.windows_update_failures.7d",
-                        wu_count,
+                        actionable_count,
                         "events",
                         wu_ev_status,
                         "eventlog:WindowsUpdateClient",
-                        f"{wu_count} Windows Update failure event(s) in last 7 days{fail_suffix}" if wu_count else "",
+                        f"{actionable_count} Windows Update failure event(s) in last {WU_LOOKBACK_DAYS} days{fail_suffix}{excluded_suffix}",
                     )
                 )
-                if wu_count > 0:
-                    alerts.append(
-                        Alert(
-                            alert_id="servicing.windows_update_failures_7d",
-                            category=AlertCategory.STABILITY,
-                            severity=AlertSeverity.CRITICAL if wu_count >= 5 else AlertSeverity.WARNING,
-                            summary=f"{wu_count} Windows Update installation failure(s) in last 7 days",
-                            evidence=(
-                                f"eventlog:WindowsUpdateClient IDs=20,25 count={wu_count}"
-                                + (f" last_failure={latest_fail[1]}" if latest_fail is not None else "")
-                            ),
-                            confidence="high",
-                            fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
-                            blast_radius=BlastRadius.SAFE,
-                            dedup_key="servicing.windows_update_failures_7d",
-                        )
+                alerts.append(
+                    Alert(
+                        alert_id="servicing.windows_update_failures_7d",
+                        category=AlertCategory.STABILITY,
+                        severity=AlertSeverity.CRITICAL if actionable_count >= 5 else AlertSeverity.WARNING,
+                        summary=f"{actionable_count} Windows Update installation failure(s) in last {WU_LOOKBACK_DAYS} days",
+                        evidence=(
+                            f"eventlog:WindowsUpdateClient IDs=20,25 count={actionable_count}"
+                            + (
+                                f" last_failure={latest_actionable_fail[1]}"
+                                if latest_actionable_fail is not None
+                                else ""
+                            )
+                            + f" signature={wu_signature}"
+                        ),
+                        confidence="high",
+                        fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
+                        blast_radius=BlastRadius.SAFE,
+                        dedup_key="servicing.windows_update_failures_7d",
                     )
+                )
 
     # 3. Structured 7-day CBS / Servicing error events
     cbs_events, cbs_err = _query_structured_events(

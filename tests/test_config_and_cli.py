@@ -155,6 +155,44 @@ class TestHardenedUserConfig:
         assert any("evil_extra_key" in w for w in warnings_mixed)
         assert len(warnings_mixed) >= 5
 
+    def test_corrupt_config_emits_warning_uses_defaults_and_preserves_file_on_disk(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.config import DEFAULT_USER_CONFIG, load_user_config
+
+        data_dir = tmp_path / "corrupt_preserve"
+        data_dir.mkdir()
+        config_path = data_dir / "config.json"
+        corrupt_raw = b"{not-valid-json: [1, 2, "
+        config_path.write_bytes(corrupt_raw)
+
+        # 1. Direct loader returns defaults + warning and never overwrites file
+        cfg, warnings = load_user_config(data_dir=data_dir)
+        assert cfg == DEFAULT_USER_CONFIG
+        assert len(warnings) >= 1
+        assert config_path.read_bytes() == corrupt_raw
+
+        # 2. --config show prints warning to stderr, defaults to stdout, preserves file
+        rc_show = main(["--config", "show", "--json", "--data-dir", str(data_dir)])
+        assert rc_show == 0
+        captured = capsys.readouterr()
+        assert "warning:" in captured.err.lower()
+        assert json.loads(captured.out) == DEFAULT_USER_CONFIG.to_dict()
+        assert config_path.read_bytes() == corrupt_raw
+
+        # 3. --run falls back to defaults in memory, notes warning in report, preserves file
+        fake_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[Metric("storage.volume.c.free_gb", 80.0, "GB", MetricStatus.HEALTHY, "psutil")],
+        )
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            rc_run = main(["--run", "--force", "--data-dir", str(data_dir)])
+        assert rc_run == 0
+        assert config_path.read_bytes() == corrupt_raw
+        assert len(list((data_dir / "reports").glob("*.html"))) == 1
+        assert len(list((data_dir / "reports").glob("*.md"))) == 1
+
     def test_rejects_symlinks_and_reparse_points_on_config_and_parent(self, tmp_path: Path) -> None:
         from src.config import DEFAULT_USER_CONFIG, load_user_config, reset_user_config, save_user_config
 
@@ -300,6 +338,66 @@ class TestConfigWiringRunAndReporter:
         assert len(list((md_data / "reports").glob("*.md"))) == 1
         assert len(list((md_data / "reports").glob("*.html"))) == 0
         mock_open.assert_not_called()
+
+    def test_auto_open_false_prevents_browser_open_even_with_open_flag(
+        self, tmp_path: Path
+    ) -> None:
+        fake_res = self._sample_sensitive_result()
+        data_dir = tmp_path / "no_auto_open"
+
+        assert main(["--config", "set", "auto_open=false", "--data-dir", str(data_dir)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open,
+        ):
+            assert main(["--run", "--force", "--open", "--data-dir", str(data_dir)]) == 0
+
+        assert len(list((data_dir / "reports").glob("*.html"))) == 1
+        mock_open.assert_not_called()
+
+        # Re-enabling auto_open=true allows --open to launch the HTML report again
+        assert main(["--config", "set", "auto_open=true", "--data-dir", str(data_dir)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open_on,
+        ):
+            assert main(["--run", "--force", "--open", "--data-dir", str(data_dir)]) == 0
+
+        mock_open_on.assert_called_once()
+        assert mock_open_on.call_args.args[0].endswith(".html")
+
+    def test_notify_passes_configured_report_path_for_html_and_md_formats(
+        self, tmp_path: Path
+    ) -> None:
+        fake_res = self._sample_sensitive_result()
+
+        # 1. report_format=html -> toast receives .html report_path
+        html_data = tmp_path / "notify_html"
+        assert main(["--config", "set", "report_format=html", "--data-dir", str(html_data)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.send_windows_toast") as mock_toast_html,
+        ):
+            assert main(["--run", "--force", "--notify", "--data-dir", str(html_data)]) == 0
+        mock_toast_html.assert_called_once()
+        passed_html = mock_toast_html.call_args.kwargs.get("report_path")
+        assert passed_html is not None
+        assert Path(passed_html).suffix == ".html"
+        assert Path(passed_html).exists()
+
+        # 2. report_format=md -> toast receives .md report_path
+        md_data = tmp_path / "notify_md"
+        assert main(["--config", "set", "report_format=md", "--data-dir", str(md_data)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.send_windows_toast") as mock_toast_md,
+        ):
+            assert main(["--run", "--force", "--notify", "--data-dir", str(md_data)]) == 0
+        mock_toast_md.assert_called_once()
+        passed_md = mock_toast_md.call_args.kwargs.get("report_path")
+        assert passed_md is not None
+        assert Path(passed_md).suffix == ".md"
+        assert Path(passed_md).exists()
 
     def test_theme_wired_into_html_report(self, tmp_path: Path) -> None:
         fake_res = self._sample_sensitive_result()
@@ -451,4 +549,51 @@ class TestMenuSettingsIntegration:
         )
         assert completed.returncode == 0, completed.stderr or completed.stdout
         assert "PARSE_OK" in completed.stdout
+
+    def test_menu_respects_auto_open_and_opens_md_report_when_report_format_is_md(
+        self, tmp_path: Path
+    ) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        menu_text = menu_path.read_text(encoding="utf-8")
+
+        # Menu reads effective config via CLI helper (no ConvertFrom-Json) and gates auto-open
+        assert "Get-SentinelConfig" in menu_text
+        assert "auto_open" in menu_text
+        assert "ConvertFrom-Json" not in menu_text
+
+        # Load function definitions from win_sentinel_menu.ps1 into PowerShell and mock Start-Process
+        fake_repo = tmp_path / "repo"
+        reports_dir = fake_repo / "data" / "reports"
+        reports_dir.mkdir(parents=True)
+        stale_html = reports_dir / "sentinel_report_2025-01-01_01-00-AM.html"
+        fresh_md = reports_dir / "sentinel_report_2026-12-27_06-00-PM.md"
+        stale_html.write_text("<html>stale</html>", encoding="utf-8")
+        fresh_md.write_text("# fresh markdown", encoding="utf-8")
+        os.utime(stale_html, (1_700_000_000, 1_700_000_000))
+        os.utime(fresh_md, (1_800_000_000, 1_800_000_000))
+
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$script:Launched = New-Object System.Collections.Generic.List[string]; "
+            "function Start-Process { param([string]$FilePath) $script:Launched.Add($FilePath) }; "
+            f"Open-LatestHtmlReport -RepoRootPath '{fake_repo}' -ReportFormat 'md'; "
+            "Write-Output ('OPENED_MD=' + ($script:Launched -join '|')); "
+            "$script:Launched.Clear(); "
+            f"Open-LatestHtmlReport -RepoRootPath '{fake_repo}' -ReportFormat 'html'; "
+            "Write-Output ('OPENED_HTML=' + ($script:Launched -join '|'));"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        assert f"OPENED_MD={fresh_md}" in completed.stdout
+        assert f"OPENED_HTML={stale_html}" in completed.stdout
 

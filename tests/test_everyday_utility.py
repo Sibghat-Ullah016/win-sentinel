@@ -1196,6 +1196,91 @@ class TestSmartToastNotifier:
         assert cmd[0].lower().endswith(r"windowspowershell\v1.0\powershell.exe")
         assert mock_run.call_args.kwargs.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+    def test_toast_payload_sets_protocol_activation_escaped_file_uri_and_handles_md_or_html(
+        self, tmp_path: Path
+    ) -> None:
+        import xml.etree.ElementTree as ET
+
+        from src.notifier import build_toast_payload
+
+        issue_analysis = {
+            "active_alerts": [
+                {
+                    "alert_id": "storage.c_low_space",
+                    "severity": "warning",
+                    "summary": "C: free space low",
+                }
+            ],
+            "config_drift": [],
+            "new_startup_items": [],
+            "drift_suppressed_cooldown": False,
+        }
+
+        # 1. Path with spaces, #, &, and apostrophe produces valid XML with protocol launch + action
+        tricky_dir = tmp_path / "My Reports & Logs" / "Run #1's"
+        tricky_dir.mkdir(parents=True)
+        html_report = tricky_dir / "sentinel_report 2026 & #1.html"
+        html_report.write_text("<html>ok</html>", encoding="utf-8")
+
+        _title, _body, xml_html = build_toast_payload(
+            issue_analysis, html_report.name, report_path=html_report
+        )
+        root = ET.fromstring(xml_html)  # noqa: S314 — parses locally generated toast XML in unit test
+        assert root.tag == "toast"
+        assert root.attrib.get("activationType") == "protocol"
+        launch_uri = root.attrib.get("launch", "")
+        assert launch_uri.startswith("file:///")
+        assert "%20" in launch_uri
+        assert "%23" in launch_uri
+        assert " " not in launch_uri
+        assert launch_uri.endswith(".html")
+        # Raw & must be XML-escaped in raw XML string
+        assert "&amp;" in xml_html
+
+        action_el = root.find("./actions/action")
+        assert action_el is not None
+        assert action_el.attrib.get("activationType") == "protocol"
+        assert action_el.attrib.get("arguments") == launch_uri
+
+        # 2. Markdown report_path produces protocol launch targeting the .md file
+        md_report = tricky_dir / "sentinel_report_2026-12-27_06-00-PM.md"
+        md_report.write_text("# report", encoding="utf-8")
+        _t2, _b2, xml_md = build_toast_payload(
+            issue_analysis, md_report.name, report_path=md_report
+        )
+        root_md = ET.fromstring(xml_md)  # noqa: S314 — parses locally generated toast XML in unit test
+        assert root_md.attrib.get("activationType") == "protocol"
+        assert root_md.attrib.get("launch", "").startswith("file:///")
+        assert root_md.attrib.get("launch", "").endswith(".md")
+
+        # 3. UNC path is refused (never emits SMB file://server/share launch URI)
+        _t3, _b3, xml_unc = build_toast_payload(
+            issue_analysis, "report.html", report_path=r"\\evil-server\share\report.html"
+        )
+        root_unc = ET.fromstring(xml_unc)  # noqa: S314 — parses locally generated toast XML in unit test
+        assert "launch" not in root_unc.attrib
+
+        # 4. Windows 11 WinRT XmlDocument.LoadXml accepts the generated XML payload
+        import base64
+
+        encoded = base64.b64encode(xml_html.encode("utf-8")).decode("ascii")
+        ps_check = (
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+            f"$x = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')); "
+            "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+            "$doc.LoadXml($x); "
+            "Write-Output ('WINRT_OK:' + $doc.DocumentElement.GetAttribute('activationType'))"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_check],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        assert "WINRT_OK:protocol" in proc.stdout
+
 
 class TestPr2PowerShellScripts:
     @pytest.mark.parametrize(

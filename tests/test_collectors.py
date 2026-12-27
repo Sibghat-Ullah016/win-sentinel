@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from collections import namedtuple
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,6 +91,7 @@ class TestMemoryStartupCollector:
                     ([], MetricStatus.HEALTHY, ""),
                 ],
             ),
+            patch("src.collectors.memory_startup._read_startup_approved_disabled", return_value=set()),
             patch(
                 "src.collectors.memory_startup._read_startup_folder",
                 side_effect=[
@@ -155,6 +157,7 @@ class TestMemoryStartupCollector:
                 "src.collectors.memory_startup._read_run_key",
                 return_value=([("OneDrive", '"C:\\OneDrive\\OneDrive.exe" /background')], MetricStatus.HEALTHY, ""),
             ),
+            patch("src.collectors.memory_startup._read_startup_approved_disabled", return_value=set()),
             patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
             patch(
                 "src.collectors.memory_startup.run_powershell_json",
@@ -196,6 +199,7 @@ class TestMemoryStartupCollector:
                 side_effect=RuntimeError("PdhAddEnglishCounterW failed."),
             ),
             patch("src.collectors.memory_startup._read_run_key", return_value=([], MetricStatus.HEALTHY, "")),
+            patch("src.collectors.memory_startup._read_startup_approved_disabled", return_value=set()),
             patch("src.collectors.memory_startup._read_startup_folder", return_value=([], MetricStatus.HEALTHY, "")),
             patch("src.collectors.memory_startup.run_powershell_json", return_value=([], None)),
             patch("src.collectors.memory_startup._collect_uwp_startup_tasks", return_value=([], MetricStatus.HEALTHY, "")),
@@ -1395,6 +1399,8 @@ class TestPowerStabilityCollector:
 
 
 class TestOsServicingCollector:
+    _FIXED_NOW = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+
     def test_pending_reboot_indicators_and_servicing_events(self) -> None:
         with (
             patch(
@@ -1416,7 +1422,7 @@ class TestOsServicingCollector:
                 ],
             ),
         ):
-            result = os_servicing.collect_os_servicing()
+            result = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         assert result.module == "os_servicing"
         count = next(m for m in result.metrics if m.name == "servicing.pending_reboot.indicator_count")
@@ -1450,7 +1456,7 @@ class TestOsServicingCollector:
                 side_effect=[(wu_events_resolved, None), ([], None)],
             ) as mock_ps,
         ):
-            result = os_servicing.collect_os_servicing()
+            result = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         wu_cmd = mock_ps.call_args_list[0].args[0]
         assert "19" in wu_cmd
@@ -1480,7 +1486,7 @@ class TestOsServicingCollector:
                 side_effect=[(wu_events_still_failing, None), ([], None)],
             ),
         ):
-            fail_result = os_servicing.collect_os_servicing()
+            fail_result = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         fail_wu = next(m for m in fail_result.metrics if m.name == "servicing.windows_update_failures.7d")
         assert fail_wu.status == MetricStatus.WARNING
@@ -1511,7 +1517,7 @@ class TestOsServicingCollector:
                 side_effect=[(wu_mixed, None), ([], None)],
             ) as mock_ps,
         ):
-            res = os_servicing.collect_os_servicing()
+            res = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         # Defender definition success must NOT mark cumulative update KB5045594 resolved
         wu_m = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
@@ -1542,7 +1548,7 @@ class TestOsServicingCollector:
             patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
             patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(wu_same_kb, None), ([], None)]),
         ):
-            res_ok = os_servicing.collect_os_servicing()
+            res_ok = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
         wu_ok = next(m for m in res_ok.metrics if m.name == "servicing.windows_update_failures.7d")
         assert wu_ok.status == MetricStatus.HEALTHY
         assert any(a.alert_id == "servicing.windows_update_resolved" for a in res_ok.alerts)
@@ -1564,9 +1570,15 @@ class TestOsServicingCollector:
         assert not any(a.alert_id == "servicing.pending_reboot_indicators" for a in res.alerts)
 
     def test_windows_update_unrecovered_failures_stay_critical(self) -> None:
-        # Case A1: 6 failures with NO Id=19 -> CRITICAL metric & CRITICAL alert
+        # Case A1: 6 actionable OS update failures with NO Id=19 -> CRITICAL metric & CRITICAL alert
         no_success_events = [
-            {"Provider": "Microsoft-Windows-WindowsUpdateClient", "Id": 20, "TimeUtc": f"2026-12-24T1{i}:00:00Z", "Title": "-2147009278"}
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": f"2026-12-24T1{i}:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update for Windows 11 (KB5045594)",
+            }
             for i in range(6)
         ]
         with (
@@ -1574,7 +1586,7 @@ class TestOsServicingCollector:
             patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
             patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(no_success_events, None), ([], None)]),
         ):
-            res_no_succ = os_servicing.collect_os_servicing()
+            res_no_succ = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         wu_no_succ = next(m for m in res_no_succ.metrics if m.name == "servicing.windows_update_failures.7d")
         alert_no_succ = next(a for a in res_no_succ.alerts if a.alert_id == "servicing.windows_update_failures_7d")
@@ -1596,7 +1608,7 @@ class TestOsServicingCollector:
             patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
             patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(older_success_events, None), ([], None)]),
         ):
-            res_older = os_servicing.collect_os_servicing()
+            res_older = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         wu_older = next(m for m in res_older.metrics if m.name == "servicing.windows_update_failures.7d")
         alert_older = next(a for a in res_older.alerts if a.alert_id == "servicing.windows_update_failures_7d")
@@ -1604,14 +1616,15 @@ class TestOsServicingCollector:
         assert alert_older.severity == AlertSeverity.CRITICAL
 
     def test_windows_update_recovered_after_newer_event_19_downgrades_critical_to_warning(self) -> None:
-        # Case B: 6 failures followed by strictly newer Id=19 (last_success > last_failure)
+        # Case B: 6 actionable failures followed by strictly newer Id=19 for a different update (last_success > last_failure)
         recovered_events = [
             *[
                 {
                     "Provider": "Microsoft-Windows-WindowsUpdateClient",
                     "Id": 20 if i % 2 == 0 else 25,
                     "TimeUtc": f"2026-12-24T1{i}:00:00Z",
-                    "Title": "-2147009278",
+                    "ErrorCode": "0x800F0922",
+                    "Title": "2026-12 Cumulative Update for Windows 11 (KB5045594)",
                 }
                 for i in range(6)
             ],
@@ -1627,7 +1640,7 @@ class TestOsServicingCollector:
             patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
             patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(recovered_events, None), ([], None)]),
         ):
-            res = os_servicing.collect_os_servicing()
+            res = os_servicing.collect_os_servicing(now_utc=self._FIXED_NOW)
 
         wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
         alert = next(a for a in res.alerts if a.alert_id == "servicing.windows_update_failures_7d")
@@ -1660,6 +1673,251 @@ class TestOsServicingCollector:
         assert ind.status == MetricStatus.WARNING
         assert alert.severity == AlertSeverity.WARNING
         assert alert.category.value == "config"
+
+    def test_os_version_label_corrects_lagging_windows_10_product_name_for_win11_builds(self) -> None:
+        # Windows 11 builds (CurrentBuildNumber >= 22000) often retain ProductName="Windows 10 ..."
+        win11_label = os_servicing.format_windows_os_label(
+            product_name="Windows 10 Home",
+            current_build_number="26100",
+            display_version="24H2",
+            ubr=4351,
+        )
+        assert win11_label.startswith("Windows 11 Home")
+        assert "Windows 10" not in win11_label
+        assert "24H2" in win11_label
+        assert "26100.4351" in win11_label
+
+        # Exact boundary build 22000 is Windows 11
+        boundary = os_servicing.format_windows_os_label("Windows 10 Pro", "22000")
+        assert boundary.startswith("Windows 11 Pro")
+        assert "Windows 10" not in boundary
+
+        # Windows 10 build 19045 stays Windows 10
+        win10_label = os_servicing.format_windows_os_label(
+            product_name="Windows 10 Pro",
+            current_build_number="19045",
+            display_version="22H2",
+            ubr=5011,
+        )
+        assert win10_label.startswith("Windows 10 Pro")
+        assert "19045.5011" in win10_label
+
+        # End-to-end collector emits servicing.os.version metric
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing._read_os_version_info",
+                return_value=("Windows 11 Home 24H2 (Build 26100.4351)", MetricStatus.HEALTHY, ""),
+            ),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[([], None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing()
+        os_metric = next(m for m in res.metrics if m.name == "servicing.os.version")
+        assert os_metric.value == "Windows 11 Home 24H2 (Build 26100.4351)"
+        assert os_metric.status == MetricStatus.HEALTHY
+
+    def test_windows_update_enforces_bounded_7d_lookback_and_deduplicates_channels(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        events = [
+            # Stale events outside 7-day lookback window must be excluded
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 20,
+                "TimeUtc": "2026-11-10T09:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-11 Cumulative Update (KB5044000)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "Microsoft-Windows-WindowsUpdateClient/Operational",
+                "Id": 20,
+                "TimeUtc": "2026-12-10T09:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5044111)",
+            },
+            # Same recent failure mirrored in BOTH Operational and System at identical second -> deduplicated to 1
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "Microsoft-Windows-WindowsUpdateClient/Operational",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T10:15:30.123456Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            },
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T10:15:30.987654Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(events, None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing(now_utc=now)
+
+        wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu.value == 1
+        assert wu.status == MetricStatus.WARNING
+
+    def test_windows_update_excludes_superseded_kb_failures_individually(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        events = [
+            # 5 failures for KB5045594 that later SUCCEEDED -> all 5 superseded & excluded
+            *[
+                {
+                    "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                    "Id": 20,
+                    "TimeUtc": f"2026-12-25T1{i}:00:00Z",
+                    "ErrorCode": "0x800F0922",
+                    "Title": "2026-12 Cumulative Update for Windows 11 (KB5045594)",
+                }
+                for i in range(5)
+            ],
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 19,
+                "TimeUtc": "2026-12-25T18:00:00Z",
+                "Title": "2026-12 Cumulative Update for Windows 11 (KB5045594)",
+            },
+            # 1 still-unresolved failure for a DIFFERENT KB -> only 1 active failure (WARNING, not CRITICAL)
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T09:00:00Z",
+                "ErrorCode": "0x80070005",
+                "Title": "2026-12 .NET Framework Update (KB5049999)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(events, None), ([], None)]) as mock_ps,
+        ):
+            res = os_servicing.collect_os_servicing(now_utc=now)
+
+        # PowerShell query extracts both ErrorCode and Title (not Properties[0] blindly as Title)
+        wu_cmd = mock_ps.call_args_list[0].args[0]
+        assert "ErrorCode" in wu_cmd
+        assert "Properties[1]" in wu_cmd
+
+        wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        alert = next(a for a in res.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert wu.value == 1
+        assert wu.status == MetricStatus.WARNING
+        assert alert.severity == AlertSeverity.WARNING
+        assert "superseded" in wu.reason.lower()
+
+    def test_windows_update_classifies_benign_transient_codes_without_high_severity_alarm(self) -> None:
+        from datetime import datetime, timezone
+
+        from src.analyzer import analyze_snapshot
+        from src.notifier import should_notify
+
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        # Simulate live dogfooding: 12 benign transient events (0x80240016 concurrent lock & 0x80073D02 Store app in use)
+        transient_only_events = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "Microsoft-Windows-WindowsUpdateClient/Operational",
+                "Id": 20,
+                "TimeUtc": f"2026-12-25T1{i}:00:00Z",
+                "ErrorCode": "-2147009278",  # 0x80073D02 ERROR_PACKAGES_IN_USE
+                "Title": "9NKSQGP7F2NH-WhatsApp",
+            }
+            for i in range(6)
+        ] + [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 20,
+                "TimeUtc": f"2026-12-26T1{i}:00:00Z",
+                "ErrorCode": "0x80240016",  # WU_E_INSTALL_NOT_ALLOWED
+                "Title": "Microsoft Store App Update",
+            }
+            for i in range(6)
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch(
+                "src.collectors.os_servicing.run_powershell_json",
+                side_effect=[(transient_only_events, None), ([], None)],
+            ),
+        ):
+            res = os_servicing.collect_os_servicing(now_utc=now)
+
+        wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        transient = next(m for m in res.metrics if m.name == "servicing.windows_update_transient.7d")
+        assert wu.value == 0
+        assert wu.status == MetricStatus.HEALTHY
+        assert transient.value == 12
+        assert transient.status == MetricStatus.HEALTHY
+        assert "0x80073D02" in transient.reason
+        assert "0x80240016" in transient.reason
+        assert not any(
+            a.severity in (AlertSeverity.WARNING, AlertSeverity.CRITICAL) for a in res.alerts
+        )
+
+        # Must NOT penalize stability or trigger a noisy toast notification
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "collectors": [
+                res.to_dict(),
+                {
+                    "module": "power_stability",
+                    "status": "ok",
+                    "metrics": [
+                        {"name": "stability.whea_errors.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.unexpected_shutdowns.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.gpu_driver_resets.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.audio_failures.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap, now_utc=now)
+        assert analysis.stability.status == "stable"
+        assert analysis.stability.penalty_points == 0
+        assert should_notify(analysis) is False
+
+        # Mixed: 5 transient + 1 genuine actionable OS failure -> only 1 actionable failure (WARNING, not CRITICAL)
+        mixed_events = [
+            *transient_only_events[:5],
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T20:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            },
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(mixed_events, None), ([], None)]),
+        ):
+            mixed_res = os_servicing.collect_os_servicing(now_utc=now)
+
+        mixed_wu = next(m for m in mixed_res.metrics if m.name == "servicing.windows_update_failures.7d")
+        mixed_alert = next(a for a in mixed_res.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert mixed_wu.value == 1
+        assert mixed_wu.status == MetricStatus.WARNING
+        assert mixed_alert.severity == AlertSeverity.WARNING
 
 
 class TestSecurityTasksCollector:

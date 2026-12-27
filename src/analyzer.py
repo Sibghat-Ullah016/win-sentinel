@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -19,6 +20,19 @@ UNAVAILABLE_METRIC_STATUSES: frozenset[str] = frozenset(
     {"unavailable", "unsupported", "permission_denied", "error"}
 )
 SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "critical": 2}
+_ALERT_SIGNATURE_RE = re.compile(r"\bsignature=([0-9a-fA-F]{8,64})\b")
+
+
+def _extract_alert_signature(alert: dict[str, Any]) -> str | None:
+    explicit = alert.get("signature")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    evidence = alert.get("evidence")
+    if isinstance(evidence, str):
+        match = _ALERT_SIGNATURE_RE.search(evidence)
+        if match:
+            return match.group(1).lower()
+    return None
 
 _DRIFT_METRICS: tuple[tuple[str, str], ...] = (
     ("power.fast_startup.enabled", "Fast Startup"),
@@ -795,20 +809,24 @@ def _apply_alert_cooldown(
     for key, alert in deduped.items():
         curr_sev = str(alert.get("severity") or "info").lower()
         curr_rank = SEVERITY_RANK.get(curr_sev, 0)
+        curr_sig = _extract_alert_signature(alert)
         prev_record = prior_alerts.get(key)
 
         if isinstance(prev_record, dict):
             last_surfaced_dt = _parse_iso_utc(prev_record.get("last_surfaced_at"))
             last_sev = str(prev_record.get("last_severity") or "info").lower()
             last_rank = SEVERITY_RANK.get(last_sev, 0)
+            prev_sig = prev_record.get("last_signature")
+            prev_sig_str = str(prev_sig).strip().lower() if isinstance(prev_sig, str) and prev_sig.strip() else None
 
             within_cooldown = (
                 last_surfaced_dt is not None
                 and timedelta(0) <= (now_utc - last_surfaced_dt) < cooldown_window
             )
             escalated = curr_rank > last_rank
+            signature_changed = bool(curr_sig and prev_sig_str and curr_sig != prev_sig_str)
 
-            if within_cooldown and not escalated:
+            if within_cooldown and not escalated and not signature_changed:
                 suppressed = dict(alert)
                 suppressed["suppressed_cooldown"] = True
                 suppressed["cooldown_reason"] = (
@@ -816,12 +834,15 @@ def _apply_alert_cooldown(
                     f"(last surfaced {prev_record.get('last_surfaced_at')})"
                 )
                 suppressed_alerts.append(suppressed)
-                updated_alerts[key] = {
+                updated_entry: dict[str, Any] = {
                     "last_seen_at": now_iso,
                     "last_surfaced_at": prev_record.get("last_surfaced_at"),
                     # Update last_severity on de-escalation so future re-escalation surfaces
                     "last_severity": curr_sev,
                 }
+                if curr_sig is not None:
+                    updated_entry["last_signature"] = curr_sig
+                updated_alerts[key] = updated_entry
                 continue
 
             if within_cooldown and escalated:
@@ -829,11 +850,14 @@ def _apply_alert_cooldown(
                 alert["escalated_from"] = last_sev
 
         active_alerts.append(alert)
-        updated_alerts[key] = {
+        active_entry: dict[str, Any] = {
             "last_seen_at": now_iso,
             "last_surfaced_at": now_iso,
             "last_severity": curr_sev,
         }
+        if curr_sig is not None:
+            active_entry["last_signature"] = curr_sig
+        updated_alerts[key] = active_entry
 
     new_state = dict(safe_state) if state_schema_ok else {}
     new_state["schema_version"] = SCHEMA_VERSION

@@ -1127,6 +1127,77 @@ class TestAlertCooldownAndEscalation:
         assert resolved_rep.drift_suppressed_cooldown is False
         assert "drift_fingerprint" not in resolved_rep.updated_state
 
+    def test_windows_update_unchanged_signature_suppresses_repeat_toast_and_resurfaces_on_change(
+        self,
+    ) -> None:
+        from src.collectors import os_servicing
+        from src.notifier import should_notify
+
+        day0 = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+        ev_one = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T09:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            }
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(ev_one, None), ([], None)]),
+        ):
+            res1 = os_servicing.collect_os_servicing(now_utc=day0)
+
+        snap1 = _make_snapshot(collected_at="2026-12-27T10:00:00Z")
+        snap1["collectors"][4] = res1.to_dict()
+        rep1 = analyze_snapshot(snap1, now_utc=day0)
+        assert any(a["alert_id"] == "servicing.windows_update_failures_7d" for a in rep1.active_alerts)
+        assert should_notify(rep1) is True
+
+        # Run 2: exact same active failure signature/count -> suppressed, zero repeat toast
+        day0_later = day0 + timedelta(hours=6)
+        snap2 = _make_snapshot(collected_at="2026-12-27T16:00:00Z")
+        snap2["collectors"][4] = res1.to_dict()
+        rep2 = analyze_snapshot(snap2, state=rep1.updated_state, now_utc=day0_later)
+        assert not any(a["alert_id"] == "servicing.windows_update_failures_7d" for a in rep2.active_alerts)
+        assert any(a["alert_id"] == "servicing.windows_update_failures_7d" for a in rep2.suppressed_cooldown_alerts)
+        assert should_notify(rep2) is False
+
+        # Run 3: a NEW failure occurs (count 1 -> 2, signature changes even though still WARNING) -> resurfaces!
+        ev_two = [
+            *ev_one,
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "Id": 20,
+                "TimeUtc": "2026-12-27T18:00:00Z",
+                "ErrorCode": "0x80070005",
+                "Title": "2026-12 .NET Update (KB5049999)",
+            },
+        ]
+        day1 = day0 + timedelta(days=1)
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(ev_two, None), ([], None)]),
+        ):
+            res3 = os_servicing.collect_os_servicing(now_utc=day1)
+
+        snap3 = _make_snapshot(collected_at="2026-12-28T10:00:00Z")
+        snap3["collectors"][4] = res3.to_dict()
+        rep3 = analyze_snapshot(snap3, state=rep2.updated_state, now_utc=day1)
+        assert any(a["alert_id"] == "servicing.windows_update_failures_7d" for a in rep3.active_alerts)
+        assert should_notify(rep3) is True
+
+        # Run 4: unchanged 2 failures repeated again -> suppressed again!
+        day1_later = day1 + timedelta(hours=4)
+        snap4 = _make_snapshot(collected_at="2026-12-28T14:00:00Z")
+        snap4["collectors"][4] = res3.to_dict()
+        rep4 = analyze_snapshot(snap4, state=rep3.updated_state, now_utc=day1_later)
+        assert not any(a["alert_id"] == "servicing.windows_update_failures_7d" for a in rep4.active_alerts)
+        assert should_notify(rep4) is False
+
 
 class TestCliInitAndRunLifecycle:
     def test_init_backs_up_prior_baseline_and_warns_on_critical_alert(
