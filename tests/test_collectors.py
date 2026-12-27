@@ -1919,6 +1919,180 @@ class TestOsServicingCollector:
         assert mixed_wu.status == MetricStatus.WARNING
         assert mixed_alert.severity == AlertSeverity.WARNING
 
+    def test_event_25_offline_connectivity_codes_classified_as_benign_transient_not_failure(self) -> None:
+        from datetime import datetime, timezone
+
+        from src.analyzer import analyze_snapshot
+        from src.notifier import should_notify
+        from src.reporter import compute_verdict
+
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        # All 6 standard offline/transient WinHTTP connectivity codes on Event ID 25 (update check)
+        offline_check_codes = [
+            ("-2145107924", "0x8024402C"),  # signed decimal form of 0x8024402C (DNS/offline)
+            ("0x80240438", "0x80240438"),
+            ("0x8024402F", "0x8024402F"),
+            ("0x80072EE7", "0x80072EE7"),
+            ("0x80072EFD", "0x80072EFD"),
+            ("0x80072EFE", "0x80072EFE"),
+        ]
+        events = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "Microsoft-Windows-WindowsUpdateClient/Operational",
+                "Id": 25,
+                "TimeUtc": f"2026-12-26T1{idx}:00:00Z",
+                "ErrorCode": raw_code,
+                "Title": "",
+            }
+            for idx, (raw_code, _norm) in enumerate(offline_check_codes)
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(events, None), ([], None)]),
+        ):
+            res = os_servicing.collect_os_servicing(now_utc=now)
+
+        wu = next(m for m in res.metrics if m.name == "servicing.windows_update_failures.7d")
+        transient = next(m for m in res.metrics if m.name == "servicing.windows_update_transient.7d")
+        assert wu.value == 0
+        assert wu.status == MetricStatus.HEALTHY
+        assert transient.value == 6
+        assert transient.status == MetricStatus.HEALTHY
+        assert "offline" in transient.reason.lower() or "network" in transient.reason.lower()
+        for _raw, expected_hex in offline_check_codes:
+            assert expected_hex in transient.reason
+        assert not any(
+            a.severity in (AlertSeverity.WARNING, AlertSeverity.CRITICAL) for a in res.alerts
+        )
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "collectors": [
+                res.to_dict(),
+                {
+                    "module": "hardware_smart",
+                    "status": "ok",
+                    "metrics": [
+                        {"name": "hardware.disk.0.health_status", "value": "Healthy", "unit": "status", "status": "healthy", "source": "cim", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "power_stability",
+                    "status": "ok",
+                    "metrics": [
+                        {"name": "stability.whea_errors.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.unexpected_shutdowns.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.gpu_driver_resets.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.audio_failures.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap, now_utc=now)
+        assert analysis.stability.status == "stable"
+        assert analysis.stability.penalty_points == 0
+        verdict, _cls, _summary = compute_verdict(snap, analysis)
+        assert verdict == "All Good"
+        assert should_notify(analysis) is False
+
+    def test_event_25_non_network_error_and_event_20_failures_distinguish_wording(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+
+        # Case A: Non-network Event ID 25 still triggers actionable warning and does NOT say "installation failure"
+        ev25_non_net = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 25,
+                "TimeUtc": "2026-12-26T14:00:00Z",
+                "ErrorCode": "0x80070005",
+                "Title": "",
+            }
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(ev25_non_net, None), ([], None)]),
+        ):
+            res_25 = os_servicing.collect_os_servicing(now_utc=now)
+
+        wu_25 = next(m for m in res_25.metrics if m.name == "servicing.windows_update_failures.7d")
+        alert_25 = next(a for a in res_25.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert wu_25.value == 1
+        assert wu_25.status == MetricStatus.WARNING
+        assert alert_25.severity == AlertSeverity.WARNING
+        assert "installation failure" not in alert_25.summary.lower()
+        assert "check" in alert_25.summary.lower()
+        assert "IDs=25" in alert_25.evidence
+
+        # Case B: Real Event ID 20 failure says "installation failure"
+        ev20_real = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T15:00:00Z",
+                "ErrorCode": "0x800F0922",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            }
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(ev20_real, None), ([], None)]),
+        ):
+            res_20 = os_servicing.collect_os_servicing(now_utc=now)
+
+        alert_20 = next(a for a in res_20.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert "installation failure" in alert_20.summary.lower()
+        assert "IDs=20" in alert_20.evidence
+
+        # Case C: Event ID 20 with 0x8024402C (install failure, NOT Event 25 check) still warns
+        ev20_net = [
+            {
+                "Provider": "Microsoft-Windows-WindowsUpdateClient",
+                "LogName": "System",
+                "Id": 20,
+                "TimeUtc": "2026-12-26T16:00:00Z",
+                "ErrorCode": "0x8024402C",
+                "Title": "2026-12 Cumulative Update (KB5045594)",
+            }
+        ]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(ev20_net, None), ([], None)]),
+        ):
+            res_20_net = os_servicing.collect_os_servicing(now_utc=now)
+
+        wu_20_net = next(m for m in res_20_net.metrics if m.name == "servicing.windows_update_failures.7d")
+        assert wu_20_net.value == 1
+        assert wu_20_net.status == MetricStatus.WARNING
+
+        # Case D: Mixed Event ID 20 + non-network Event ID 25 mentions both install and check
+        mixed_20_25 = [*ev20_real, *ev25_non_net]
+        with (
+            patch("src.collectors.os_servicing._check_reg_key_exists", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing._check_pending_file_rename", return_value=(False, MetricStatus.HEALTHY, "")),
+            patch("src.collectors.os_servicing.run_powershell_json", side_effect=[(mixed_20_25, None), ([], None)]),
+        ):
+            res_mixed = os_servicing.collect_os_servicing(now_utc=now)
+
+        alert_mixed = next(a for a in res_mixed.alerts if a.alert_id == "servicing.windows_update_failures_7d")
+        assert "install" in alert_mixed.summary.lower()
+        assert "check" in alert_mixed.summary.lower()
+        assert "IDs=20,25" in alert_mixed.evidence
+
 
 class TestSecurityTasksCollector:
     def test_defender_keeps_rtp_and_tamper_separate_and_preserves_unavailable(self) -> None:

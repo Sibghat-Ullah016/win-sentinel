@@ -79,18 +79,30 @@ def _sample_xss_and_sensitive_snapshot() -> dict:
 
 class TestHtmlXssProtection:
     def test_html_report_escapes_all_untrusted_inputs_and_enforces_strict_csp(self) -> None:
+        import base64
+        import hashlib
+        import re
+
         snapshot = _sample_xss_and_sensitive_snapshot()
         analysis = analyze_snapshot(snapshot)
         html_out = render_html_report(snapshot, notes=["Note <script>evil()</script>"], analysis=analysis)
 
+        # Single static trusted <script> block matching exact SHA-256 CSP hash
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_out, flags=re.DOTALL | re.IGNORECASE)
+        assert len(scripts) == 1
+        expected_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
         assert (
             '<meta http-equiv="Content-Security-Policy" '
-            "content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">"
+            f"content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{expected_hash}'; "
+            "base-uri 'none'; form-action 'none';\">"
         ) in html_out
-        # Zero raw script tags or unescaped HTML injection payloads
-        assert "<script>" not in html_out.lower()
-        assert "</script>" not in html_out.lower()
+        assert "script-src 'unsafe-inline'" not in html_out
+        # Zero unescaped HTML/XSS injection payloads or inline on*= event handlers
+        assert "<script>alert(" not in html_out.lower()
+        assert "<script>evil()" not in html_out.lower()
         assert "<img src=x" not in html_out.lower()
+        body_no_script = re.sub(r"<script.*?</script>", "", html_out, flags=re.DOTALL | re.IGNORECASE)
+        assert not re.search(r"<[^>]+?\bon[a-z]+\s*=", body_no_script, flags=re.IGNORECASE)
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
         assert "&lt;img src=x onerror=alert(1)&gt;" in html_out
         assert "&lt;script&gt;alert(2)&lt;/script&gt;" in html_out
@@ -104,14 +116,20 @@ class TestHtmlXssProtection:
         import hashlib
         import re
 
-        # 1. Without copy buttons
+        # 1. Without playbook copy buttons (still includes Hero toolbar SHA-256 hashed script)
         no_copy_snap = _sample_xss_and_sensitive_snapshot()
         no_copy_html = render_html_report(no_copy_snap, analysis=analyze_snapshot(no_copy_snap))
+        no_copy_scripts = re.findall(r"<script>(.*?)</script>", no_copy_html, flags=re.DOTALL)
+        assert len(no_copy_scripts) == 1
+        no_copy_hash = base64.b64encode(
+            hashlib.sha256(no_copy_scripts[0].encode("utf-8")).digest()
+        ).decode("ascii")
         assert (
             '<meta http-equiv="Content-Security-Policy" '
-            "content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">"
+            f"content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{no_copy_hash}'; "
+            "base-uri 'none'; form-action 'none';\">"
         ) in no_copy_html
-        assert "script-src" not in no_copy_html
+        assert "script-src 'unsafe-inline'" not in no_copy_html
 
         # 2. With playbook copy buttons
         copy_snap = {
@@ -182,8 +200,12 @@ class TestHtmlXssProtection:
         with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
             html_out = render_html_report(snapshot, analysis=analysis)
 
-        # Security: zero <script>, full redaction directly inside HTML output
-        assert "<script" not in html_out.lower()
+        # Security: only the single static CSP-hashed <script> block, zero XSS, full redaction
+        import re
+
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_out, flags=re.DOTALL | re.IGNORECASE)
+        assert len(scripts) == 1
+        assert "<script>alert(" not in html_out.lower()
         assert "alice_dev" not in html_out
         assert "WORKSTATION-99" not in html_out
         assert "192.168.1.42" not in html_out
@@ -823,8 +845,16 @@ class TestRedactedZipBundle:
                 assert "supersecret123" not in content
                 assert "SN123456789" not in content
 
+            import base64
+            import hashlib
+            import re
+
             html_content = zf.read("report.html").decode("utf-8")
-            assert "<script>" not in html_content.lower()
+            scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_content, flags=re.DOTALL | re.IGNORECASE)
+            assert len(scripts) == 1
+            expected_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
+            assert f"script-src 'sha256-{expected_hash}';" in html_content
+            assert "<script>alert(" not in html_content.lower()
 
     def test_export_bundle_rejects_path_traversal_and_size_overflow(self, tmp_path: Path) -> None:
         snapshot = _sample_xss_and_sensitive_snapshot()
@@ -2111,6 +2141,185 @@ class TestReportUiUxOverhaul:
                 '<div class="kpi-value"><span class="badge badge-crit">Defender OFF</span></div>'
             ) in off_html
             assert "3rd-Party AV" not in off_html
+
+    def test_html_hero_toolbar_dev_mode_toggle_plain_english_and_batch_timings(self) -> None:
+        import base64
+        import hashlib
+        import re
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "scan_duration_ms": 5120,
+            "batch_duration_ms": 4200,
+            "batch_timings": {
+                "hardware_drivers": 2350,
+                "os_windows_update_events": 1100,
+                "security_defender": 450,
+            },
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 300,
+                    "metrics": [
+                        {
+                            "name": "storage.efi_partition.free_mb",
+                            "value": 42.0,
+                            "unit": "MB",
+                            "status": "healthy",
+                            "source": "win32:GetDiskFreeSpaceExW",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "memory_startup",
+                    "status": "ok",
+                    "duration_ms": 200,
+                    "metrics": [
+                        {
+                            "name": "startup.user_installed.count",
+                            "value": 2,
+                            "unit": "count",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": "",
+                        }
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+                {
+                    "module": "os_servicing",
+                    "status": "ok",
+                    "duration_ms": 150,
+                    "metrics": [
+                        {
+                            "name": "servicing.os.version",
+                            "value": "Windows 11 Home 24H2 (Build 26100.4351)",
+                            "unit": "version",
+                            "status": "healthy",
+                            "source": "winreg:CurrentVersion",
+                            "reason": "",
+                        },
+                        {
+                            "name": "servicing.windows_update_failures.7d",
+                            "value": 0,
+                            "unit": "events",
+                            "status": "healthy",
+                            "source": "eventlog:WindowsUpdateClient",
+                            "reason": "",
+                        },
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                },
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        html_out = render_html_report(snap, analysis=analysis)
+
+        # 1. Hero toolbar includes Developer Mode toggle (aria-pressed="false") and Copy Redacted Summary button
+        assert 'id="dev-mode-toggle"' in html_out
+        assert 'aria-pressed="false"' in html_out
+        assert "Developer Mode" in html_out
+        assert 'id="copy-summary-btn"' in html_out
+        assert "Copy Redacted Summary" in html_out
+
+        # 2. Plain-English default view shows human-readable labels and hides raw dotted keys,
+        # Source column, and Batch Query Timings via CSS class until body.dev-mode is toggled on
+        assert "EFI Boot Partition Free" in html_out
+        assert "Startup Apps" in html_out
+        assert "Windows Update Failures (7d)" in html_out
+        assert "body:not(.dev-mode)" in html_out
+        assert 'class="metric-key dev-only"' in html_out
+        assert 'class="col-source"' in html_out
+
+        # 3. Developer Mode reveals Batch Query Timings breakdown from Slice 2
+        assert "Batch Query Timings" in html_out
+        assert "hardware_drivers" in html_out
+        assert "2350 ms" in html_out or "2.35 s" in html_out
+        assert "os_windows_update_events" in html_out
+
+        # 4. Strict CSP: single <script>, byte-exact sha256 hash, zero inline on*= attributes
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_out, flags=re.DOTALL | re.IGNORECASE)
+        assert len(scripts) == 1
+        script_body = scripts[0]
+        expected_hash = base64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+        assert (
+            '<meta http-equiv="Content-Security-Policy" '
+            f"content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{expected_hash}'; "
+            "base-uri 'none'; form-action 'none';\">"
+        ) in html_out
+        assert "script-src 'unsafe-inline'" not in html_out
+        assert "navigator.clipboard" in script_body
+        assert 'execCommand("copy")' in script_body
+        # Zero inline event handlers (onclick=, onchange=, onerror=, onload=, etc.) in HTML tags
+        body_without_script = re.sub(r"<script.*?</script>", "", html_out, flags=re.DOTALL | re.IGNORECASE)
+        assert not re.search(r"<[^>]+?\bon[a-z]+\s*=", body_without_script, flags=re.IGNORECASE)
+
+    def test_html_copy_redacted_summary_payload_includes_key_fields_and_strips_all_pii(self) -> None:
+        import html as html_mod
+        import re
+
+        from src.verify_fix import compare_snapshots_for_fix
+
+        snap = _sample_xss_and_sensitive_snapshot()
+        snap["collectors"].append(
+            {
+                "module": "os_servicing",
+                "status": "ok",
+                "duration_ms": 50,
+                "metrics": [
+                    {
+                        "name": "servicing.os.version",
+                        "value": "Windows 11 Pro 24H2 (Build 26100.4351)",
+                        "unit": "version",
+                        "status": "healthy",
+                        "source": "winreg:CurrentVersion",
+                        "reason": "",
+                    }
+                ],
+                "alerts": [],
+                "errors": [],
+            }
+        )
+        analysis = analyze_snapshot(snap)
+        fv = compare_snapshots_for_fix(None, snap, current_analysis=analysis)
+
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            html_out = render_html_report(snap, analysis=analysis, fix_verification=fv)
+
+        m = re.search(
+            r'<pre id="redacted-summary-data"[^>]*>(.*?)</pre>',
+            html_out,
+            flags=re.DOTALL,
+        )
+        assert m is not None, "Pre-built redacted summary payload element missing"
+        summary_text = html_mod.unescape(m.group(1))
+
+        # Required diagnostic summary content
+        assert "Windows 11 Pro 24H2 (Build 26100.4351)" in summary_text
+        assert "Verdict:" in summary_text
+        assert "Health:" in summary_text
+        assert "Stability:" in summary_text
+        assert "Active Alerts" in summary_text
+        assert "Drift" in summary_text
+        assert "Verify-Fix:" in summary_text
+
+        # Zero PII / usernames / hostnames / local user paths / secrets / IPs / serials
+        assert "alice_dev" not in summary_text
+        assert "WORKSTATION-99" not in summary_text
+        assert r"C:\Users\alice_dev" not in summary_text
+        assert "192.168.1.42" not in summary_text
+        assert "10.20.30.40" not in summary_text
+        assert "SN123456789" not in summary_text
+        assert "supersecret123" not in summary_text
 
 
 class TestSchedulerScriptSyntax:

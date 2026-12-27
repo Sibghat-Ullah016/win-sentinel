@@ -339,32 +339,141 @@ class TestConfigWiringRunAndReporter:
         assert len(list((md_data / "reports").glob("*.html"))) == 0
         mock_open.assert_not_called()
 
-    def test_auto_open_false_prevents_browser_open_even_with_open_flag(
+    def test_explicit_open_flag_overrides_auto_open_false_while_bare_commands_do_not_open(
         self, tmp_path: Path
     ) -> None:
         fake_res = self._sample_sensitive_result()
-        data_dir = tmp_path / "no_auto_open"
+        data_dir = tmp_path / "open_override"
 
         assert main(["--config", "set", "auto_open=false", "--data-dir", str(data_dir)]) == 0
+
+        # 1. Bare --run without --open respects auto_open=false (no browser launch)
         with (
             patch("src.main.run_collectors", return_value=[fake_res]),
-            patch("src.main.webbrowser.open") as mock_open,
+            patch("src.main.webbrowser.open") as mock_open_bare_run,
+        ):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+        mock_open_bare_run.assert_not_called()
+
+        # 2. Explicit --run --open overrides auto_open=false and opens the HTML report
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open_run,
         ):
             assert main(["--run", "--force", "--open", "--data-dir", str(data_dir)]) == 0
+        mock_open_run.assert_called_once()
+        assert mock_open_run.call_args.args[0].endswith(".html")
 
-        assert len(list((data_dir / "reports").glob("*.html"))) == 1
-        mock_open.assert_not_called()
+        # 3. Bare --verify-fix without --open respects auto_open=false (no browser launch)
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open_bare_vf,
+        ):
+            assert main(["--verify-fix", "--data-dir", str(data_dir)]) == 0
+        mock_open_bare_vf.assert_not_called()
 
-        # Re-enabling auto_open=true allows --open to launch the HTML report again
+        # 4. Explicit --verify-fix --open overrides auto_open=false and opens the HTML report
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open_vf,
+        ):
+            assert main(["--verify-fix", "--open", "--data-dir", str(data_dir)]) == 0
+        mock_open_vf.assert_called_once()
+        assert mock_open_vf.call_args.args[0].endswith(".html")
+
+        # 5. With auto_open=true, bare --run without --open stays headless-safe, while --open launches browser
         assert main(["--config", "set", "auto_open=true", "--data-dir", str(data_dir)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open_bare_true,
+        ):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+        mock_open_bare_true.assert_not_called()
+
         with (
             patch("src.main.run_collectors", return_value=[fake_res]),
             patch("src.main.webbrowser.open") as mock_open_on,
         ):
             assert main(["--run", "--force", "--open", "--data-dir", str(data_dir)]) == 0
-
         mock_open_on.assert_called_once()
         assert mock_open_on.call_args.args[0].endswith(".html")
+
+    def test_total_scan_duration_includes_batch_time_in_snapshot_html_and_markdown(
+        self, tmp_path: Path
+    ) -> None:
+        from src.collectors.powershell_batch import BatchQueryResult, PowerShellBatchContext
+        from src.storage import list_history_snapshots
+
+        data_dir = tmp_path / "scan_duration"
+        fake_batch = PowerShellBatchContext(
+            results={
+                "os_windows_update_events": BatchQueryResult(ok=True, data=[], duration_ms=1800),
+                "hardware_drivers": BatchQueryResult(ok=True, data=[], duration_ms=2400),
+            },
+            batch_duration_ms=4250,
+        )
+
+        def _fake_collector(batch_context: PowerShellBatchContext | None = None) -> CheckResult:
+            assert batch_context is fake_batch
+            return CheckResult(
+                module="os_servicing",
+                status=ModuleStatus.OK,
+                duration_ms=650,
+                metrics=[
+                    Metric("servicing.os.version", "Windows 11 Home 24H2", "version", MetricStatus.HEALTHY, "winreg")
+                ],
+            )
+
+        with (
+            patch("src.main._default_collectors", return_value=[("os_servicing", _fake_collector)]),
+            patch("src.main._execute_powershell_batch", return_value=fake_batch),
+        ):
+            rc = main(["--run", "--force", "--data-dir", str(data_dir)])
+
+        assert rc == 0
+        hist_files = list_history_snapshots(data_dir=data_dir)
+        assert len(hist_files) == 1
+        snap = json.loads(hist_files[0].read_text(encoding="utf-8"))
+
+        # Total scan duration includes batch_duration_ms (4250) + collector (650) >= 4900 ms
+        assert snap.get("scan_duration_ms", 0) >= 4900
+        assert snap.get("batch_duration_ms") == 4250
+        assert snap.get("batch_timings") == {
+            "os_windows_update_events": 1800,
+            "hardware_drivers": 2400,
+        }
+
+        html_text = next((data_dir / "reports").glob("*.html")).read_text(encoding="utf-8")
+        md_text = next((data_dir / "reports").glob("*.md")).read_text(encoding="utf-8")
+        assert "Scan: <code>650 ms</code>" not in html_text
+        assert "4.90 s" in html_text or "4.9" in html_text
+        assert "Scan:" in md_text
+        assert "4.90 s" in md_text or "4.9" in md_text
+
+        # Direct renderer check with explicit scan_duration_ms=5432
+        direct_snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "scan_duration_ms": 5432,
+            "batch_duration_ms": 4500,
+            "batch_timings": {"hardware_drivers": 2400},
+            "collectors": [
+                {
+                    "module": "storage_hygiene",
+                    "status": "ok",
+                    "duration_ms": 932,
+                    "metrics": [],
+                    "alerts": [],
+                    "errors": [],
+                }
+            ],
+        }
+        direct_html = render_html_report(direct_snap, analysis=analyze_snapshot(direct_snap))
+        direct_md = render_markdown_report(direct_snap, analysis=analyze_snapshot(direct_snap))
+        assert "Scan: <code>5.43 s</code>" in direct_html
+        assert "`5.43 s`" in direct_md
 
     def test_notify_passes_configured_report_path_for_html_and_md_formats(
         self, tmp_path: Path

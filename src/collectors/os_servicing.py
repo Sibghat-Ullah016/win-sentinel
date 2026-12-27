@@ -35,6 +35,14 @@ BENIGN_TRANSIENT_WU_CODES: dict[str, str] = {
     "0x80240016": "concurrent installation in progress (WU_E_INSTALL_NOT_ALLOWED)",
     "0x80073D02": "Microsoft Store app currently in use (ERROR_PACKAGES_IN_USE)",
 }
+BENIGN_OFFLINE_WU_CHECK_CODES: dict[str, str] = {
+    "0x8024402C": "offline/DNS lookup failed during update check retry (WU_E_PT_WINHTTP_NAME_NOT_RESOLVED)",
+    "0x80240438": "offline/network connectivity timeout during update check retry",
+    "0x8024402F": "transient WinHTTP transfer interruption during update check retry (WU_E_PT_ECP_SUCCEEDED_WITH_ERRORS)",
+    "0x80072EE7": "offline/DNS host not resolved during update check retry (ERROR_INTERNET_NAME_NOT_RESOLVED)",
+    "0x80072EFD": "offline/cannot connect to update server during update check retry (ERROR_INTERNET_CANNOT_CONNECT)",
+    "0x80072EFE": "network connection aborted during update check retry (ERROR_INTERNET_CONNECTION_ABORTED)",
+}
 _DEFENDER_DEF_MARKERS = (
     "security intelligence update",
     "definition update for microsoft defender",
@@ -126,13 +134,41 @@ def _normalize_error_code(raw: Any) -> str:
     return ""
 
 
+def _is_benign_transient_wu_failure(ev_id: int, error_code: str) -> bool:
+    if not error_code:
+        return False
+    if error_code in BENIGN_TRANSIENT_WU_CODES:
+        return True
+    return ev_id == 25 and error_code in BENIGN_OFFLINE_WU_CHECK_CODES
+
+
+def _describe_transient_wu_code(error_code: str) -> str:
+    if error_code in BENIGN_TRANSIENT_WU_CODES:
+        return BENIGN_TRANSIENT_WU_CODES[error_code]
+    return BENIGN_OFFLINE_WU_CHECK_CODES.get(error_code, "benign transient retry")
+
+
+def _describe_wu_failure_kind(
+    actionable_failures: list[tuple[datetime, str, str, str, str, int]],
+) -> tuple[str, str]:
+    """Return `(human_label, ids_csv)` distinguishing Event ID 20 installs from Event ID 25 checks."""
+    install_cnt = sum(1 for rec in actionable_failures if rec[5] == 20)
+    check_cnt = sum(1 for rec in actionable_failures if rec[5] == 25)
+    ids_csv = ",".join(str(ev_id) for ev_id in sorted({rec[5] for rec in actionable_failures}))
+    if install_cnt > 0 and check_cnt == 0:
+        return "Windows Update installation failure(s)", ids_csv
+    if check_cnt > 0 and install_cnt == 0:
+        return "Windows Update check failure(s)", ids_csv
+    return f"Windows Update failure(s) ({install_cnt} install, {check_cnt} check)", ids_csv
+
+
 def _compute_wu_failure_signature(
-    failures: list[tuple[datetime, str, str, str, str]],
+    failures: list[tuple[datetime, str, str, str, str, int]],
 ) -> str:
     """Return a deterministic short SHA-256 signature for active actionable Windows Update failures."""
     canonical = sorted(
         (update_key or title.lower(), error_code, raw_ts)
-        for _dt, raw_ts, title, update_key, error_code in failures
+        for _dt, raw_ts, title, update_key, error_code, _ev_id in failures
     )
     payload = f"{len(failures)}|" + "|".join(f"{k}:{code}:{ts}" for k, code, ts in canonical)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
@@ -404,7 +440,7 @@ def collect_os_servicing(
         )
     else:
         all_wu = wu_events or []
-        fail_records: list[tuple[datetime, str, str, str, str]] = []
+        fail_records: list[tuple[datetime, str, str, str, str, int]] = []
         succ_records: list[tuple[datetime, str, str, str]] = []
         seen_event_keys: set[tuple[int, int, str, str]] = set()
 
@@ -436,13 +472,21 @@ def collect_os_servicing(
             if ev_id == 19:
                 succ_records.append((dt, raw, raw_title, update_key))
             else:
-                fail_records.append((dt, raw, raw_title, update_key, norm_err))
+                fail_records.append((dt, raw, raw_title, update_key, norm_err, int(ev_id)))
 
-        total_fail_count = len(fail_records)
+        transient_failures: list[tuple[datetime, str, str, str, str, int]] = []
+        non_transient_failures: list[tuple[datetime, str, str, str, str, int]] = []
+        for rec in fail_records:
+            if _is_benign_transient_wu_failure(rec[5], rec[4]):
+                transient_failures.append(rec)
+            else:
+                non_transient_failures.append(rec)
+
+        total_fail_count = len(non_transient_failures)
         latest_succ = max(succ_records, key=lambda rec: rec[0]) if succ_records else None
 
-        def _failure_is_superseded(fail_rec: tuple[datetime, str, str, str, str]) -> bool:
-            f_dt, _f_raw, f_title, f_key, _f_err = fail_rec
+        def _failure_is_superseded(fail_rec: tuple[datetime, str, str, str, str, int]) -> bool:
+            f_dt, _f_raw, f_title, f_key, _f_err, _f_id = fail_rec
             f_is_def = _is_defender_definition_update(f_title)
             for s_dt, _s_raw, s_title, s_key in succ_records:
                 if s_dt <= f_dt:
@@ -460,25 +504,18 @@ def collect_os_servicing(
                     return True
             return False
 
-        superseded_failures: list[tuple[datetime, str, str, str, str]] = []
-        unsuperseded_failures: list[tuple[datetime, str, str, str, str]] = []
-        for rec in fail_records:
+        superseded_failures: list[tuple[datetime, str, str, str, str, int]] = []
+        actionable_failures: list[tuple[datetime, str, str, str, str, int]] = []
+        for rec in non_transient_failures:
             if _failure_is_superseded(rec):
                 superseded_failures.append(rec)
             else:
-                unsuperseded_failures.append(rec)
-
-        transient_failures = [
-            rec for rec in unsuperseded_failures if rec[4] in BENIGN_TRANSIENT_WU_CODES
-        ]
-        actionable_failures = [
-            rec for rec in unsuperseded_failures if rec[4] not in BENIGN_TRANSIENT_WU_CODES
-        ]
+                actionable_failures.append(rec)
 
         if transient_failures:
             transient_codes = sorted({rec[4] for rec in transient_failures})
             code_details = "; ".join(
-                f"{code}: {BENIGN_TRANSIENT_WU_CODES[code]}" for code in transient_codes
+                f"{code}: {_describe_transient_wu_code(code)}" for code in transient_codes
             )
             metrics.append(
                 Metric(
@@ -562,6 +599,7 @@ def collect_os_servicing(
             )
         else:
             wu_signature = _compute_wu_failure_signature(actionable_failures)
+            failure_kind_label, failure_ids_csv = _describe_wu_failure_kind(actionable_failures)
             has_newer_success = (
                 latest_actionable_fail is not None
                 and latest_succ is not None
@@ -570,7 +608,7 @@ def collect_os_servicing(
             if has_newer_success and latest_actionable_fail is not None and latest_succ is not None:
                 wu_ev_status = MetricStatus.WARNING
                 wu_reason = (
-                    f"{actionable_count} Windows Update failure event(s) in last {WU_LOOKBACK_DAYS} days — "
+                    f"{actionable_count} {failure_kind_label} in last {WU_LOOKBACK_DAYS} days — "
                     f"newer update(s) succeeded after last failure "
                     f"(last_failure={latest_actionable_fail[1]}, last_success={latest_succ[1]}); "
                     f"verify Update History in case a specific KB is retrying{excluded_suffix}"
@@ -591,11 +629,11 @@ def collect_os_servicing(
                         category=AlertCategory.STABILITY,
                         severity=AlertSeverity.WARNING,
                         summary=(
-                            f"{actionable_count} Windows Update installation failure(s) in last {WU_LOOKBACK_DAYS} days "
+                            f"{actionable_count} {failure_kind_label} in last {WU_LOOKBACK_DAYS} days "
                             "(newer update(s) succeeded after last failure)"
                         ),
                         evidence=(
-                            f"eventlog:WindowsUpdateClient IDs=20,25 count={actionable_count} "
+                            f"eventlog:WindowsUpdateClient IDs={failure_ids_csv} count={actionable_count} "
                             f"last_failure={latest_actionable_fail[1]} last_success={latest_succ[1]} "
                             f"signature={wu_signature} "
                             "(verify Update History in case a specific KB is retrying)"
@@ -624,7 +662,7 @@ def collect_os_servicing(
                         "events",
                         wu_ev_status,
                         "eventlog:WindowsUpdateClient",
-                        f"{actionable_count} Windows Update failure event(s) in last {WU_LOOKBACK_DAYS} days{fail_suffix}{excluded_suffix}",
+                        f"{actionable_count} {failure_kind_label} in last {WU_LOOKBACK_DAYS} days{fail_suffix}{excluded_suffix}",
                     )
                 )
                 alerts.append(
@@ -632,9 +670,9 @@ def collect_os_servicing(
                         alert_id="servicing.windows_update_failures_7d",
                         category=AlertCategory.STABILITY,
                         severity=AlertSeverity.CRITICAL if actionable_count >= 5 else AlertSeverity.WARNING,
-                        summary=f"{actionable_count} Windows Update installation failure(s) in last {WU_LOOKBACK_DAYS} days",
+                        summary=f"{actionable_count} {failure_kind_label} in last {WU_LOOKBACK_DAYS} days",
                         evidence=(
-                            f"eventlog:WindowsUpdateClient IDs=20,25 count={actionable_count}"
+                            f"eventlog:WindowsUpdateClient IDs={failure_ids_csv} count={actionable_count}"
                             + (
                                 f" last_failure={latest_actionable_fail[1]}"
                                 if latest_actionable_fail is not None

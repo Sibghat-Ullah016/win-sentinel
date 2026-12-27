@@ -137,8 +137,10 @@ def run_collectors(
     batch_context: PowerShellBatchContext | None = None,
     use_batch: bool = True,
     timings_out: dict[str, int] | None = None,
+    scan_meta_out: dict[str, int] | None = None,
 ) -> list[CheckResult]:
     """Execute each read-only collector with isolated error handling and shared PS batching."""
+    scan_started = time.perf_counter()
     selected = _default_collectors() if collectors is None else list(collectors)
     active_batch = batch_context
     if active_batch is None and use_batch:
@@ -171,6 +173,17 @@ def run_collectors(
                     errors=[f"Unhandled collector error: {type(exc).__name__}: {exc}"],
                 )
             )
+    if scan_meta_out is not None:
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        batch_ms = (
+            int(active_batch.batch_duration_ms)
+            if active_batch is not None and int(active_batch.batch_duration_ms or 0) > 0
+            else 0
+        )
+        collector_sum_ms = sum(int(r.duration_ms or 0) for r in results)
+        scan_meta_out["scan_duration_ms"] = max(wall_ms, batch_ms + collector_sum_ms)
+        if batch_ms > 0:
+            scan_meta_out["batch_duration_ms"] = batch_ms
     return results
 
 
@@ -330,14 +343,25 @@ def _build_snapshot(
     results: list[CheckResult],
     *,
     batch_timings: dict[str, int] | None = None,
+    scan_duration_ms: int | None = None,
+    batch_duration_ms: int | None = None,
 ) -> dict[str, Any]:
+    collector_sum_ms = sum(int(res.duration_ms or 0) for res in results)
+    effective_batch_ms = int(batch_duration_ms) if batch_duration_ms is not None and batch_duration_ms > 0 else 0
+    if scan_duration_ms is not None and scan_duration_ms >= 0:
+        effective_scan_ms = max(int(scan_duration_ms), effective_batch_ms + collector_sum_ms)
+    else:
+        effective_scan_ms = effective_batch_ms + collector_sum_ms
     snapshot: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "collected_at": utc_now_iso(),
         "mode": mode,
         "is_admin": _is_running_as_admin(),
+        "scan_duration_ms": effective_scan_ms,
         "collectors": [res.to_dict() for res in results],
     }
+    if effective_batch_ms > 0:
+        snapshot["batch_duration_ms"] = effective_batch_ms
     if batch_timings:
         snapshot["batch_timings"] = dict(batch_timings)
     return snapshot
@@ -713,8 +737,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.portable_audit:
         batch_timings: dict[str, int] = {}
-        results = run_collectors(timings_out=batch_timings)
-        snapshot = _build_snapshot("portable_audit", results, batch_timings=batch_timings)
+        scan_meta: dict[str, int] = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "portable_audit",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
         analysis = analyze_snapshot(snapshot)
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
@@ -730,8 +763,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.init:
         batch_timings = {}
-        results = run_collectors(timings_out=batch_timings)
-        snapshot = _build_snapshot("init", results, batch_timings=batch_timings)
+        scan_meta = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "init",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
         analysis = analyze_snapshot(snapshot)
         has_critical = (
             analysis.health.status == "critical"
@@ -786,8 +828,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         batch_timings = {}
-        results = run_collectors(timings_out=batch_timings)
-        snapshot = _build_snapshot("run", results, batch_timings=batch_timings)
+        scan_meta = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "run",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
         notes = list(cfg_warnings)
 
         baseline, baseline_recovery = load_baseline(data_dir=data_dir)
@@ -830,6 +881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 notes=notes,
                 analysis=analysis,
                 theme=user_cfg.theme,
+                history_snapshots=[*prior_history, snapshot][-30:],
             )
             html_path = atomic_write_text(html_target, html_report)
         _prune_old_reports(reports_dir, max_keep=user_cfg.retention_count)
@@ -852,7 +904,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_name = target_report_path.name if target_report_path is not None else ""
             send_windows_toast(analysis, report_name, report_path=target_report_path)
 
-        if args.open_report and user_cfg.auto_open and html_path is not None:
+        if args.open_report and html_path is not None:
             webbrowser.open(html_path.resolve().as_uri())
         return 0
 
@@ -881,8 +933,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             notes.append(f"State recovery performed: `{state_recovery}`.")
 
         batch_timings = {}
-        results = run_collectors(timings_out=batch_timings)
-        snapshot = _build_snapshot("verify_fix", results, batch_timings=batch_timings)
+        scan_meta = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "verify_fix",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
 
         analysis = analyze_snapshot(
             snapshot,
@@ -918,6 +979,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 notes=notes,
                 analysis=analysis,
                 theme=user_cfg.theme,
+                fix_verification=fix_verification,
+                history_snapshots=[*prior_history, snapshot][-30:],
             )
             html_path = atomic_write_text(html_target, html_report)
         _prune_old_reports(reports_dir, max_keep=user_cfg.retention_count)
@@ -950,7 +1013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif md_path is not None:
                 print(f"Markdown Report: {md_path}")
 
-        if args.open_report and user_cfg.auto_open and html_path is not None:
+        if args.open_report and html_path is not None:
             webbrowser.open(html_path.resolve().as_uri())
         return 0
 
@@ -962,8 +1025,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             source_note = "Exported from latest snapshot in data/history/."
         else:
             batch_timings = {}
-            results = run_collectors(timings_out=batch_timings)
-            snapshot = _build_snapshot("bundle", results, batch_timings=batch_timings)
+            scan_meta = {}
+            scan_started = time.perf_counter()
+            results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+            wall_ms = int((time.perf_counter() - scan_started) * 1000)
+            snapshot = _build_snapshot(
+                "bundle",
+                results,
+                batch_timings=batch_timings,
+                scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+                batch_duration_ms=scan_meta.get("batch_duration_ms"),
+            )
             history_for_trends = []
             source_note = "Collected fresh read-only snapshot for bundle export."
 

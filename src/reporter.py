@@ -4,6 +4,7 @@ import base64
 import hashlib
 import html
 import json
+import math
 import os
 import platform
 import re
@@ -92,15 +93,10 @@ _EXPECTED_LIMIT_ERROR_MARKERS: tuple[str, ...] = (
 )
 _SEVERITY_ORDER: dict[str, int] = {"critical": 0, "warning": 1, "info": 2}
 _HTML_COPY_JS: str = (
-    '(function(){document.addEventListener("click",function(e){'
-    'var b=e.target&&e.target.closest?e.target.closest(".copy-btn"):null;'
-    "if(!b)return;"
-    'var w=b.closest(".code-block");'
-    'var c=w?w.querySelector("code"):null;'
-    "if(!c)return;"
-    'var t=c.textContent||"";'
+    "(function(){"
+    "function cp(t,b,defL){"
     "function ok(){"
-    'var l=b.getAttribute("data-label")||"Copy";'
+    'var l=b.getAttribute("data-label")||defL;'
     'b.textContent="Copied!";b.classList.add("copied");'
     'setTimeout(function(){b.textContent=l;b.classList.remove("copied");},1800);'
     "}"
@@ -115,7 +111,32 @@ _HTML_COPY_JS: str = (
     "if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){"
     "navigator.clipboard.writeText(t).then(ok,fb);"
     "}else{fb();}"
-    "});})();"
+    "}"
+    'document.addEventListener("click",function(e){'
+    "var tg=e.target;"
+    "if(!tg||!tg.closest)return;"
+    'var d=tg.closest("#dev-mode-toggle");'
+    "if(d){"
+    'var on=document.body.classList.toggle("dev-mode");'
+    'd.setAttribute("aria-pressed",on?"true":"false");'
+    'd.classList.toggle("active",on);'
+    "return;"
+    "}"
+    'var s=tg.closest("#copy-summary-btn");'
+    "if(s){"
+    'var el=document.getElementById("redacted-summary-data");'
+    "if(!el)return;"
+    'cp(el.textContent||"",s,"Copy Redacted Summary");'
+    "return;"
+    "}"
+    'var b=tg.closest(".copy-btn");'
+    "if(!b)return;"
+    'var w=b.closest(".code-block");'
+    'var c=w?w.querySelector("code"):null;'
+    "if(!c)return;"
+    'cp(c.textContent||"",b,"Copy");'
+    "});"
+    "})();"
 )
 _HTML_COPY_JS_SHA256: str = base64.b64encode(
     hashlib.sha256(_HTML_COPY_JS.encode("utf-8")).digest()
@@ -911,10 +932,12 @@ def render_markdown_report(
         )
 
     collected_display = format_display_timestamp(safe_snapshot.get("collected_at"))
+    total_duration_ms = _snapshot_total_duration_ms(safe_snapshot)
     lines = [
         f"# win-sentinel Audit Report (`{safe_snapshot['mode']}`)",
         "",
         f"- **Collected:** {collected_display}",
+        f"- **Scan:** `{_format_duration_ms(total_duration_ms)}`",
         f"- **Schema Version:** `{safe_snapshot['schema_version']}`",
         f"- **Collection Coverage:** {coverage_line}",
     ]
@@ -1199,8 +1222,75 @@ h4 { font-size: 0.9rem; margin-top: 12px; color: var(--muted); }
 .hero-ok { border-left-color: var(--ok-accent); }
 .hero-warn { border-left-color: var(--warn-accent); }
 .hero-crit { border-left-color: var(--crit-accent); }
+.vf-banner { border-left: 5px solid var(--info-accent); }
+.vf-ok { border-left-color: var(--ok-accent); background: linear-gradient(90deg, var(--ok-bg), var(--surface) 45%); }
+.vf-warn { border-left-color: var(--warn-accent); background: linear-gradient(90deg, var(--warn-bg), var(--surface) 45%); }
+.vf-info { border-left-color: var(--info-accent); background: linear-gradient(90deg, var(--info-bg), var(--surface) 45%); }
+.vf-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 6px; }
+.vf-meta { font-size: 0.84rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 8px; }
+.vf-counts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.vf-list { margin: 6px 0 0 0; padding-left: 18px; font-size: 0.88rem; }
+.vf-list li { margin-bottom: 4px; overflow-wrap: anywhere; }
+.sparkline-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+.spark-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.spark-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.spark-title { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+.spark-val { font-size: 1rem; font-weight: 700; color: var(--text); }
+.spark-svg { width: 100%; height: 56px; display: block; color: var(--accent); }
+.spark-svg.spark-ok { color: var(--ok-accent); }
+.spark-svg.spark-warn { color: var(--warn-accent); }
+.spark-sub { font-size: 0.78rem; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .hero-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .hero-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.tool-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.tool-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+.tool-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tool-btn.copied {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-fg);
+}
+.metric-label { font-weight: 600; color: var(--text); }
+.metric-key { margin-top: 2px; font-size: 0.78rem; color: var(--muted); }
+body:not(.dev-mode) .dev-only,
+body:not(.dev-mode) .dev-only-inline,
+body:not(.dev-mode) col.col-source,
+body:not(.dev-mode) th.col-source,
+body:not(.dev-mode) td.col-source {
+  display: none;
+}
+body.dev-mode .dev-only { display: block; }
+body.dev-mode .dev-only-inline { display: inline; }
 .exec-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1583,7 +1673,7 @@ ul { margin: 8px 0; padding-left: 20px; }
   body { background: #ffffff; color: #000000; padding: 0; }
   .card, .kpi-tile, .exec-card { box-shadow: none; break-inside: avoid; }
   details.accordion { break-inside: avoid; }
-  .copy-btn { display: none; }
+  .copy-btn, .hero-actions { display: none; }
 }
 """
 )
@@ -1624,8 +1714,33 @@ def _pill_label(status: str) -> str:
 
 def _format_duration_ms(total_ms: int) -> str:
     if total_ms >= 1000:
-        return f"{total_ms / 1000.0:.1f} s"
+        return f"{total_ms / 1000.0:.2f} s"
     return f"{total_ms} ms"
+
+
+def _snapshot_total_duration_ms(snapshot: dict[str, Any]) -> int:
+    """Return accurate total wall-clock scan duration in ms, including shared PowerShell batch time."""
+    raw_scan = snapshot.get("scan_duration_ms")
+    if isinstance(raw_scan, (int, float)) and not isinstance(raw_scan, bool) and raw_scan >= 0:
+        return int(raw_scan)
+    collectors_list = snapshot.get("collectors", [])
+    collector_sum = sum(
+        int(c.get("duration_ms") or 0)
+        for c in collectors_list
+        if isinstance(c, dict)
+    )
+    raw_batch = snapshot.get("batch_duration_ms")
+    if isinstance(raw_batch, (int, float)) and not isinstance(raw_batch, bool) and raw_batch > 0:
+        return collector_sum + int(raw_batch)
+    batch_timings = snapshot.get("batch_timings")
+    if isinstance(batch_timings, dict) and batch_timings:
+        timings_sum = sum(
+            int(v)
+            for v in batch_timings.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        )
+        return collector_sum + timings_sum
+    return collector_sum
 
 
 def _index_snapshot_metrics(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -2096,6 +2211,498 @@ def _build_executive_summary_cards(
     ]
 
 
+_VF_STATUS_STYLES: dict[str, tuple[str, str, str]] = {
+    "verified_fixed": ("vf-ok", "badge-ok", "Verified Fixed"),
+    "no_issues": ("vf-ok", "badge-ok", "All Clear"),
+    "no_previous_snapshot": ("vf-info", "badge-info", "No Previous Snapshot"),
+    "partially_fixed": ("vf-warn", "badge-warn", "Partially Fixed"),
+    "inconclusive": ("vf-warn", "badge-warn", "Inconclusive"),
+    "unchanged_issues": ("vf-warn", "badge-warn", "Issues Persist"),
+    "regressed": ("vf-warn", "badge-crit", "New or Regressed Issues"),
+}
+
+_SPARKLINE_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("storage.volume.c.free_gb", "C: Drive Free Space", "GB", True),
+    ("hardware.battery.health_percent", "Battery Health %", "%", True),
+    ("startup.user_installed.count", "User-Installed Startup Apps", "apps", False),
+)
+
+
+def _render_fix_verification_html(fix_verification: dict[str, Any]) -> str:
+    """Render a prominent Fix Verification confirmation card below the Hero."""
+    status = str(fix_verification.get("status") or "unknown").strip().lower()
+    variant_cls, badge_cls, status_label = _VF_STATUS_STYLES.get(
+        status,
+        ("vf-warn", "badge-warn", status.replace("_", " ").title() or "Unknown"),
+    )
+    headline = str(fix_verification.get("headline") or "").strip()
+    message = str(fix_verification.get("message") or "").strip()
+    prev_ts = fix_verification.get("previous_timestamp")
+    curr_ts = fix_verification.get("current_timestamp")
+    prev_verdict = fix_verification.get("previous_verdict")
+    curr_verdict = fix_verification.get("current_verdict")
+    counts = fix_verification.get("counts") or {}
+
+    parts: list[str] = [
+        f'<section class="card vf-banner {variant_cls}" aria-label="Fix Verification">',
+        '<div class="vf-head">',
+        f'<h2>Fix Verification</h2><span class="badge {badge_cls}">{_esc(status_label)}</span>',
+        "</div>",
+    ]
+    if headline:
+        parts.append(f'<p style="margin:0 0 6px 0;font-weight:600;">{_esc(headline)}</p>')
+    if message:
+        parts.append(f'<p class="muted" style="margin:0 0 8px 0;">{_esc(message)}</p>')
+
+    meta_bits: list[str] = []
+    if prev_ts:
+        meta_bits.append(
+            f"<span>Compared: <strong>{_esc(format_local_short_timestamp(str(prev_ts)))}</strong> "
+            f"&rarr; <strong>{_esc(format_local_short_timestamp(str(curr_ts or '')))}</strong></span>"
+        )
+    if prev_verdict and curr_verdict:
+        if prev_verdict != curr_verdict:
+            meta_bits.append(
+                f"<span>Verdict: <code>{_esc(prev_verdict)}</code> &rarr; <code>{_esc(curr_verdict)}</code></span>"
+            )
+        else:
+            meta_bits.append(f"<span>Verdict: <code>{_esc(curr_verdict)}</code> (unchanged)</span>")
+    elif curr_verdict:
+        meta_bits.append(f"<span>Current Verdict: <code>{_esc(curr_verdict)}</code></span>")
+    if meta_bits:
+        parts.append(f'<div class="vf-meta">{"".join(meta_bits)}</div>')
+
+    if status != "no_previous_snapshot":
+        c_res = int(counts.get("resolved") or 0)
+        c_imp = int(counts.get("improved") or 0)
+        c_per = int(counts.get("persistent") or 0)
+        c_reg = int(counts.get("new_or_regressed") or 0)
+        c_inc = int(counts.get("inconclusive") or 0)
+        parts.append(
+            '<div class="vf-counts">'
+            f'<span class="badge {"badge-ok" if c_res > 0 else "badge-muted"}">Resolved: {c_res}</span>'
+            f'<span class="badge {"badge-ok" if c_imp > 0 else "badge-muted"}">Improved: {c_imp}</span>'
+            f'<span class="badge {"badge-warn" if c_per > 0 else "badge-muted"}">Persistent: {c_per}</span>'
+            f'<span class="badge {"badge-crit" if c_reg > 0 else "badge-muted"}">New/Regressed: {c_reg}</span>'
+            f'<span class="badge {"badge-warn" if c_inc > 0 else "badge-muted"}">Inconclusive: {c_inc}</span>'
+            "</div>"
+        )
+
+    buckets = (
+        ("Resolved", fix_verification.get("resolved") or ()),
+        ("Improved", fix_verification.get("improved") or ()),
+        ("New / Regressed", fix_verification.get("new_or_regressed") or ()),
+        ("Persistent", fix_verification.get("persistent") or ()),
+        ("Inconclusive (Not Marked Resolved)", fix_verification.get("inconclusive") or ()),
+    )
+    for title, items in buckets:
+        if not items:
+            continue
+        parts.append(f"<h3>{_esc(title)} ({len(items)})</h3>")
+        parts.append('<ul class="vf-list">')
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metric_key = str(item.get("metric_key") or "")
+            label = str(item.get("label") or metric_key)
+            prev_sev = str(item.get("previous_severity") or "none")
+            curr_sev = str(item.get("current_severity") or "unknown")
+            prev_val = item.get("previous_value")
+            curr_val = item.get("current_value")
+            val_html = ""
+            if prev_val is not None or curr_val is not None:
+                left = "—" if prev_val is None else str(prev_val)
+                right = "—" if curr_val is None else str(curr_val)
+                val_html = f" ({_esc(left)} &rarr; {_esc(right)})"
+            detail = str(item.get("detail") or "").strip()
+            detail_html = f" &mdash; {_esc(detail)}" if detail else ""
+            key_html = f' <code class="dev-only-inline">{_esc(metric_key)}</code>' if metric_key else ""
+            parts.append(
+                f"<li><strong>{_esc(label)}</strong>{key_html}: "
+                f"<code>{_esc(prev_sev)}</code> &rarr; <code>{_esc(curr_sev)}</code>"
+                f"{val_html}{detail_html}</li>"
+            )
+        parts.append("</ul>")
+
+    parts.append("</section>")
+    return "\n".join(parts)
+
+
+def _format_spark_num(val: float, unit: str) -> str:
+    if unit == "apps":
+        return str(int(round(val)))
+    if unit == "%":
+        return f"{val:.1f}%"
+    return f"{val:.1f} {unit}"
+
+
+def _format_spark_delta(delta: float, unit: str) -> str:
+    if abs(delta) < 0.05:
+        return "0" if unit == "apps" else (f"0.0{unit}" if unit == "%" else f"0.0 {unit}")
+    sign = "+" if delta > 0 else ""
+    if unit == "apps":
+        return f"{sign}{int(round(delta))}"
+    if unit == "%":
+        return f"{sign}{delta:.1f}%"
+    return f"{sign}{delta:.1f} {unit}"
+
+
+def _extract_numeric_series(
+    snapshots: Sequence[dict[str, Any]],
+    metric_name: str,
+) -> list[float]:
+    values: list[float] = []
+    for snap in snapshots:
+        if not isinstance(snap, dict):
+            continue
+        metrics = _index_snapshot_metrics(snap)
+        metric = metrics.get(metric_name)
+        if not isinstance(metric, dict):
+            continue
+        raw_val = metric.get("value")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            continue
+        num = float(raw_val)
+        if not math.isfinite(num):
+            continue
+        values.append(num)
+    return values
+
+
+def _render_single_sparkline_card(
+    metric_name: str,
+    label: str,
+    unit: str,
+    higher_is_better: bool,
+    values: Sequence[float],
+) -> str:
+    n = len(values)
+    if n < 2:
+        return ""
+    width = 220.0
+    height = 56.0
+    pad_x = 6.0
+    pad_y = 8.0
+    min_v = min(values)
+    max_v = max(values)
+    span = max_v - min_v
+
+    coords: list[tuple[float, float]] = []
+    for idx, val in enumerate(values):
+        x = pad_x + (idx / (n - 1)) * (width - 2.0 * pad_x)
+        if span <= 0.0 or not math.isfinite(span):
+            y = height / 2.0
+        else:
+            norm = (val - min_v) / span
+            y = pad_y + (1.0 - norm) * (height - 2.0 * pad_y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return ""
+        coords.append((x, y))
+
+    polyline_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    first_x, _ = coords[0]
+    last_x, last_y = coords[-1]
+    base_y = height - 2.0
+    area_pts = f"{first_x:.1f},{base_y:.1f} {polyline_pts} {last_x:.1f},{base_y:.1f}"
+
+    first_val = values[0]
+    latest_val = values[-1]
+    delta = latest_val - first_val
+    delta_str = _format_spark_delta(delta, unit)
+    latest_str = _format_spark_num(latest_val, unit)
+    first_str = _format_spark_num(first_val, unit)
+    range_min = _format_spark_num(min_v, unit)
+    range_max = _format_spark_num(max_v, unit)
+
+    tone_cls = ""
+    if abs(delta) >= 0.05:
+        improved = delta > 0 if higher_is_better else delta < 0
+        tone_cls = " spark-ok" if improved else " spark-warn"
+
+    aria_text = (
+        f"{label} trend across {n} scans: {first_str} to {latest_str} "
+        f"(change {delta_str}, range {range_min} to {range_max})"
+    )
+    svg_html = (
+        f'<svg class="spark-svg{tone_cls}" viewBox="0 0 {int(width)} {int(height)}" '
+        f'width="100%" height="{int(height)}" preserveAspectRatio="none" '
+        f'role="img" aria-label="{_esc(aria_text)}">'
+        f'<polygon points="{area_pts}" fill="currentColor" fill-opacity="0.10" />'
+        f'<polyline points="{polyline_pts}" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />'
+        f'<circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="3" fill="currentColor" />'
+        "</svg>"
+    )
+    return (
+        f'<div class="spark-card" data-metric="{_esc(metric_name)}">'
+        '<div class="spark-head">'
+        f'<span class="spark-title">{_esc(label)}</span>'
+        f'<span class="spark-val">{_esc(latest_str)}</span>'
+        "</div>"
+        f"{svg_html}"
+        '<div class="spark-sub">'
+        f"<span>{n} scans &middot; &Delta; {_esc(delta_str)}</span>"
+        f"<span>Range: {_esc(range_min)} &ndash; {_esc(range_max)}</span>"
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_history_sparklines_html(
+    history_snapshots: Sequence[dict[str, Any]] | None,
+) -> str:
+    """Render a compact Trends card with offline inline SVG sparklines when 2+ snapshots exist."""
+    if not history_snapshots:
+        return ""
+    valid_snaps = [s for s in history_snapshots if isinstance(s, dict)][-30:]
+    if len(valid_snaps) < 2:
+        return ""
+
+    cards: list[str] = []
+    for metric_name, label, unit, higher_is_better in _SPARKLINE_SPECS:
+        series = _extract_numeric_series(valid_snaps, metric_name)
+        if len(series) < 2:
+            continue
+        card_html = _render_single_sparkline_card(
+            metric_name,
+            label,
+            unit,
+            higher_is_better,
+            series,
+        )
+        if card_html:
+            cards.append(card_html)
+
+    if not cards:
+        return ""
+    return (
+        '<section class="card" aria-label="History Trends">'
+        "<h2>Trends</h2>"
+        f'<div class="sparkline-grid">{"".join(cards)}</div>'
+        "</section>"
+    )
+
+
+_HUMAN_METRIC_LABELS: dict[str, str] = {
+    "storage.efi_partition.free_mb": "EFI Boot Partition Free",
+    "storage.partition_style": "System Disk Partition Style",
+    "storage.windows_old.present": "Windows.old Folder Present",
+    "storage.windows_old.size_gb": "Windows.old Folder Size",
+    "storage.culprits.summary": "Largest Disposable Folders",
+    "startup.user_installed.count": "Startup Apps",
+    "startup.user_installed.items": "Startup App List",
+    "startup.hkcu_run.count": "User Registry Startup Entries",
+    "startup.hklm_run.count": "System Registry Startup Entries",
+    "startup.logon_tasks.count": "Logon Scheduled Tasks",
+    "startup.uwp_tasks.count": "Microsoft Store Startup Apps",
+    "startup.edge.background_mode": "Edge Background Mode",
+    "startup.edge.startup_boost": "Edge Startup Boost",
+    "startup.onedrive.autostart": "OneDrive Auto-Start",
+    "memory.ram.total_gb": "Total Physical RAM",
+    "memory.ram.available_gb": "Available RAM",
+    "memory.ram.used_percent": "RAM Usage",
+    "memory.pagefile.used_percent": "Pagefile Usage",
+    "servicing.os.version": "Windows OS Version",
+    "servicing.pending_reboot.cbs": "Pending Reboot (CBS)",
+    "servicing.pending_reboot.windows_update": "Pending Reboot (Windows Update)",
+    "servicing.pending_reboot.file_rename": "Pending File Renames",
+    "servicing.pending_reboot.indicator_count": "Pending Reboot Indicators",
+    "servicing.windows_update_failures.7d": "Windows Update Failures (7d)",
+    "servicing.windows_update_transient.7d": "Windows Update Transient Retries (7d)",
+    "servicing.windows_update.resolved_at": "Windows Update Last Resolved",
+    "servicing.cbs_errors.7d": "CBS Servicing Errors (7d)",
+    "hardware.battery.health_percent": "Battery Health",
+    "hardware.battery.current_charge_percent": "Battery Current Charge",
+    "hardware.battery.cycle_count": "Battery Cycle Count",
+    "hardware.thermal.max_celsius": "Max Thermal Zone Temp",
+    "hardware.cpu.performance_percent": "CPU Performance Scaling",
+    "hardware.bios.version": "BIOS Version",
+    "hardware.driver.gpu.version": "GPU Driver Version",
+    "hardware.driver.wifi.version": "Wi-Fi Driver Version",
+    "hardware.driver.audio.version": "Audio Driver Version",
+    "hardware.tpm.ready": "TPM Security Processor",
+    "hardware.secure_boot.enabled": "UEFI Secure Boot",
+    "power.fast_startup.enabled": "Fast Startup",
+    "power.pcie_aspm.ac": "PCIe Power Management (AC)",
+    "power.scheme.active": "Active Power Plan",
+    "power.uptime.days": "System Uptime",
+    "power.last_boot.type": "Last Boot Type",
+    "stability.whea_errors.7d": "WHEA Hardware Errors (7d)",
+    "stability.unexpected_shutdowns.7d": "Unexpected Shutdowns (7d)",
+    "stability.gpu_driver_resets.7d": "GPU Driver Resets (7d)",
+    "stability.audio_failures.7d": "Audio Failures (7d)",
+    "stability.storage_warnings.7d": "Storage Warnings (7d)",
+    "security.defender.realtime_protection": "Defender Real-Time Protection",
+    "security.defender.tamper_protection": "Defender Tamper Protection",
+    "security.tasks.non_microsoft_count": "Non-Microsoft Scheduled Tasks",
+    "security.tasks.executable_missing": "Tasks With Missing Executables",
+}
+_VOL_FREE_GB_LABEL_RE = re.compile(r"^storage\.volume\.([a-z0-9_]+)\.free_gb$", re.IGNORECASE)
+_VOL_FREE_PCT_LABEL_RE = re.compile(r"^storage\.volume\.([a-z0-9_]+)\.free_percent$", re.IGNORECASE)
+_CULPRIT_SIZE_LABEL_RE = re.compile(r"^storage\.culprit\.([a-z0-9_]+)\.size_gb$", re.IGNORECASE)
+_DISK_FIELD_LABEL_RE = re.compile(r"^hardware\.disk\.([a-z0-9_]+)\.([a-z0-9_]+)$", re.IGNORECASE)
+
+
+def _human_metric_label(metric_key: str) -> str:
+    """Map a dotted technical metric key to a plain-English display label."""
+    if metric_key in _HUMAN_METRIC_LABELS:
+        return _HUMAN_METRIC_LABELS[metric_key]
+    m_gb = _VOL_FREE_GB_LABEL_RE.match(metric_key)
+    if m_gb:
+        return f"Drive {m_gb.group(1).upper()}: Free Space"
+    m_pct = _VOL_FREE_PCT_LABEL_RE.match(metric_key)
+    if m_pct:
+        return f"Drive {m_pct.group(1).upper()}: Free %"
+    m_culp = _CULPRIT_SIZE_LABEL_RE.match(metric_key)
+    if m_culp:
+        folder_lbl = m_culp.group(1).replace("_", " ").title()
+        return f"Folder Size: {folder_lbl}"
+    m_disk = _DISK_FIELD_LABEL_RE.match(metric_key)
+    if m_disk:
+        slug, field_name = m_disk.group(1), m_disk.group(2).lower()
+        disk_fields = {
+            "health_status": "Health",
+            "wear_percent": "Wear",
+            "temperature_c": "Temperature",
+            "uncorrected_errors": "Uncorrected Errors",
+            "read_errors_uncorrected": "Uncorrected Read Errors",
+            "write_errors_uncorrected": "Uncorrected Write Errors",
+        }
+        suffix = disk_fields.get(field_name, field_name.replace("_", " ").title())
+        return f"Disk {slug} {suffix}"
+    parts = [p.replace("_", " ").strip() for p in metric_key.split(".") if p.strip()]
+    if not parts:
+        return metric_key
+    suffix_7d = ""
+    if parts[-1].lower() == "7d":
+        parts = parts[:-1]
+        suffix_7d = " (7d)"
+    return " ".join(p.title() for p in parts) + suffix_7d
+
+
+def _build_redacted_plain_summary(
+    safe_snapshot: dict[str, Any],
+    analysis_dict: dict[str, Any] | None,
+    safe_fix_verification: dict[str, Any] | None,
+    *,
+    verdict_label: str,
+    total_duration_ms: int,
+    priv_label: str,
+    username: str | None = None,
+    computer_name: str | None = None,
+    strict_ipv4: bool = False,
+) -> str:
+    """Build a strictly redacted plain-text summary suitable for clipboard sharing."""
+    metrics = _index_snapshot_metrics(safe_snapshot)
+    os_metric = metrics.get("servicing.os.version")
+    os_label = str(os_metric.get("value") or "").strip() if isinstance(os_metric, dict) else ""
+    collected_str = format_display_timestamp(safe_snapshot.get("collected_at"))
+    mode_str = str(safe_snapshot.get("mode") or "audit")
+
+    lines: list[str] = [
+        "win-sentinel Redacted Summary",
+        f"Collected: {collected_str} | Scan: {_format_duration_ms(total_duration_ms)} | {priv_label} ({mode_str})",
+    ]
+    if os_label:
+        lines.append(f"OS: {os_label}")
+    lines.append(f"Verdict: {verdict_label}")
+
+    if analysis_dict is not None:
+        h_st = str(analysis_dict.get("health", {}).get("status") or "insufficient_data")
+        stab = analysis_dict.get("stability", {})
+        s_st = str(stab.get("status") or "insufficient_data")
+        s_pts = int(stab.get("penalty_points") or 0)
+        pts_chunk = f" (penalty: {s_pts})" if s_pts > 0 else ""
+        cov = analysis_dict.get("coverage", {})
+        lines.append(f"Health: {h_st} | Stability: {s_st}{pts_chunk}")
+        lines.append(
+            f"Coverage: {cov.get('collectors_completed', 0)}/{cov.get('collectors_total', 0)} collectors, "
+            f"{cov.get('metrics_available', 0)}/{cov.get('metrics_total', 0)} metrics"
+        )
+
+        active_alerts = analysis_dict.get("active_alerts", [])
+        if active_alerts:
+            lines.append(f"Active Alerts ({len(active_alerts)}):")
+            for alert in _sort_alerts_by_severity(active_alerts)[:10]:
+                sev = str(alert.get("severity") or "info").upper()
+                summ = _format_embedded_timestamps(str(alert.get("summary") or ""))
+                lines.append(f"  - [{sev}] {summ}")
+        else:
+            lines.append("Active Alerts: None")
+
+        drifts = analysis_dict.get("config_drift", [])
+        b_status = str(analysis_dict.get("baseline_status") or "no_baseline")
+        if drifts:
+            drift_labels = ", ".join(str(d.get("label") or d.get("metric") or "") for d in drifts[:6])
+            lines.append(f"Configuration Drift ({len(drifts)}): {drift_labels}")
+        else:
+            lines.append(f"Configuration Drift: None ({b_status})")
+    else:
+        lines.append("Health: n/a | Stability: n/a")
+        lines.append("Active Alerts: None")
+        lines.append("Configuration Drift: None (no_baseline)")
+
+    if safe_fix_verification is not None:
+        vf_status = str(safe_fix_verification.get("status") or "unknown").strip().lower()
+        vf_label = _VF_STATUS_STYLES.get(vf_status, ("", "", vf_status))[2]
+        vf_head = str(safe_fix_verification.get("headline") or "").strip()
+        counts = safe_fix_verification.get("counts") or {}
+        if vf_status == "no_previous_snapshot":
+            lines.append(f"Verify-Fix: {vf_label} — {vf_head}" if vf_head else f"Verify-Fix: {vf_label}")
+        else:
+            lines.append(
+                f"Verify-Fix: {vf_label} — {vf_head} "
+                f"(Resolved: {counts.get('resolved', 0)}, Improved: {counts.get('improved', 0)}, "
+                f"Persistent: {counts.get('persistent', 0)}, Regressed: {counts.get('new_or_regressed', 0)}, "
+                f"Inconclusive: {counts.get('inconclusive', 0)})"
+            )
+
+    raw_summary = "\n".join(lines)
+    return redact_text(
+        raw_summary,
+        username=username,
+        computer_name=computer_name,
+        redact_ipv4=strict_ipv4,
+    )
+
+
+def _render_batch_timings_html(safe_snapshot: dict[str, Any], total_duration_ms: int) -> str:
+    """Render a compact Developer Mode card showing Slice 2 PowerShell batch query timings."""
+    raw_timings = safe_snapshot.get("batch_timings")
+    if not isinstance(raw_timings, dict) or not raw_timings:
+        return ""
+    valid_rows: list[tuple[str, int]] = [
+        (str(k), int(v))
+        for k, v in raw_timings.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    ]
+    if not valid_rows:
+        return ""
+    valid_rows.sort(key=lambda item: (-item[1], item[0]))
+    batch_ms = safe_snapshot.get("batch_duration_ms")
+    batch_note = (
+        f" &middot; Shared Batch Wall Time: <code>{_esc(_format_duration_ms(int(batch_ms)))}</code>"
+        if isinstance(batch_ms, (int, float)) and not isinstance(batch_ms, bool) and batch_ms > 0
+        else ""
+    )
+    rows_html = "".join(
+        f"<tr><td><code>{_esc(k)}</code></td><td><code>{_esc(f'{ms} ms')}</code> "
+        f'<span class="muted">({_esc(_format_duration_ms(ms))})</span></td></tr>'
+        for k, ms in valid_rows
+    )
+    return (
+        '<section class="card dev-only" aria-label="Batch Query Timings">'
+        "<h3>Batch Query Timings (Developer Mode)</h3>"
+        f'<p class="muted" style="margin:0 0 10px 0;">Total Scan: <code>{_esc(_format_duration_ms(total_duration_ms))}</code>'
+        f"{batch_note} &middot; {len(valid_rows)} batched PowerShell queries</p>"
+        '<div class="table-wrap"><table>'
+        "<thead><tr><th>Query Key</th><th>Duration</th></tr></thead>"
+        f"<tbody>{rows_html}</tbody>"
+        "</table></div>"
+        "</section>"
+    )
+
+
 def render_html_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
@@ -2105,6 +2712,8 @@ def render_html_report(
     computer_name: str | None = None,
     strict_ipv4: bool = False,
     theme: str = "auto",
+    fix_verification: dict[str, Any] | None = None,
+    history_snapshots: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Render an offline-first, strictly redacted & HTML-escaped executive HTML report."""
     effective_theme = (
@@ -2139,6 +2748,16 @@ def render_html_report(
         )
         for n in notes
     ]
+    safe_fix_verification = (
+        redact_payload(
+            fix_verification,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=strict_ipv4,
+        )
+        if fix_verification is not None
+        else None
+    )
 
     mode = _esc(safe_snapshot.get("mode", "audit"))
     raw_collected = str(safe_snapshot.get("collected_at", ""))
@@ -2152,7 +2771,7 @@ def render_html_report(
     schema_version = _esc(safe_snapshot.get("schema_version", SCHEMA_VERSION))
 
     collectors_list = safe_snapshot.get("collectors", [])
-    total_duration_ms = sum(int(c.get("duration_ms") or 0) for c in collectors_list)
+    total_duration_ms = _snapshot_total_duration_ms(safe_snapshot)
     is_admin = bool(safe_snapshot.get("is_admin", False))
     priv_label = "Admin Mode" if is_admin else "Standard Mode"
     priv_cls = "badge-ok" if is_admin else "badge-info"
@@ -2165,7 +2784,18 @@ def render_html_report(
         else ("hero-crit" if verdict_cls == "badge-crit" else "hero-warn")
     )
 
-    has_copy_buttons = False
+    redacted_summary_text = _build_redacted_plain_summary(
+        safe_snapshot,
+        analysis_dict,
+        safe_fix_verification,
+        verdict_label=verdict_label,
+        total_duration_ms=total_duration_ms,
+        priv_label=priv_label,
+        username=username,
+        computer_name=computer_name,
+        strict_ipv4=strict_ipv4,
+    )
+
     body_parts: list[str] = [
         '<div class="container">',
         # 1. Hero Verdict Header
@@ -2180,6 +2810,11 @@ def render_html_report(
         f'<span>&middot; <span class="badge {priv_cls}">{_esc(priv_label)}</span></span>',
         f"<span>&middot; Mode: <code>{mode}</code> &middot; Schema v{schema_version}</span>",
         "</div>",
+        '<div class="hero-actions" role="toolbar" aria-label="Report actions">',
+        '<button type="button" id="dev-mode-toggle" class="tool-btn" aria-pressed="false">Developer Mode</button>',
+        '<button type="button" id="copy-summary-btn" class="tool-btn" data-label="Copy Redacted Summary" aria-label="Copy redacted plain-text summary">Copy Redacted Summary</button>',
+        "</div>",
+        f'<pre id="redacted-summary-data" hidden>{_esc(redacted_summary_text)}</pre>',
     ]
 
     denied_labels = _collect_permission_denied_labels(collectors_list)
@@ -2206,6 +2841,10 @@ def render_html_report(
             body_parts.append(f"<li>{_format_inline_code_html(note)}</li>")
         body_parts.append("</ul>")
     body_parts.append("</div>")
+
+    # 1a. Prominent Fix Verification Confirmation Banner (when --verify-fix ran)
+    if safe_fix_verification is not None:
+        body_parts.append(_render_fix_verification_html(safe_fix_verification))
 
     # 1b. Executive Summary Cards (Health, Stability, Coverage, Drift)
     exec_cards = _build_executive_summary_cards(safe_snapshot, analysis_dict)
@@ -2275,8 +2914,7 @@ def render_html_report(
     else:
         if active_alerts:
             body_parts.append("<h3>Active Alerts</h3>")
-            active_html, active_copy = _render_html_alerts(active_alerts)
-            has_copy_buttons = has_copy_buttons or active_copy
+            active_html, _active_copy = _render_html_alerts(active_alerts)
             body_parts.append(active_html)
         if show_standalone_bloat:
             body_parts.append("<h3>New Startup Bloat Detected</h3><ul>")
@@ -2301,8 +2939,7 @@ def render_html_report(
 
     # 2b. Urgent Suppressed Critical Alerts (Expanded by default right near the top!)
     if has_crit_suppressed:
-        suppressed_html, supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
-        has_copy_buttons = has_copy_buttons or supp_copy
+        suppressed_html, _supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
         badge_txt = (
             f"{crit_suppressed_count} critical · {len(suppressed)} total"
             if len(suppressed) > crit_suppressed_count
@@ -2331,6 +2968,11 @@ def render_html_report(
             "</div>"
         )
     body_parts.append("</div>")
+
+    # 3a. Compact Offline SVG History Sparklines (when 2+ history snapshots exist)
+    sparklines_html = _render_history_sparklines_html(history_snapshots)
+    if sparklines_html:
+        body_parts.append(sparklines_html)
 
     # 3b. Compact Diagnostic Summary & Coverage Bar (parity with Markdown)
     if analysis_dict is not None:
@@ -2391,13 +3033,11 @@ def render_html_report(
         body_parts.append('<div class="accordion-body">')
         if suppressed:
             body_parts.append("<h3>Cooldown-Suppressed Alerts (7-Day Window)</h3>")
-            suppressed_html, supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
-            has_copy_buttons = has_copy_buttons or supp_copy
+            suppressed_html, _supp_copy = _render_html_alerts(suppressed, show_cooldown=True)
             body_parts.append(suppressed_html)
         if resolved_items:
             body_parts.append("<h3>Resolved Items</h3>")
-            resolved_html, res_copy = _render_html_alerts(resolved_items)
-            has_copy_buttons = has_copy_buttons or res_copy
+            resolved_html, _res_copy = _render_html_alerts(resolved_items)
             body_parts.append(resolved_html)
         body_parts.append("</div></details>")
     elif has_crit_suppressed and resolved_items:
@@ -2407,8 +3047,7 @@ def render_html_report(
             f'<span class="badge badge-ok">{len(resolved_items)}</span></summary>'
         )
         body_parts.append('<div class="accordion-body">')
-        resolved_html, res_copy = _render_html_alerts(resolved_items)
-        has_copy_buttons = has_copy_buttons or res_copy
+        resolved_html, _res_copy = _render_html_alerts(resolved_items)
         body_parts.append(resolved_html)
         body_parts.append("</div></details>")
 
@@ -2443,7 +3082,7 @@ def render_html_report(
             "<table>"
             '<colgroup><col class="col-metric"><col class="col-value"><col class="col-status">'
             '<col class="col-source"><col class="col-notes"></colgroup>'
-            "<thead><tr><th>Metric</th><th>Value</th><th>Status</th><th>Source</th><th>Notes</th></tr></thead>"
+            '<thead><tr><th>Metric</th><th>Value</th><th>Status</th><th class="col-source">Source</th><th>Notes</th></tr></thead>'
             "<tbody>"
         )
         for metric in collector.get("metrics", []):
@@ -2451,12 +3090,15 @@ def render_html_report(
             row_cls = ' class="row-crit"' if m_status == "critical" else (' class="row-warn"' if m_status == "warning" else "")
             val_str = _format_metric_value(metric.get("value"), str(metric.get("unit", "")))
             reason_display = _format_embedded_timestamps(str(metric.get("reason", "")))
+            raw_metric_name = str(metric.get("name", ""))
+            friendly_metric_label = _human_metric_label(raw_metric_name)
             body_parts.append(
                 f"<tr{row_cls}>"
-                f"<td><code>{_esc(metric.get('name', ''))}</code></td>"
+                f'<td><span class="metric-label">{_esc(friendly_metric_label)}</span>'
+                f'<div class="metric-key dev-only"><code>{_esc(raw_metric_name)}</code></div></td>'
                 f"<td>{_esc(val_str)}</td>"
                 f'<td><span class="badge {_badge_class(m_status)}">{_esc(_pill_label(m_status))}</span></td>'
-                f"<td><code>{_esc(metric.get('source', ''))}</code></td>"
+                f'<td class="col-source"><code>{_esc(metric.get("source", ""))}</code></td>'
                 f"<td>{_esc(reason_display)}</td>"
                 "</tr>"
             )
@@ -2475,13 +3117,19 @@ def render_html_report(
             body_parts.append("</ul>")
         body_parts.append("</div></details>")
 
+    batch_timings_html = _render_batch_timings_html(safe_snapshot, total_duration_ms)
+    if batch_timings_html:
+        body_parts.append(batch_timings_html)
+
     body_parts.append("</div>")
 
+    script_body = _HTML_COPY_JS
+    script_sha256 = base64.b64encode(
+        hashlib.sha256(script_body.encode("utf-8")).digest()
+    ).decode("ascii")
     csp_content = (
-        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{_HTML_COPY_JS_SHA256}'; "
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script_sha256}'; "
         "base-uri 'none'; form-action 'none';"
-        if has_copy_buttons
-        else "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"
     )
     parts: list[str] = [
         "<!DOCTYPE html>",
@@ -2495,10 +3143,11 @@ def render_html_report(
         "</head>",
         "<body>",
         *body_parts,
+        f"<script>{script_body}</script>",
+        "</body>",
+        "</html>",
+        "",
     ]
-    if has_copy_buttons:
-        parts.append(f"<script>{_HTML_COPY_JS}</script>")
-    parts.extend(["</body>", "</html>", ""])
     return "\n".join(parts)
 
 

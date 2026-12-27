@@ -737,3 +737,231 @@ class TestVerifyFixCliReporterAndMenu:
         assert completed.returncode == 0, completed.stderr or completed.stdout
         assert "PARSE_OK" in completed.stdout
 
+
+class TestHtmlVerifyFixBannerAndSparklines:
+    def test_html_verify_fix_banner_variants_placement_redaction_and_backward_compat(self) -> None:
+        from unittest.mock import patch
+
+        from src.analyzer import analyze_snapshot
+        from src.reporter import render_html_report
+        from src.verify_fix import compare_snapshots_for_fix
+
+        prev = _make_snapshot(
+            "2026-12-27T13:00:00Z",
+            metrics=[
+                _metric("hardware.disk.0.health_status", "Healthy", "healthy", unit="status"),
+                _metric(
+                    "storage.efi_partition.free_mb",
+                    12.5,
+                    "critical",
+                    unit="MB",
+                    reason="EFI critically low (12.5 MB free)",
+                ),
+            ],
+            alerts=[_alert("storage.efi_low_space", "critical", "EFI low (12.5 MB free)")],
+        )
+        curr_fixed = _make_snapshot(
+            "2026-12-27T14:00:00Z",
+            metrics=[
+                _metric("hardware.disk.0.health_status", "Healthy", "healthy", unit="status"),
+                _metric("storage.efi_partition.free_mb", 42.0, "healthy", unit="MB"),
+            ],
+            alerts=[],
+        )
+        analysis_fixed = analyze_snapshot(curr_fixed)
+
+        # 1. Backward compatibility: omitting fix_verification & history_snapshots renders neither card
+        plain_html = render_html_report(curr_fixed, analysis=analysis_fixed)
+        plain_body = plain_html.split("<body>", 1)[1]
+        assert "vf-banner" not in plain_body
+        assert "sparkline-grid" not in plain_body
+
+        # 2. Resolved (verified_fixed): green banner right below Hero (before Executive Summary)
+        fv_fixed = compare_snapshots_for_fix(prev, curr_fixed, current_analysis=analysis_fixed)
+        html_fixed = render_html_report(curr_fixed, analysis=analysis_fixed, fix_verification=fv_fixed)
+        fixed_body = html_fixed.split("<body>", 1)[1]
+        assert "vf-banner vf-ok" in fixed_body
+        assert "Verified Fixed" in fixed_body
+        assert "EFI System Partition Free Space" in fixed_body
+        assert "12.5 MB" in fixed_body and "42.0 MB" in fixed_body
+        assert fixed_body.index("vf-banner") > fixed_body.index('class="card hero')
+        assert fixed_body.index("vf-banner") < fixed_body.index('aria-label="Executive Summary"')
+
+        # 3. Persistent/regressed/inconclusive: amber/warn styling + redaction & XSS escaping
+        curr_persist = _make_snapshot(
+            "2026-12-27T14:05:00Z",
+            module="security_tasks",
+            metrics=[
+                _metric(
+                    "security.tasks.executable_missing",
+                    1,
+                    "warning",
+                    unit="count",
+                    reason=r"Missing C:\Users\alice_dev\evil<script>alert(9)</script>.exe on WORKSTATION-99",
+                ),
+            ],
+            alerts=[
+                _alert(
+                    "security.task_executable_missing",
+                    "warning",
+                    r"Missing C:\Users\alice_dev\evil<script>alert(9)</script>.exe on WORKSTATION-99",
+                    category="config",
+                )
+            ],
+        )
+        prev_persist = _make_snapshot(
+            "2026-12-27T13:05:00Z",
+            module="security_tasks",
+            metrics=curr_persist["collectors"][0]["metrics"],
+            alerts=curr_persist["collectors"][0]["alerts"],
+        )
+        analysis_persist = analyze_snapshot(curr_persist)
+        fv_persist = compare_snapshots_for_fix(prev_persist, curr_persist, current_analysis=analysis_persist)
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            html_persist = render_html_report(
+                curr_persist,
+                analysis=analysis_persist,
+                fix_verification=fv_persist,
+            )
+        assert "vf-banner vf-warn" in html_persist
+        assert "Issues Persist" in html_persist
+        assert "alice_dev" not in html_persist
+        assert "WORKSTATION-99" not in html_persist
+        assert "<script>alert(9)</script>" not in html_persist
+        assert "&lt;script&gt;alert(9)&lt;/script&gt;" in html_persist
+
+        # 4. no_previous_snapshot: clean info styling
+        fv_first = compare_snapshots_for_fix(None, curr_fixed, current_analysis=analysis_fixed)
+        html_first = render_html_report(curr_fixed, analysis=analysis_fixed, fix_verification=fv_first)
+        assert "vf-banner vf-info" in html_first
+        assert "No Previous Snapshot" in html_first
+
+    def test_html_offline_inline_svg_sparklines_render_safely_and_omit_insufficient_metrics(
+        self,
+    ) -> None:
+        from src.analyzer import analyze_snapshot
+        from src.reporter import render_html_report
+
+        def _trend_snap(
+            ts: str,
+            c_free: Any,
+            batt: Any,
+            startup: Any,
+        ) -> dict[str, Any]:
+            return _make_snapshot(
+                ts,
+                metrics=[
+                    _metric("storage.volume.c.free_gb", c_free, "healthy", unit="GB"),
+                    _metric("hardware.battery.health_percent", batt, "healthy", unit="%"),
+                    _metric("startup.user_installed.count", startup, "healthy", unit="count"),
+                ],
+            )
+
+        snaps = [
+            _trend_snap("2026-12-25T10:00:00Z", 70.0, 86.0, 4),
+            _trend_snap("2026-12-26T10:00:00Z", 74.5, 86.0, 3),
+            _trend_snap("2026-12-27T10:00:00Z", 81.2, 86.0, 2),
+        ]
+        curr = snaps[-1]
+        analysis = analyze_snapshot(curr)
+        html_out = render_html_report(curr, analysis=analysis, history_snapshots=snaps)
+
+        assert "Trends" in html_out
+        assert html_out.count("<svg ") >= 3
+        assert "C: Drive Free Space" in html_out
+        assert "Battery Health %" in html_out
+        assert "User-Installed Startup Apps" in html_out
+        assert 'aria-label="' in html_out
+        assert "<polyline " in html_out
+        assert "NaN" not in html_out
+        assert "Infinity" not in html_out
+        assert "http://" not in html_out.lower()
+        assert "https://" not in html_out.lower()
+
+        # Edge case: NaN / inf / None / bool / <2 valid points -> omits only invalid series cleanly
+        partial_snaps = [
+            _trend_snap("2026-12-25T10:00:00Z", 70.0, float("nan"), True),
+            _trend_snap("2026-12-26T10:00:00Z", 75.0, float("inf"), None),
+            _trend_snap("2026-12-27T10:00:00Z", 78.0, 84.0, 3),
+        ]
+        html_partial = render_html_report(
+            partial_snaps[-1],
+            analysis=analyze_snapshot(partial_snaps[-1]),
+            history_snapshots=partial_snaps,
+        )
+        assert html_partial.count("<svg ") == 1
+        assert "C: Drive Free Space" in html_partial
+        assert "NaN" not in html_partial
+        assert "Infinity" not in html_partial
+
+        # Fewer than 2 snapshots -> omits Trends sparklines card completely
+        html_one = render_html_report(curr, analysis=analysis, history_snapshots=[curr])
+        html_one_body = html_one.split("<body>", 1)[1]
+        assert "<svg " not in html_one_body
+        assert "sparkline-grid" not in html_one_body
+
+        # >30 snapshots capped cleanly to last 30 without crashing
+        many_snaps = [
+            _trend_snap(f"2026-12-{(i % 28) + 1:02d}T10:00:00Z", 50.0 + i, 85.0, 2 + (i % 3))
+            for i in range(40)
+        ]
+        html_many = render_html_report(
+            many_snaps[-1],
+            analysis=analyze_snapshot(many_snaps[-1]),
+            history_snapshots=many_snaps,
+        )
+        assert "30 scans" in html_many
+        assert "NaN" not in html_many
+
+    def test_cli_run_and_verify_fix_wire_verify_banner_and_sparklines_into_html_report(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from src.main import main
+        from src.models import CheckResult, Metric, MetricStatus, ModuleStatus
+        from src.storage import save_history_snapshot
+
+        data_dir = tmp_path / "wired_html"
+        prior_snap = _make_snapshot(
+            "2026-12-27T12:00:00Z",
+            metrics=[
+                _metric("storage.efi_partition.free_mb", 11.0, "critical", unit="MB", reason="Low EFI"),
+                _metric("storage.volume.c.free_gb", 70.0, "healthy", unit="GB"),
+                _metric("hardware.battery.health_percent", 86.0, "healthy", unit="%"),
+                _metric("startup.user_installed.count", 3, "healthy", unit="count"),
+            ],
+            alerts=[_alert("storage.efi_low_space", "critical", "EFI low")],
+        )
+        save_history_snapshot(prior_snap, data_dir=data_dir)
+
+        fixed_res = CheckResult(
+            module="storage_hygiene",
+            status=ModuleStatus.OK,
+            metrics=[
+                Metric("storage.efi_partition.free_mb", 48.0, "MB", MetricStatus.HEALTHY, "win32"),
+                Metric("storage.volume.c.free_gb", 76.5, "GB", MetricStatus.HEALTHY, "psutil"),
+                Metric("hardware.battery.health_percent", 85.5, "%", MetricStatus.HEALTHY, "wmi"),
+                Metric("startup.user_installed.count", 2, "count", MetricStatus.HEALTHY, "aggregated"),
+            ],
+        )
+
+        # 1. --verify-fix wires both fix_verification banner and 2-point history sparklines into HTML
+        with patch("src.main.run_collectors", return_value=[fixed_res]):
+            assert main(["--verify-fix", "--data-dir", str(data_dir)]) == 0
+
+        vf_html_files = sorted((data_dir / "reports").glob("*.html"), key=lambda p: p.stat().st_mtime)
+        vf_html = vf_html_files[-1].read_text(encoding="utf-8")
+        assert "vf-banner vf-ok" in vf_html
+        assert "Verified Fixed" in vf_html
+        assert vf_html.count("<svg ") == 3
+
+        # 2. --run wires history sparklines (without Verify-Fix banner) into HTML
+        with patch("src.main.run_collectors", return_value=[fixed_res]):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+
+        run_html_files = sorted((data_dir / "reports").glob("*.html"), key=lambda p: p.stat().st_mtime)
+        run_html = run_html_files[-1].read_text(encoding="utf-8")
+        assert "vf-banner" not in run_html.split("<body>", 1)[1]
+        assert run_html.count("<svg ") == 3
+
