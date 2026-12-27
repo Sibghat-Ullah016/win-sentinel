@@ -1936,14 +1936,16 @@ class TestReadmeDocumentation:
         assert text.count("<details>") >= 5
         assert text.count("<summary>") >= 5
 
-        # Preserves verified v1.4.0 CLI commands and flags
+        # Preserves verified v1.5.0 CLI commands and flags
         for flag in (
-            "win-sentinel 1.4.0",
+            "win-sentinel 1.5.0",
             "--version",
             "--dry-run",
             "--portable-audit",
             "--init",
             "--run",
+            "--verify-fix",
+            "--config",
             "--bundle",
             "--why-slow",
             "--preflight",
@@ -1952,12 +1954,12 @@ class TestReadmeDocumentation:
             "--data-dir",
             "--json",
         ):
-            assert flag in text, f"README.md missing v1.4.0 CLI reference {flag!r}"
-        assert "## Technical Reference (`v1.4.0`)" in text
+            assert flag in text, f"README.md missing v1.5.0 CLI reference {flag!r}"
+        assert "## Technical Reference (`v1.5.0`)" in text
 
         # Preserves exact CSP, privacy boundaries, automation, sample playbook, and dev links
         for fact in (
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-...'; base-uri 'none'; form-action 'none';",
             "script-src 'sha256-...'",
             "data/reports/*.html",
             "data/reports/*.md",
@@ -1975,4 +1977,4 @@ class TestReadmeDocumentation:
             r".\.venv\Scripts\ruff.exe check src tests",
             "docs/PRD_AND_TECH_SPEC.md",
         ):
-            assert fact in text, f"README.md missing v1.3.0 accuracy detail {fact!r}"
+            assert fact in text, f"README.md missing v1.5.0 accuracy detail {fact!r}"
