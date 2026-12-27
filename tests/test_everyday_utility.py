@@ -1359,7 +1359,7 @@ class TestPr2PowerShellScripts:
         assert shortcut_whatif.returncode == 0, shortcut_whatif.stderr or shortcut_whatif.stdout
 
         menu_text = menu_script.read_text(encoding="utf-8")
-        for flag in ("--run --open", "--why-slow", "--fix-safe", "--clean-preview", "--preflight"):
+        for flag in ("--run", "--open", "--why-slow", "--fix-safe", "--clean-preview", "--preflight"):
             assert flag in menu_text
 
     def test_register_task_uses_pythonw_and_avoids_defender_update_spam_trigger(self) -> None:
@@ -1410,14 +1410,92 @@ class TestPr2PowerShellScripts:
         menu_script = scripts_dir / "win_sentinel_menu.ps1"
         menu_text = menu_script.read_text(encoding="utf-8")
 
-        # Must pass --force on manual runs and include options 7 (--init), 8 (--bundle), 9 (latest HTML report)
+        # Must pass --force on manual runs, group all 11 options cleanly, and keep CLI flags out of display labels
         assert "--force" in menu_text
         assert "--init" in menu_text
         assert "--bundle" in menu_text
-        assert "[7]" in menu_text
-        assert "[8]" in menu_text
-        assert "[9]" in menu_text
+        for group_heading in ("Health & Checks:", "Maintenance & Safety:", "Reports & Settings:"):
+            assert group_heading in menu_text
+        for label in (
+            "[1] Quick Health Check",
+            "[2] Full Hardware Check (Admin)",
+            "[3] Why Is My Laptop Slow?",
+            "[4] Check If a Fix Worked",
+            "[5] Check Safe Cache to Clean",
+            "[6] Pre-Update Safety Check",
+            "[7] Restore Safe Settings",
+            "[8] Save Current PC as Normal",
+            "[9] Open Latest Report",
+            "[10] Create Shareable Report",
+            "[11] Settings",
+            "[0] Exit",
+        ):
+            assert label in menu_text
         assert "data\\reports" in menu_text or "reports" in menu_text
+
+        # Zero raw CLI flag clutter in Write-Host display text
+        write_host_lines = [line for line in menu_text.splitlines() if "Write-Host" in line]
+        for line in write_host_lines:
+            for raw_flag in (
+                "--run",
+                "--bundle",
+                "--init",
+                "--why-slow",
+                "--verify-fix",
+                "--clean-preview",
+                "--preflight",
+                "--fix-safe",
+                "--config",
+                "UAC ->",
+                "data\\reports\\*",
+            ):
+                assert raw_flag not in line, f"Raw CLI clutter {raw_flag!r} found in menu label: {line}"
+
+        # Verify every main menu switch branch (1..11) maps to the exact expected CLI flag/action via PowerShell AST
+        ps_switch_check = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_script}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { exit 2 }; "
+            "$sw = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$choice' }, $true) | Select-Object -First 1; "
+            "if ($null -eq $sw) { Write-Error 'Main switch ($choice) not found'; exit 3 }; "
+            "foreach ($c in $sw.Clauses) { "
+            "  $k = $c.Item1.Extent.Text.Trim('\"', \"'\"); "
+            "  $body = ($c.Item2.Extent.Text -replace '[\\r\\n]+', ' '); "
+            "  Write-Output ('BRANCH:' + $k + '=' + $body) "
+            "}"
+        )
+        sw_proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_switch_check],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert sw_proc.returncode == 0, sw_proc.stderr or sw_proc.stdout
+        branches: dict[str, str] = {}
+        for out_line in sw_proc.stdout.splitlines():
+            if out_line.startswith("BRANCH:") and "=" in out_line:
+                key, body = out_line[len("BRANCH:") :].split("=", 1)
+                branches[key] = body
+
+        expected_branch_tokens = {
+            "1": ('"--run"', '"--force"'),
+            "2": ("Invoke-SentinelElevated", '"--run"', '"--force"'),
+            "3": ('"--why-slow"',),
+            "4": ('"--verify-fix"',),
+            "5": ('"--clean-preview"',),
+            "6": ('"--preflight"',),
+            "7": ('"--fix-safe"',),
+            "8": ('"--init"',),
+            "9": ("Open-LatestHtmlReport",),
+            "10": ('"--bundle"',),
+            "11": ("Show-SettingsMenu",),
+        }
+        for opt_num, tokens in expected_branch_tokens.items():
+            assert opt_num in branches, f"Missing switch branch {opt_num!r}"
+            for tok in tokens:
+                assert tok in branches[opt_num], f"Branch {opt_num!r} missing {tok!r}: {branches[opt_num]}"
+
         # Must handle null/EOF choice safely under Set-StrictMode without throwing on .Trim()
         eof_run = subprocess.run(
             [

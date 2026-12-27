@@ -54,12 +54,17 @@ function Test-ReportPathSafe {
 
 function Get-SentinelConfig {
     $cfg = @{
-        report_format = "both"
-        auto_open     = $true
+        report_format        = "both"
+        auto_open            = $true
+        theme                = "auto"
+        battery_deferral_pct = 20
+        retention_count      = 30
+        redact_markdown      = $true
     }
     Push-Location $RepoRoot
     try {
-        $outputLines = & $PythonExe -m src.main --config show 2>$null
+        $configShowArgs = @("--config", "show")
+        $outputLines = & $PythonExe -m src.main @configShowArgs 2>$null
         foreach ($line in $outputLines) {
             $text = [string]$line
             if ($text -match '^\s*report_format\s*=\s*(\S+)') {
@@ -74,6 +79,22 @@ function Get-SentinelConfig {
                 } elseif ($flag -eq "true") {
                     $cfg.auto_open = $true
                 }
+            } elseif ($text -match '^\s*theme\s*=\s*(\S+)') {
+                $th = $Matches[1].Trim().ToLowerInvariant()
+                if ($th -in @("auto", "dark", "light")) {
+                    $cfg.theme = $th
+                }
+            } elseif ($text -match '^\s*battery_deferral_pct\s*=\s*(\d+)') {
+                $cfg.battery_deferral_pct = [int]$Matches[1]
+            } elseif ($text -match '^\s*retention_count\s*=\s*(\d+)') {
+                $cfg.retention_count = [int]$Matches[1]
+            } elseif ($text -match '^\s*redact_markdown\s*=\s*(\S+)') {
+                $flag = $Matches[1].Trim().ToLowerInvariant()
+                if ($flag -eq "false") {
+                    $cfg.redact_markdown = $false
+                } elseif ($flag -eq "true") {
+                    $cfg.redact_markdown = $true
+                }
             }
         }
     } catch {
@@ -82,6 +103,73 @@ function Get-SentinelConfig {
         Pop-Location
     }
     return $cfg
+}
+
+function Format-ReportFormatLabel {
+    param([string]$Value)
+    switch (([string]$Value).Trim().ToLowerInvariant()) {
+        "html" { return "Web Page" }
+        "md" { return "Text" }
+        "both" { return "Both" }
+        default { return "Both" }
+    }
+}
+
+function Format-OnOffLabel {
+    param([bool]$Value)
+    if ($Value) { return "On" }
+    return "Off"
+}
+
+function Format-ThemeLabel {
+    param([string]$Value)
+    switch (([string]$Value).Trim().ToLowerInvariant()) {
+        "auto" { return "Auto" }
+        "dark" { return "Dark" }
+        "light" { return "Light" }
+        default { return "Auto" }
+    }
+}
+
+function ConvertTo-ReportFormatValue {
+    param([string]$RawInput)
+    if ([string]::IsNullOrWhiteSpace($RawInput)) {
+        return $null
+    }
+    $norm = $RawInput.Trim().ToLowerInvariant()
+    switch ($norm) {
+        { $_ -in @("web", "webpage", "web page", "html", "1") } { return "html" }
+        { $_ -in @("text", "md", "2") } { return "md" }
+        { $_ -in @("both", "3") } { return "both" }
+        default { return $null }
+    }
+}
+
+function ConvertTo-BoolConfigValue {
+    param([string]$RawInput)
+    if ([string]::IsNullOrWhiteSpace($RawInput)) {
+        return $null
+    }
+    $norm = $RawInput.Trim().ToLowerInvariant()
+    switch ($norm) {
+        { $_ -in @("on", "y", "yes", "true", "1") } { return "true" }
+        { $_ -in @("off", "n", "no", "false", "0") } { return "false" }
+        default { return $null }
+    }
+}
+
+function ConvertTo-ThemeValue {
+    param([string]$RawInput)
+    if ([string]::IsNullOrWhiteSpace($RawInput)) {
+        return $null
+    }
+    $norm = $RawInput.Trim().ToLowerInvariant()
+    switch ($norm) {
+        { $_ -in @("auto", "1") } { return "auto" }
+        { $_ -in @("dark", "2") } { return "dark" }
+        { $_ -in @("light", "3") } { return "light" }
+        default { return $null }
+    }
 }
 
 function Open-LatestHtmlReport {
@@ -185,21 +273,33 @@ exit `$rc
 
 function Show-SettingsMenu {
     while ($true) {
+        $cfg = Get-SentinelConfig
+        $fmtDisplay = Format-ReportFormatLabel -Value $cfg.report_format
+        $autoOpenDisplay = Format-OnOffLabel -Value ([bool]$cfg.auto_open)
+        $themeDisplay = Format-ThemeLabel -Value $cfg.theme
+        $redactDisplay = Format-OnOffLabel -Value ([bool]$cfg.redact_markdown)
+
         Write-Host ""
-        Write-Host "============================================================" -ForegroundColor Cyan
-        Write-Host "   win-sentinel - Settings / Preferences (--config)         " -ForegroundColor Cyan
-        Write-Host "============================================================" -ForegroundColor Cyan
-        Invoke-Sentinel -Arguments @("--config", "show")
-        Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
-        Write-Host "  [1] Set Report Format         (html | md | both)" -ForegroundColor White
-        Write-Host "  [2] Set Auto-Open Report      (true | false)" -ForegroundColor White
-        Write-Host "  [3] Set Report Theme          (auto | dark | light)" -ForegroundColor White
-        Write-Host "  [4] Set Battery Deferral %    (5..80)" -ForegroundColor White
-        Write-Host "  [5] Set Report Retention      (5..365)" -ForegroundColor White
-        Write-Host "  [6] Set Redact Local Markdown (true | false)" -ForegroundColor White
-        Write-Host "  [7] Reset All Settings to Defaults" -ForegroundColor Yellow
+        Write-Host "==================================================================" -ForegroundColor Cyan
+        Write-Host "   win-sentinel - Settings" -ForegroundColor Cyan
+        Write-Host "==================================================================" -ForegroundColor Cyan
+        Write-Host "  Current Settings:" -ForegroundColor DarkCyan
+        Write-Host ("   Report File Type          : {0}" -f $fmtDisplay) -ForegroundColor White
+        Write-Host ("   Open Report Automatically : {0}" -f $autoOpenDisplay) -ForegroundColor White
+        Write-Host ("   Color Theme               : {0}" -f $themeDisplay) -ForegroundColor White
+        Write-Host ("   Skip Auto-Scan Under %    : {0}%" -f $cfg.battery_deferral_pct) -ForegroundColor White
+        Write-Host ("   Keep Last N Reports       : {0}" -f $cfg.retention_count) -ForegroundColor White
+        Write-Host ("   Hide Private Info in Text : {0}" -f $redactDisplay) -ForegroundColor White
+        Write-Host "------------------------------------------------------------------" -ForegroundColor DarkCyan
+        Write-Host "  [1] Report File Type          (Web Page / Text / Both)" -ForegroundColor White
+        Write-Host "  [2] Open Report Automatically (On / Off)" -ForegroundColor White
+        Write-Host "  [3] Color Theme               (Auto / Dark / Light)" -ForegroundColor White
+        Write-Host "  [4] Skip Auto-Scan Under %    (5% - 80% battery)" -ForegroundColor White
+        Write-Host "  [5] Keep Last N Reports       (5 - 365)" -ForegroundColor White
+        Write-Host "  [6] Hide Private Info in Text (On / Off)" -ForegroundColor White
+        Write-Host "  [7] Reset All Settings to Default" -ForegroundColor Yellow
         Write-Host "  [0] Back to Main Menu" -ForegroundColor DarkGray
-        Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+        Write-Host "------------------------------------------------------------------" -ForegroundColor DarkCyan
 
         $rawSetting = Read-MenuInput -Prompt "Select a setting (0-7)"
         if ($null -eq $rawSetting) {
@@ -210,43 +310,64 @@ function Show-SettingsMenu {
 
         switch ($settingChoice) {
             "1" {
-                $val = Read-MenuInput -Prompt "Enter report_format (html / md / both)"
+                $val = Read-MenuInput -Prompt "Choose report file type: [1] Web Page, [2] Text, [3] Both"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("report_format={0}" -f ([string]$val).Trim()))
+                    $mapped = ConvertTo-ReportFormatValue -RawInput ([string]$val)
+                    if ($null -ne $mapped) {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("report_format={0}" -f $mapped))
+                    } else {
+                        Write-Host "Unrecognized choice '$val'. Enter Web Page, Text, Both (or 1, 2, 3)." -ForegroundColor Red
+                    }
                 }
             }
             "2" {
-                $val = Read-MenuInput -Prompt "Enter auto_open (true / false)"
+                $val = Read-MenuInput -Prompt "Open report automatically after a scan? (On / Off)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("auto_open={0}" -f ([string]$val).Trim()))
+                    $mapped = ConvertTo-BoolConfigValue -RawInput ([string]$val)
+                    if ($null -ne $mapped) {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("auto_open={0}" -f $mapped))
+                    } else {
+                        Write-Host "Unrecognized choice '$val'. Enter On or Off." -ForegroundColor Red
+                    }
                 }
             }
             "3" {
-                $val = Read-MenuInput -Prompt "Enter theme (auto / dark / light)"
+                $val = Read-MenuInput -Prompt "Choose color theme: [1] Auto, [2] Dark, [3] Light"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("theme={0}" -f ([string]$val).Trim()))
+                    $mapped = ConvertTo-ThemeValue -RawInput ([string]$val)
+                    if ($null -ne $mapped) {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("theme={0}" -f $mapped))
+                    } else {
+                        Write-Host "Unrecognized choice '$val'. Enter Auto, Dark, Light (or 1, 2, 3)." -ForegroundColor Red
+                    }
                 }
             }
             "4" {
-                $val = Read-MenuInput -Prompt "Enter battery_deferral_pct (5-80)"
+                $val = Read-MenuInput -Prompt "Skip automatic scans when battery is under what %? (5 - 80)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("battery_deferral_pct={0}" -f ([string]$val).Trim()))
+                    $cleaned = ([string]$val).Trim().TrimEnd('%').Trim()
+                    Invoke-Sentinel -Arguments @("--config", "set", ("battery_deferral_pct={0}" -f $cleaned))
                 }
             }
             "5" {
-                $val = Read-MenuInput -Prompt "Enter retention_count (5-365)"
+                $val = Read-MenuInput -Prompt "How many recent reports should be kept? (5 - 365)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
                     Invoke-Sentinel -Arguments @("--config", "set", ("retention_count={0}" -f ([string]$val).Trim()))
                 }
             }
             "6" {
-                $val = Read-MenuInput -Prompt "Enter redact_markdown (true / false)"
+                $val = Read-MenuInput -Prompt "Hide private info (username, PC name, IPs) in saved text reports? (On / Off)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("redact_markdown={0}" -f ([string]$val).Trim()))
+                    $mapped = ConvertTo-BoolConfigValue -RawInput ([string]$val)
+                    if ($null -ne $mapped) {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("redact_markdown={0}" -f $mapped))
+                    } else {
+                        Write-Host "Unrecognized choice '$val'. Enter On or Off." -ForegroundColor Red
+                    }
                 }
             }
             "7" {
-                $confirmReset = Read-MenuInput -Prompt "Reset all settings in config.json to defaults? [y/N]"
+                $confirmReset = Read-MenuInput -Prompt "Reset all settings back to default? [y/N]"
                 if ($null -ne $confirmReset -and ([string]$confirmReset).Trim().ToLowerInvariant() -in @("y", "yes")) {
                     Invoke-Sentinel -Arguments @("--config", "reset")
                 } else {
@@ -265,22 +386,27 @@ function Show-SettingsMenu {
 
 while ($true) {
     Write-Host ""
-    Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "   win-sentinel - Local Windows 11 Health & Utility Menu    " -ForegroundColor Cyan
-    Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "  [1] Quick Health Check                      (--run --open --force)" -ForegroundColor Green
-    Write-Host "  [2] Full Hardware Check (Admin)             (UAC -> --run --force; opens report non-elevated)" -ForegroundColor Yellow
-    Write-Host "  [3] Why is my laptop slow / freezing?       (--why-slow)" -ForegroundColor White
-    Write-Host "  [4] Restore my safe settings                (--fix-safe)" -ForegroundColor White
-    Write-Host "  [5] Reclaim safe cache space                (--clean-preview)" -ForegroundColor White
-    Write-Host "  [6] Pre-Update Safety Check                 (--preflight)" -ForegroundColor White
-    Write-Host "  [7] Update Baseline                         (--init)" -ForegroundColor White
-    Write-Host "  [8] Export Redacted Bundle                  (--bundle)" -ForegroundColor White
-    Write-Host "  [9] Open Latest Report                      (data\reports\*.html / *.md)" -ForegroundColor White
-    Write-Host " [10] Settings / Preferences                  (--config)" -ForegroundColor White
-    Write-Host " [11] Verify a Fix                            (--verify-fix)" -ForegroundColor Green
-    Write-Host "  [0] Exit" -ForegroundColor DarkGray
-    Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+    Write-Host "==================================================================" -ForegroundColor Cyan
+    Write-Host "   win-sentinel - Local Windows 11 Health & Utility Menu" -ForegroundColor Cyan
+    Write-Host "==================================================================" -ForegroundColor Cyan
+    Write-Host "  Health & Checks:" -ForegroundColor DarkCyan
+    Write-Host "   [1] Quick Health Check          Fast everyday PC scan" -ForegroundColor Green
+    Write-Host "   [2] Full Hardware Check (Admin) Adds SSD wear, TPM & Secure Boot" -ForegroundColor Yellow
+    Write-Host "   [3] Why Is My Laptop Slow?      Finds heavy apps & bottlenecks" -ForegroundColor White
+    Write-Host "   [4] Check If a Fix Worked       Compares with your last scan" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "  Maintenance & Safety:" -ForegroundColor DarkCyan
+    Write-Host "   [5] Check Safe Cache to Clean   Preview only, deletes nothing" -ForegroundColor White
+    Write-Host "   [6] Pre-Update Safety Check     Checks space & readiness first" -ForegroundColor White
+    Write-Host "   [7] Restore Safe Settings       Fixes common Windows drift" -ForegroundColor White
+    Write-Host "   [8] Save Current PC as Normal   Updates your normal baseline" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  Reports & Settings:" -ForegroundColor DarkCyan
+    Write-Host "   [9] Open Latest Report          View your last saved report" -ForegroundColor White
+    Write-Host "  [10] Create Shareable Report     Hides private info for AI/support" -ForegroundColor White
+    Write-Host "  [11] Settings                    Format, theme, auto-open & privacy" -ForegroundColor White
+    Write-Host "   [0] Exit" -ForegroundColor DarkGray
+    Write-Host "------------------------------------------------------------------" -ForegroundColor DarkCyan
 
     $rawChoice = Read-MenuInput -Prompt "Select an option (0-11)"
     if ($null -eq $rawChoice) {
@@ -317,54 +443,16 @@ while ($true) {
                 if ($cfg.auto_open) {
                     Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat $cfg.report_format
                 } else {
-                    Write-Host "Auto-open is disabled (auto_open=false). Use option [9] to open the latest report." -ForegroundColor DarkGray
+                    Write-Host "Auto-open is turned Off. Use option [9] to open the latest report." -ForegroundColor DarkGray
                 }
             }
         }
         "3" {
-            Write-Host "Running Why-Slow Live Diagnosis..." -ForegroundColor Cyan
+            Write-Host "Checking what is slowing down your PC..." -ForegroundColor Cyan
             Invoke-Sentinel -Arguments @("--why-slow")
         }
         "4" {
-            Write-Host "Checking reversible safe settings against baseline..." -ForegroundColor Cyan
-            Invoke-Sentinel -Arguments @("--fix-safe")
-            if (-not (Test-IsAdministrator)) {
-                $elevAnswer = Read-MenuInput -Prompt "Need Administrator privileges for HKLM settings (Fast Startup / PCIe ASPM)? Re-run --fix-safe as Administrator? [y/N]"
-                if ($null -ne $elevAnswer -and ([string]$elevAnswer).Trim().ToLowerInvariant() -in @("y", "yes")) {
-                    [void](Invoke-SentinelElevated -Arguments @("--fix-safe"))
-                }
-            }
-        }
-        "5" {
-            Write-Host "Scanning strictly allowlisted disposable caches..." -ForegroundColor Cyan
-            Invoke-Sentinel -Arguments @("--clean-preview")
-        }
-        "6" {
-            Write-Host "Running Windows Update Pre-Flight Safety Check..." -ForegroundColor Cyan
-            Invoke-Sentinel -Arguments @("--preflight")
-        }
-        "7" {
-            $confirmInit = Read-MenuInput -Prompt "Update baseline.json with current system state? (Prior baseline is backed up) [y/N]"
-            if ($null -ne $confirmInit -and ([string]$confirmInit).Trim().ToLowerInvariant() -in @("y", "yes")) {
-                Write-Host "Updating baseline..." -ForegroundColor Cyan
-                Invoke-Sentinel -Arguments @("--init")
-            } else {
-                Write-Host "Baseline update cancelled." -ForegroundColor DarkGray
-            }
-        }
-        "8" {
-            Write-Host "Exporting redacted diagnostic ZIP bundle..." -ForegroundColor Cyan
-            Invoke-Sentinel -Arguments @("--bundle")
-        }
-        "9" {
-            $cfg = Get-SentinelConfig
-            Open-LatestHtmlReport -RepoRootPath $RepoRoot -ReportFormat $cfg.report_format
-        }
-        "10" {
-            Show-SettingsMenu
-        }
-        "11" {
-            Write-Host "Running Fix Verification against previous snapshot..." -ForegroundColor Cyan
+            Write-Host "Checking if your fix worked (comparing with your last scan)..." -ForegroundColor Cyan
             $cfg = Get-SentinelConfig
             $runStartedAt = Get-Date
             if ($cfg.auto_open) {
@@ -379,6 +467,44 @@ while ($true) {
             } else {
                 Invoke-Sentinel -Arguments @("--verify-fix")
             }
+        }
+        "5" {
+            Write-Host "Scanning safe temporary caches (preview only)..." -ForegroundColor Cyan
+            Invoke-Sentinel -Arguments @("--clean-preview")
+        }
+        "6" {
+            Write-Host "Running Pre-Update Safety Check..." -ForegroundColor Cyan
+            Invoke-Sentinel -Arguments @("--preflight")
+        }
+        "7" {
+            Write-Host "Checking safe Windows settings against your normal baseline..." -ForegroundColor Cyan
+            Invoke-Sentinel -Arguments @("--fix-safe")
+            if (-not (Test-IsAdministrator)) {
+                $elevAnswer = Read-MenuInput -Prompt "Need Administrator privileges for system-wide settings (Fast Startup / PCIe ASPM)? Re-run as Administrator? [y/N]"
+                if ($null -ne $elevAnswer -and ([string]$elevAnswer).Trim().ToLowerInvariant() -in @("y", "yes")) {
+                    [void](Invoke-SentinelElevated -Arguments @("--fix-safe"))
+                }
+            }
+        }
+        "8" {
+            $confirmInit = Read-MenuInput -Prompt "Save current PC state as your new normal baseline? (Previous baseline is backed up) [y/N]"
+            if ($null -ne $confirmInit -and ([string]$confirmInit).Trim().ToLowerInvariant() -in @("y", "yes")) {
+                Write-Host "Saving current PC state as normal..." -ForegroundColor Cyan
+                Invoke-Sentinel -Arguments @("--init")
+            } else {
+                Write-Host "Baseline update cancelled." -ForegroundColor DarkGray
+            }
+        }
+        "9" {
+            $cfg = Get-SentinelConfig
+            Open-LatestHtmlReport -RepoRootPath $RepoRoot -ReportFormat $cfg.report_format
+        }
+        "10" {
+            Write-Host "Creating redacted shareable report ZIP..." -ForegroundColor Cyan
+            Invoke-Sentinel -Arguments @("--bundle")
+        }
+        "11" {
+            Show-SettingsMenu
         }
         "0" {
             Write-Host "Goodbye." -ForegroundColor DarkGray

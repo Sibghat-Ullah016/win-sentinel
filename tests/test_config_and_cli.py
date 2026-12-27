@@ -636,7 +636,18 @@ class TestMenuSettingsIntegration:
         assert b"\n" not in raw.replace(b"\r\n", b""), "win_sentinel_menu.ps1 must not contain bare LF"
 
         text = raw.decode("utf-8")
-        assert "Settings / Preferences" in text
+        assert "win-sentinel - Settings" in text
+        for setting_label in (
+            "[1] Report File Type          (Web Page / Text / Both)",
+            "[2] Open Report Automatically (On / Off)",
+            "[3] Color Theme               (Auto / Dark / Light)",
+            "[4] Skip Auto-Scan Under %    (5% - 80% battery)",
+            "[5] Keep Last N Reports       (5 - 365)",
+            "[6] Hide Private Info in Text (On / Off)",
+            "[7] Reset All Settings to Default",
+            "[0] Back to Main Menu",
+        ):
+            assert setting_label in text
         assert '"--config", "show"' in text
         assert '"--config", "set"' in text
         assert '"--config", "reset"' in text
@@ -705,4 +716,97 @@ class TestMenuSettingsIntegration:
         assert completed.returncode == 0, completed.stderr or completed.stdout
         assert f"OPENED_MD={fresh_md}" in completed.stdout
         assert f"OPENED_HTML={stale_html}" in completed.stdout
+
+    def test_menu_settings_friendly_input_mapping_and_plain_english_labels(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$checks = @("
+            "  ('FMT_HTML=' + (Format-ReportFormatLabel -Value 'html')),"
+            "  ('FMT_MD=' + (Format-ReportFormatLabel -Value 'md')),"
+            "  ('FMT_BOTH=' + (Format-ReportFormatLabel -Value 'both')),"
+            "  ('ON=' + (Format-OnOffLabel -Value $true)),"
+            "  ('OFF=' + (Format-OnOffLabel -Value $false)),"
+            "  ('TH_DARK=' + (Format-ThemeLabel -Value 'dark')),"
+            "  ('IN_WEB=' + (ConvertTo-ReportFormatValue -RawInput 'Web')),"
+            "  ('IN_WEBPAGE=' + (ConvertTo-ReportFormatValue -RawInput 'WebPage')),"
+            "  ('IN_HTML=' + (ConvertTo-ReportFormatValue -RawInput 'html')),"
+            "  ('IN_1=' + (ConvertTo-ReportFormatValue -RawInput '1')),"
+            "  ('IN_TEXT=' + (ConvertTo-ReportFormatValue -RawInput 'Text')),"
+            "  ('IN_MD=' + (ConvertTo-ReportFormatValue -RawInput 'MD')),"
+            "  ('IN_2=' + (ConvertTo-ReportFormatValue -RawInput '2')),"
+            "  ('IN_BOTH=' + (ConvertTo-ReportFormatValue -RawInput 'BOTH')),"
+            "  ('IN_3=' + (ConvertTo-ReportFormatValue -RawInput '3')),"
+            "  ('IN_BAD_FMT=' + [string]($null -eq (ConvertTo-ReportFormatValue -RawInput 'pdf'))),"
+            "  ('B_ON=' + (ConvertTo-BoolConfigValue -RawInput 'On')),"
+            "  ('B_Y=' + (ConvertTo-BoolConfigValue -RawInput 'y')),"
+            "  ('B_YES=' + (ConvertTo-BoolConfigValue -RawInput 'YES')),"
+            "  ('B_TRUE=' + (ConvertTo-BoolConfigValue -RawInput 'true')),"
+            "  ('B_1=' + (ConvertTo-BoolConfigValue -RawInput '1')),"
+            "  ('B_OFF=' + (ConvertTo-BoolConfigValue -RawInput 'Off')),"
+            "  ('B_N=' + (ConvertTo-BoolConfigValue -RawInput 'n')),"
+            "  ('B_NO=' + (ConvertTo-BoolConfigValue -RawInput 'No')),"
+            "  ('B_FALSE=' + (ConvertTo-BoolConfigValue -RawInput 'FALSE')),"
+            "  ('B_0=' + (ConvertTo-BoolConfigValue -RawInput '0')),"
+            "  ('B_BAD=' + [string]($null -eq (ConvertTo-BoolConfigValue -RawInput 'maybe'))),"
+            "  ('T_AUTO=' + (ConvertTo-ThemeValue -RawInput 'Auto')),"
+            "  ('T_1=' + (ConvertTo-ThemeValue -RawInput '1')),"
+            "  ('T_DARK=' + (ConvertTo-ThemeValue -RawInput 'DARK')),"
+            "  ('T_2=' + (ConvertTo-ThemeValue -RawInput '2')),"
+            "  ('T_LIGHT=' + (ConvertTo-ThemeValue -RawInput 'light')),"
+            "  ('T_3=' + (ConvertTo-ThemeValue -RawInput '3')),"
+            "  ('T_BAD=' + [string]($null -eq (ConvertTo-ThemeValue -RawInput 'neon')))"
+            "); "
+            "$checks | ForEach-Object { Write-Output $_ }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = set(completed.stdout.splitlines())
+        for expected in (
+            "FMT_HTML=Web Page",
+            "FMT_MD=Text",
+            "FMT_BOTH=Both",
+            "ON=On",
+            "OFF=Off",
+            "TH_DARK=Dark",
+            "IN_WEB=html",
+            "IN_WEBPAGE=html",
+            "IN_HTML=html",
+            "IN_1=html",
+            "IN_TEXT=md",
+            "IN_MD=md",
+            "IN_2=md",
+            "IN_BOTH=both",
+            "IN_3=both",
+            "IN_BAD_FMT=True",
+            "B_ON=true",
+            "B_Y=true",
+            "B_YES=true",
+            "B_TRUE=true",
+            "B_1=true",
+            "B_OFF=false",
+            "B_N=false",
+            "B_NO=false",
+            "B_FALSE=false",
+            "B_0=false",
+            "B_BAD=True",
+            "T_AUTO=auto",
+            "T_1=auto",
+            "T_DARK=dark",
+            "T_2=dark",
+            "T_LIGHT=light",
+            "T_3=light",
+            "T_BAD=True",
+        ):
+            assert expected in lines, f"Expected {expected!r} in output:\n{completed.stdout}"
 
