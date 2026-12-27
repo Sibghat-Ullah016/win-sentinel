@@ -15,6 +15,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.fix_guides import get_fix_guide
 from src.config import (
     CRITICAL_FREE_GB,
@@ -600,7 +601,9 @@ def _evaluate_efi_free_mb(free_mb: float, source: str, healthy_note: str) -> tup
     return metric, alert
 
 
-def _collect_partition_and_efi() -> tuple[list[Metric], list[Alert], list[str]]:
+def _collect_partition_and_efi(
+    batch_context: PowerShellBatchContext | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
@@ -622,7 +625,15 @@ def _collect_partition_and_efi() -> tuple[list[Metric], list[Alert], list[str]]:
         "[PSCustomObject]@{ Disks=$disks; EfiPartitions=$efi; EfiError=$efiErr } "
         "| ConvertTo-Json -Depth 4 -Compress"
     )
-    payload, disk_err = run_powershell_json(combined_cmd, expect_list=False)
+    if batch_context is not None and batch_context.has("storage_partition_efi"):
+        if batch_context.is_ok("storage_partition_efi"):
+            payload = batch_context.get("storage_partition_efi", expect_list=False)
+            disk_err = None
+        else:
+            payload = None
+            disk_err = batch_context.error("storage_partition_efi")
+    else:
+        payload, disk_err = run_powershell_json(combined_cmd, expect_list=False)
     if disk_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -993,7 +1004,9 @@ def _collect_culprit_targets(targets: Sequence[CulpritTarget]) -> list[Metric]:
     return metrics
 
 
-def collect_storage_hygiene() -> CheckResult:
+def collect_storage_hygiene(
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
     """Run the strictly read-only storage_hygiene collector and return a CheckResult."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
@@ -1012,7 +1025,9 @@ def collect_storage_hygiene() -> CheckResult:
 
     metrics.append(_collect_storage_sense())
 
-    part_metrics, part_alerts, part_errors = _collect_partition_and_efi()
+    part_metrics, part_alerts, part_errors = _collect_partition_and_efi(
+        batch_context=batch_context
+    )
     metrics.extend(part_metrics)
     alerts.extend(part_alerts)
     errors.extend(part_errors)

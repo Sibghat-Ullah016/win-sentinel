@@ -8,6 +8,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.models import (
     Alert,
     AlertCategory,
@@ -189,7 +190,9 @@ def _collect_power_config() -> tuple[list[Metric], list[Alert], list[str]]:
     return metrics, alerts, errors
 
 
-def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
+def _collect_stability_events(
+    batch_context: PowerShellBatchContext | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
@@ -231,7 +234,15 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
         "} catch {}; "
         "[PSCustomObject]@{ Events=$eventsOut; LastBootType=$bootType } | ConvertTo-Json -Depth 4 -Compress"
     )
-    raw_payload, err = run_powershell_json(event_cmd, expect_list=False)
+    if batch_context is not None and batch_context.has("power_stability_events"):
+        if batch_context.is_ok("power_stability_events"):
+            raw_payload = batch_context.get("power_stability_events", expect_list=False)
+            err = None
+        else:
+            raw_payload = None
+            err = batch_context.error("power_stability_events")
+    else:
+        raw_payload, err = run_powershell_json(event_cmd, expect_list=False)
     if err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -477,7 +488,9 @@ def _collect_stability_events() -> tuple[list[Metric], list[Alert], list[str]]:
     return metrics, alerts, errors
 
 
-def collect_power_stability() -> CheckResult:
+def collect_power_stability(
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
     """Run the read-only power_stability collector."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
@@ -490,7 +503,7 @@ def collect_power_stability() -> CheckResult:
     alerts.extend(cfg_alerts)
     errors.extend(cfg_errors)
 
-    ev_metrics, ev_alerts, ev_errors = _collect_stability_events()
+    ev_metrics, ev_alerts, ev_errors = _collect_stability_events(batch_context=batch_context)
     metrics.extend(ev_metrics)
     alerts.extend(ev_alerts)
     errors.extend(ev_errors)

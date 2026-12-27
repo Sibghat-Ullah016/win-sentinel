@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.models import (
     Alert,
     AlertCategory,
@@ -143,13 +144,23 @@ def classify_task_action(
     return "path_unresolved", f"Relative or bare command not resolved: {expanded}"
 
 
-def _detect_third_party_antivirus() -> str | None:
+def _detect_third_party_antivirus(
+    batch_context: PowerShellBatchContext | None = None,
+) -> str | None:
     """Return active non-Defender antivirus product name from root\\SecurityCenter2 if available."""
-    cmd = (
-        "Get-CimInstance -Namespace root\\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop "
-        "| Select-Object displayName, productState | ConvertTo-Json -Compress"
-    )
-    products, err = run_powershell_json(cmd, expect_list=True)
+    if batch_context is not None and batch_context.has("security_antivirus_products"):
+        if batch_context.is_ok("security_antivirus_products"):
+            products = batch_context.get("security_antivirus_products", expect_list=True)
+            err = None
+        else:
+            products = None
+            err = batch_context.error("security_antivirus_products")
+    else:
+        cmd = (
+            "Get-CimInstance -Namespace root\\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop "
+            "| Select-Object displayName, productState | ConvertTo-Json -Compress"
+        )
+        products, err = run_powershell_json(cmd, expect_list=True)
     if err is not None or not products:
         return None
     for prod in products:
@@ -167,16 +178,26 @@ def _detect_third_party_antivirus() -> str | None:
     return None
 
 
-def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
+def _collect_defender(
+    batch_context: PowerShellBatchContext | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    cmd = (
-        "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, "
-        "IsTamperProtected, AMServiceEnabled, AntivirusEnabled | ConvertTo-Json -Compress"
-    )
-    data, err = run_powershell_json(cmd, expect_list=False)
+    if batch_context is not None and batch_context.has("security_defender"):
+        if batch_context.is_ok("security_defender"):
+            data = batch_context.get("security_defender", expect_list=False)
+            err = None
+        else:
+            data = None
+            err = batch_context.error("security_defender")
+    else:
+        cmd = (
+            "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, "
+            "IsTamperProtected, AMServiceEnabled, AntivirusEnabled | ConvertTo-Json -Compress"
+        )
+        data, err = run_powershell_json(cmd, expect_list=False)
     if err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -211,7 +232,7 @@ def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
 
     # Real-Time Protection (strictly separate metric)
     if isinstance(rtp, bool):
-        third_party_av = _detect_third_party_antivirus() if not rtp else None
+        third_party_av = _detect_third_party_antivirus(batch_context=batch_context) if not rtp else None
         if rtp:
             rtp_status = MetricStatus.HEALTHY
             rtp_reason = ""
@@ -317,6 +338,7 @@ def _collect_defender() -> tuple[list[Metric], list[Alert], list[str]]:
 
 def _collect_scheduled_tasks(
     env: Mapping[str, str] | None = None,
+    batch_context: PowerShellBatchContext | None = None,
 ) -> tuple[list[Metric], list[Alert], list[str]]:
     metrics: list[Metric] = []
     alerts: list[Alert] = []
@@ -330,7 +352,15 @@ def _collect_scheduled_tasks(
         "[PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; Author=$_.Author; State=$_.State.ToString(); Actions=$acts } "
         "} | ConvertTo-Json -Depth 4 -Compress"
     )
-    tasks, err = run_powershell_json(task_cmd, expect_list=True)
+    if batch_context is not None and batch_context.has("security_scheduled_tasks"):
+        if batch_context.is_ok("security_scheduled_tasks"):
+            tasks = batch_context.get("security_scheduled_tasks", expect_list=True)
+            err = None
+        else:
+            tasks = None
+            err = batch_context.error("security_scheduled_tasks")
+    else:
+        tasks, err = run_powershell_json(task_cmd, expect_list=True)
     if err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -416,7 +446,9 @@ def _collect_scheduled_tasks(
     return metrics, alerts, errors
 
 
-def collect_security_tasks() -> CheckResult:
+def collect_security_tasks(
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
     """Run the read-only security_tasks collector."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
@@ -424,12 +456,12 @@ def collect_security_tasks() -> CheckResult:
     alerts: list[Alert] = []
     errors: list[str] = []
 
-    def_metrics, def_alerts, def_errors = _collect_defender()
+    def_metrics, def_alerts, def_errors = _collect_defender(batch_context=batch_context)
     metrics.extend(def_metrics)
     alerts.extend(def_alerts)
     errors.extend(def_errors)
 
-    task_metrics, task_alerts, task_errors = _collect_scheduled_tasks()
+    task_metrics, task_alerts, task_errors = _collect_scheduled_tasks(batch_context=batch_context)
     metrics.extend(task_metrics)
     alerts.extend(task_alerts)
     errors.extend(task_errors)

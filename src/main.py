@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -20,6 +21,11 @@ from src.collectors.hardware_smart import collect_hardware_smart
 from src.collectors.memory_startup import collect_memory_startup
 from src.collectors.os_servicing import collect_os_servicing
 from src.collectors.power_stability import collect_power_stability
+from src.collectors.powershell_batch import (
+    PowerShellBatchContext,
+    get_default_batch_queries,
+    run_powershell_batch,
+)
 from src.collectors.security_tasks import collect_security_tasks
 from src.collectors.storage_hygiene import collect_storage_hygiene
 from src.config import (
@@ -97,16 +103,57 @@ def _default_collectors() -> list[tuple[str, CollectorFn]]:
     ]
 
 
+def _accepts_batch_context(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "batch_context" in params
+
+
+def _execute_powershell_batch(
+    selected_names: Sequence[str],
+) -> PowerShellBatchContext | None:
+    try:
+        has_battery = psutil.sensors_battery() is not None
+    except OSError:
+        has_battery = True
+    elevated = _is_running_as_admin()
+    queries = get_default_batch_queries(
+        include_battery=has_battery,
+        include_admin_queries=elevated,
+        collectors=selected_names,
+    )
+    if not queries:
+        return None
+    return run_powershell_batch(queries)
+
+
 def run_collectors(
     collectors: Sequence[tuple[str, CollectorFn]] | None = None,
+    *,
+    batch_context: PowerShellBatchContext | None = None,
+    use_batch: bool = True,
+    timings_out: dict[str, int] | None = None,
 ) -> list[CheckResult]:
-    """Execute each read-only collector with isolated error handling."""
+    """Execute each read-only collector with isolated error handling and shared PS batching."""
     selected = _default_collectors() if collectors is None else list(collectors)
+    active_batch = batch_context
+    if active_batch is None and use_batch:
+        batchable_names = [name for name, fn in selected if _accepts_batch_context(fn)]
+        if batchable_names:
+            active_batch = _execute_powershell_batch(batchable_names)
+    if timings_out is not None and active_batch is not None and active_batch.timings:
+        timings_out.update(active_batch.timings)
+
     results: list[CheckResult] = []
     for name, fn in selected:
         started = time.perf_counter()
         try:
-            result = fn()
+            if active_batch is not None and _accepts_batch_context(fn):
+                result = fn(batch_context=active_batch)  # type: ignore[call-arg]
+            else:
+                result = fn()
             results.append(result)
         except Exception as exc:  # noqa: BLE001 — deliberate collector isolation boundary
             duration_ms = int((time.perf_counter() - started) * 1000)
@@ -270,14 +317,22 @@ def _is_running_as_admin() -> bool:
     return is_running_as_admin()
 
 
-def _build_snapshot(mode: str, results: list[CheckResult]) -> dict[str, Any]:
-    return {
+def _build_snapshot(
+    mode: str,
+    results: list[CheckResult],
+    *,
+    batch_timings: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "collected_at": utc_now_iso(),
         "mode": mode,
         "is_admin": _is_running_as_admin(),
         "collectors": [res.to_dict() for res in results],
     }
+    if batch_timings:
+        snapshot["batch_timings"] = dict(batch_timings)
+    return snapshot
 
 
 def _utc_filename_stamp() -> str:
@@ -644,8 +699,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if preflight_report.verdict == "FIX THIS FIRST" else 0
 
     if args.portable_audit:
-        results = run_collectors()
-        snapshot = _build_snapshot("portable_audit", results)
+        batch_timings: dict[str, int] = {}
+        results = run_collectors(timings_out=batch_timings)
+        snapshot = _build_snapshot("portable_audit", results, batch_timings=batch_timings)
         analysis = analyze_snapshot(snapshot)
         if args.output_json:
             print(json.dumps({"snapshot": snapshot, "analysis": analysis.to_dict()}, indent=2))
@@ -660,8 +716,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.init:
-        results = run_collectors()
-        snapshot = _build_snapshot("init", results)
+        batch_timings = {}
+        results = run_collectors(timings_out=batch_timings)
+        snapshot = _build_snapshot("init", results, batch_timings=batch_timings)
         analysis = analyze_snapshot(snapshot)
         has_critical = (
             analysis.health.status == "critical"
@@ -715,8 +772,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(defer_msg)
             return 0
 
-        results = run_collectors()
-        snapshot = _build_snapshot("run", results)
+        batch_timings = {}
+        results = run_collectors(timings_out=batch_timings)
+        snapshot = _build_snapshot("run", results, batch_timings=batch_timings)
         notes = list(cfg_warnings)
 
         baseline, baseline_recovery = load_baseline(data_dir=data_dir)
@@ -767,6 +825,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         updated_state["last_run_at"] = snapshot["collected_at"]
         updated_state["baseline_present"] = baseline is not None
         updated_state["last_collectors"] = {r.module: r.status.value for r in results}
+        if batch_timings:
+            updated_state["last_batch_timings"] = dict(batch_timings)
         save_state(updated_state, data_dir=data_dir)
 
         if args.output_json:
@@ -790,8 +850,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             history_for_trends = prior_history[:-1]
             source_note = "Exported from latest snapshot in data/history/."
         else:
-            results = run_collectors()
-            snapshot = _build_snapshot("bundle", results)
+            batch_timings = {}
+            results = run_collectors(timings_out=batch_timings)
+            snapshot = _build_snapshot("bundle", results, batch_timings=batch_timings)
             history_for_trends = []
             source_note = "Collected fresh read-only snapshot for bundle export."
 

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.models import (
     Alert,
     AlertCategory,
@@ -254,7 +255,10 @@ def _query_structured_events(log_name: str, provider: str, extra_filter: str) ->
     return run_powershell_json(cmd, expect_list=True)
 
 
-def collect_os_servicing(now_utc: datetime | None = None) -> CheckResult:
+def collect_os_servicing(
+    now_utc: datetime | None = None,
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
     """Run the read-only os_servicing collector."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
@@ -372,7 +376,15 @@ def collect_os_servicing(now_utc: datetime | None = None) -> CheckResult:
         )
 
     # 2. Resolution-aware 7-day Windows Update events (ID 19 Succeeded vs IDs 20,25 Failed)
-    wu_events, wu_err = _query_windows_update_events()
+    if batch_context is not None and batch_context.has("os_windows_update_events"):
+        if batch_context.is_ok("os_windows_update_events"):
+            wu_events = batch_context.get("os_windows_update_events", expect_list=True)
+            wu_err = None
+        else:
+            wu_events = None
+            wu_err = batch_context.error("os_windows_update_events")
+    else:
+        wu_events, wu_err = _query_windows_update_events()
     if wu_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -638,11 +650,19 @@ def collect_os_servicing(now_utc: datetime | None = None) -> CheckResult:
                 )
 
     # 3. Structured 7-day CBS / Servicing error events
-    cbs_events, cbs_err = _query_structured_events(
-        log_name="Setup",
-        provider="Microsoft-Windows-Servicing",
-        extra_filter="Level=@(1,2);",
-    )
+    if batch_context is not None and batch_context.has("os_cbs_events"):
+        if batch_context.is_ok("os_cbs_events"):
+            cbs_events = batch_context.get("os_cbs_events", expect_list=True)
+            cbs_err = None
+        else:
+            cbs_events = None
+            cbs_err = batch_context.error("os_cbs_events")
+    else:
+        cbs_events, cbs_err = _query_structured_events(
+            log_name="Setup",
+            provider="Microsoft-Windows-Servicing",
+            extra_filter="Level=@(1,2);",
+        )
     if cbs_err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED

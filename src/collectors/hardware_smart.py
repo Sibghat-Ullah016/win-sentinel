@@ -11,6 +11,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.collectors.storage_hygiene import _get_volume_free_bytes, collect_efi_free_mb
 from src.models import (
     Alert,
@@ -1487,8 +1488,40 @@ def _derive_hardware_metric_alerts(metrics: list[Metric]) -> list[Alert]:
     return alerts
 
 
-def collect_hardware_smart() -> CheckResult:
-    """Run the read-only hardware_smart collector using an isolated batched CIM query."""
+_HARDWARE_BATCH_KEYS: tuple[str, ...] = (
+    "hardware_physical_disks",
+    "hardware_reliability_counters",
+    "hardware_battery_static",
+    "hardware_battery_full",
+    "hardware_thermal",
+    "hardware_cpu_perf",
+    "hardware_bios",
+    "hardware_drivers",
+    "hardware_tpm",
+    "hardware_secure_boot",
+)
+
+
+def _batch_prefetch(
+    batch_context: PowerShellBatchContext | None,
+    key: str,
+    *,
+    expect_list: bool = False,
+) -> tuple[Any, str | None] | None:
+    if batch_context is None or not batch_context.has(key):
+        return None
+    if batch_context.is_ok(key):
+        raw = batch_context.get(key, expect_list=expect_list)
+        if expect_list:
+            return _as_dict_list(raw), None
+        return raw, None
+    return None, batch_context.error(key)
+
+
+def collect_hardware_smart(
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
+    """Run the read-only hardware_smart collector using shared or isolated batched CIM queries."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
     metrics: list[Metric] = []
@@ -1501,59 +1534,91 @@ def collect_hardware_smart() -> CheckResult:
         has_battery = True
 
     elevated = is_admin()
-    batch, batch_err = _fetch_hardware_cim_batch(
-        include_battery=has_battery,
-        include_admin_queries=elevated,
+    has_shared_batch = batch_context is not None and any(
+        batch_context.has(k) for k in _HARDWARE_BATCH_KEYS
     )
-    if isinstance(batch, dict):
-        disk_err = str(batch.get("DiskError") or "").strip() or None
-        rel_err = str(batch.get("ReliabilityError") or "").strip() or None
-        batt_static_err = str(batch.get("BatteryStaticError") or "").strip() or None
-        batt_full_err = str(batch.get("BatteryFullError") or "").strip() or None
-        thermal_err_in = str(batch.get("ThermalError") or "").strip() or None
-        cpu_err_in = str(batch.get("CpuPerfError") or "").strip() or None
-        bios_err_in = str(batch.get("BiosError") or "").strip() or None
-        drv_err_in = str(batch.get("DriversError") or "").strip() or None
-        tpm_err_in = str(batch.get("TpmError") or "").strip() or None
-        sb_err_in = str(batch.get("SecureBootError") or "").strip() or None
 
+    if has_shared_batch:
         disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
-            prefetched_disks=(_as_dict_list(batch.get("PhysicalDisks")), disk_err),
-            prefetched_counters=(_as_dict_list(batch.get("ReliabilityCounters")), rel_err),
+            prefetched_disks=_batch_prefetch(batch_context, "hardware_physical_disks", expect_list=True),
+            prefetched_counters=_batch_prefetch(
+                batch_context, "hardware_reliability_counters", expect_list=True
+            ),
             include_admin_queries=elevated,
         )
         batt_metrics, batt_alerts, batt_errors = _collect_battery(
-            prefetched_static=(_as_dict_list(batch.get("BatteryStatic")), batt_static_err),
-            prefetched_full=(_as_dict_list(batch.get("BatteryFull")), batt_full_err),
+            prefetched_static=_batch_prefetch(batch_context, "hardware_battery_static", expect_list=True),
+            prefetched_full=_batch_prefetch(batch_context, "hardware_battery_full", expect_list=True),
         )
         thermal_metric, thermal_err = _collect_thermal(
-            prefetched=(_as_dict_list(batch.get("Thermal")), thermal_err_in),
+            prefetched=_batch_prefetch(batch_context, "hardware_thermal", expect_list=True),
         )
         cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling(
-            prefetched=(batch.get("CpuPerf"), cpu_err_in),
+            prefetched=_batch_prefetch(batch_context, "hardware_cpu_perf", expect_list=False),
         )
         bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers(
-            prefetched_bios=(batch.get("Bios"), bios_err_in),
-            prefetched_drivers=(_as_dict_list(batch.get("Drivers")), drv_err_in),
+            prefetched_bios=_batch_prefetch(batch_context, "hardware_bios", expect_list=False),
+            prefetched_drivers=_batch_prefetch(batch_context, "hardware_drivers", expect_list=True),
         )
         sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
-            prefetched_tpm=(batch.get("Tpm"), tpm_err_in),
-            prefetched_sb=(batch.get("SecureBoot"), sb_err_in),
+            prefetched_tpm=_batch_prefetch(batch_context, "hardware_tpm", expect_list=False),
+            prefetched_sb=_batch_prefetch(batch_context, "hardware_secure_boot", expect_list=False),
             include_admin_queries=elevated,
         )
     else:
-        if batch_err:
-            errors.append(f"Batched hardware CIM query failed (falling back): {batch_err}")
-        disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
+        batch, batch_err = _fetch_hardware_cim_batch(
+            include_battery=has_battery,
             include_admin_queries=elevated,
         )
-        batt_metrics, batt_alerts, batt_errors = _collect_battery()
-        thermal_metric, thermal_err = _collect_thermal()
-        cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
-        bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
-        sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
-            include_admin_queries=elevated,
-        )
+        if isinstance(batch, dict):
+            disk_err = str(batch.get("DiskError") or "").strip() or None
+            rel_err = str(batch.get("ReliabilityError") or "").strip() or None
+            batt_static_err = str(batch.get("BatteryStaticError") or "").strip() or None
+            batt_full_err = str(batch.get("BatteryFullError") or "").strip() or None
+            thermal_err_in = str(batch.get("ThermalError") or "").strip() or None
+            cpu_err_in = str(batch.get("CpuPerfError") or "").strip() or None
+            bios_err_in = str(batch.get("BiosError") or "").strip() or None
+            drv_err_in = str(batch.get("DriversError") or "").strip() or None
+            tpm_err_in = str(batch.get("TpmError") or "").strip() or None
+            sb_err_in = str(batch.get("SecureBootError") or "").strip() or None
+
+            disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
+                prefetched_disks=(_as_dict_list(batch.get("PhysicalDisks")), disk_err),
+                prefetched_counters=(_as_dict_list(batch.get("ReliabilityCounters")), rel_err),
+                include_admin_queries=elevated,
+            )
+            batt_metrics, batt_alerts, batt_errors = _collect_battery(
+                prefetched_static=(_as_dict_list(batch.get("BatteryStatic")), batt_static_err),
+                prefetched_full=(_as_dict_list(batch.get("BatteryFull")), batt_full_err),
+            )
+            thermal_metric, thermal_err = _collect_thermal(
+                prefetched=(_as_dict_list(batch.get("Thermal")), thermal_err_in),
+            )
+            cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling(
+                prefetched=(batch.get("CpuPerf"), cpu_err_in),
+            )
+            bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers(
+                prefetched_bios=(batch.get("Bios"), bios_err_in),
+                prefetched_drivers=(_as_dict_list(batch.get("Drivers")), drv_err_in),
+            )
+            sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
+                prefetched_tpm=(batch.get("Tpm"), tpm_err_in),
+                prefetched_sb=(batch.get("SecureBoot"), sb_err_in),
+                include_admin_queries=elevated,
+            )
+        else:
+            if batch_err:
+                errors.append(f"Batched hardware CIM query failed (falling back): {batch_err}")
+            disk_metrics, disk_alerts, disk_errors = _collect_storage_reliability(
+                include_admin_queries=elevated,
+            )
+            batt_metrics, batt_alerts, batt_errors = _collect_battery()
+            thermal_metric, thermal_err = _collect_thermal()
+            cpu_throttle_metric, cpu_throttle_err = _collect_cpu_throttling()
+            bios_drv_metrics, bios_drv_errors = _collect_bios_and_drivers()
+            sec_metrics, sec_errors = _collect_tpm_and_secure_boot(
+                include_admin_queries=elevated,
+            )
 
     metrics.extend(disk_metrics)
     alerts.extend(disk_alerts)

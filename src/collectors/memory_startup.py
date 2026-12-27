@@ -13,6 +13,7 @@ from typing import Any
 import psutil
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
+from src.collectors.powershell_batch import PowerShellBatchContext
 from src.models import (
     Alert,
     AlertCategory,
@@ -374,7 +375,9 @@ def _read_onedrive_startup_approved(
     return True, MetricStatus.HEALTHY, "Registered in HKCU Run"
 
 
-def collect_memory_startup() -> CheckResult:
+def collect_memory_startup(
+    batch_context: PowerShellBatchContext | None = None,
+) -> CheckResult:
     """Run the read-only memory_startup collector."""
     started = time.perf_counter()
     collected_at = utc_now_iso()
@@ -530,7 +533,15 @@ def collect_memory_startup() -> CheckResult:
         "[PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; Author=$_.Author; State=$_.State.ToString(); Execute=$exec } "
         "} | ConvertTo-Json -Compress"
     )
-    logon_data, logon_err = run_powershell_json(logon_cmd, expect_list=True)
+    if batch_context is not None and batch_context.has("memory_logon_tasks"):
+        if batch_context.is_ok("memory_logon_tasks"):
+            logon_data = batch_context.get("memory_logon_tasks", expect_list=True)
+            logon_err = None
+        else:
+            logon_data = None
+            logon_err = batch_context.error("memory_logon_tasks")
+    else:
+        logon_data, logon_err = run_powershell_json(logon_cmd, expect_list=True)
     if logon_err is not None:
         logon_status = (
             MetricStatus.PERMISSION_DENIED
