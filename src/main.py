@@ -34,7 +34,12 @@ from src.config import (
     MIN_FREE_PERCENT,
     PS_MAX_OUTPUT_BYTES,
     PS_TIMEOUT_SEC,
+    format_user_config,
     get_allowlisted_culprit_targets,
+    get_config_path,
+    load_user_config,
+    reset_user_config,
+    set_user_config_value,
 )
 from src.models import AlertSeverity, CheckResult, ModuleStatus, SCHEMA_VERSION, utc_now_iso
 from src.notifier import send_windows_toast
@@ -171,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run a fast read-only Windows Update pre-flight safety check (C: space, EFI, reboot, power, Defender).",
     )
+    mode.add_argument(
+        "--config",
+        nargs="+",
+        metavar="ACTION",
+        help="View or update user preferences in data/config.json: --config show | --config set <key>=<value> | --config reset.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -303,21 +314,34 @@ def _next_report_paths(
 def _format_run_terminal_summary(
     snapshot: dict[str, Any],
     analysis: Any,
-    md_path: Path,
-    html_path: Path,
+    md_path: Path | None,
+    html_path: Path | None,
 ) -> str:
     verdict_label, _cls, _summary = compute_verdict(snapshot, analysis)
     local_time = format_local_short_timestamp(snapshot.get("collected_at"))
     cov = analysis.coverage
     drift_labels = ", ".join(d.label for d in analysis.config_drift[:4])
     drift_detail = f" ({drift_labels})" if drift_labels else ""
+    if html_path is not None and md_path is not None:
+        report_line = f"HTML Report: {html_path} | Markdown: {md_path.name}"
+        tip_line = "Tip: Open the HTML report in your browser (or pass --open) for full interactive details."
+    elif html_path is not None:
+        report_line = f"HTML Report: {html_path}"
+        tip_line = "Tip: Open the HTML report in your browser (or pass --open) for full interactive details."
+    elif md_path is not None:
+        report_line = f"Markdown Report: {md_path}"
+        tip_line = "Tip: Set report_format=both (or html) via --config set to also generate interactive HTML reports."
+    else:
+        report_line = "Report: none"
+        tip_line = ""
     lines = [
         f"win-sentinel | Verdict: {verdict_label} | {local_time}",
         f"Health Assessment: {analysis.health.status} | Stability Assessment: {analysis.stability.status} | Coverage: {cov.collectors_completed}/{cov.collectors_total} collectors, {cov.metrics_available}/{cov.metrics_total} metrics",
         f"Configuration Drift: {len(analysis.config_drift)}{drift_detail} | Active Alerts: {len(analysis.active_alerts)} | New Startup Bloat: {len(analysis.new_startup_items)}",
-        f"HTML Report: {html_path} | Markdown: {md_path.name}",
-        "Tip: Open the HTML report in your browser (or pass --open) for full interactive details.",
+        report_line,
     ]
+    if tip_line:
+        lines.append(tip_line)
     return "\n".join(lines)
 
 
@@ -402,6 +426,7 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
             args.bundle,
             args.why_slow,
             args.preflight,
+            bool(args.config),
         )
     ):
         parser.error("--dry-run can only be used standalone or with --fix-safe / --clean-preview")
@@ -414,6 +439,16 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
 
     if args.output_json and (args.fix_safe or args.clean_preview) and not args.dry_run:
         parser.error("--json with --fix-safe or --clean-preview requires --dry-run (non-interactive preview)")
+
+    if args.config:
+        action = args.config[0].strip().lower()
+        if action in ("show", "reset") and len(args.config) != 1:
+            parser.error(f"--config {action} takes no additional arguments")
+        elif action == "set":
+            if len(args.config) != 2 or "=" not in args.config[1]:
+                parser.error("--config set requires a single <key>=<value> argument")
+        elif action not in ("show", "reset"):
+            parser.error("--config expects: show | set <key>=<value> | reset")
 
 
 def _load_history_payloads(
@@ -432,7 +467,10 @@ def _load_history_payloads(
     return payloads, recoveries
 
 
-def _should_defer_for_battery(force: bool) -> tuple[bool, str]:
+def _should_defer_for_battery(
+    force: bool,
+    min_battery_pct: float = MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN,
+) -> tuple[bool, str]:
     if force:
         return False, ""
     try:
@@ -441,14 +479,54 @@ def _should_defer_for_battery(force: bool) -> tuple[bool, str]:
         return False, ""
     if batt is None:
         return False, ""
-    if not batt.power_plugged and float(batt.percent) < MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:
+    if not batt.power_plugged and float(batt.percent) < min_battery_pct:
         return (
             True,
             f"Deferred scheduled run: system is unplugged on low battery "
-            f"(< {MIN_BATTERY_PERCENT_FOR_SCHEDULED_RUN:.0f}%, currently {float(batt.percent):.1f}%). "
+            f"(< {min_battery_pct:.0f}%, currently {float(batt.percent):.1f}%). "
             "Re-run with --force to override.",
         )
     return False, ""
+
+
+def _run_config_cli(config_args: Sequence[str], *, data_dir: Path, output_json: bool) -> int:
+    action = config_args[0].strip().lower()
+    try:
+        if action == "show":
+            cfg, warnings = load_user_config(data_dir=data_dir)
+            for warn in warnings:
+                print(f"Warning: {warn}", file=sys.stderr)
+            if output_json:
+                print(json.dumps(cfg.to_dict(), indent=2))
+            else:
+                print(format_user_config(cfg, get_config_path(data_dir)))
+            return 0
+
+        if action == "set":
+            key, raw_value = config_args[1].split("=", 1)
+            cfg, saved_path, clamp_note = set_user_config_value(key, raw_value, data_dir=data_dir)
+            if clamp_note:
+                print(f"Note: '{key.strip()}' was {clamp_note}.", file=sys.stderr)
+            if output_json:
+                print(json.dumps(cfg.to_dict(), indent=2))
+            else:
+                effective = cfg.to_dict()[key.strip()]
+                display_val = str(effective).lower() if isinstance(effective, bool) else str(effective)
+                print(f"Updated {key.strip()} = {display_val} in {saved_path}")
+            return 0
+
+        if action == "reset":
+            cfg, saved_path = reset_user_config(data_dir=data_dir)
+            if output_json:
+                print(json.dumps(cfg.to_dict(), indent=2))
+            else:
+                print(f"Reset configuration to defaults in {saved_path}")
+                print(format_user_config(cfg, saved_path))
+            return 0
+    except ValueError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 1
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -466,6 +544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.fix_safe,
             args.clean_preview,
             args.preflight,
+            bool(args.config),
         )
     )
     _validate_cli_args(parser, args)
@@ -474,7 +553,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             print(format_dry_run(data_dir))
             return 0
-        parser.error("one of the mode arguments (--run, --init, --portable-audit, --bundle, --why-slow, --fix-safe, --clean-preview, --preflight, --dry-run) is required")
+        parser.error(
+            "one of the mode arguments (--run, --init, --portable-audit, --bundle, --why-slow, "
+            "--fix-safe, --clean-preview, --preflight, --config, --dry-run) is required"
+        )
+
+    if args.config:
+        return _run_config_cli(args.config, data_dir=data_dir, output_json=args.output_json)
 
     if args.why_slow:
         diag = collect_why_slow()
@@ -609,7 +694,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.run:
-        deferred, defer_msg = _should_defer_for_battery(force=args.force)
+        user_cfg, cfg_warnings = load_user_config(data_dir=data_dir)
+        deferred, defer_msg = _should_defer_for_battery(
+            force=args.force,
+            min_battery_pct=float(user_cfg.battery_deferral_pct),
+        )
         if deferred:
             if args.output_json:
                 print(
@@ -628,7 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         results = run_collectors()
         snapshot = _build_snapshot("run", results)
-        notes = []
+        notes = list(cfg_warnings)
 
         baseline, baseline_recovery = load_baseline(data_dir=data_dir)
         if baseline_recovery:
@@ -654,11 +743,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         reports_dir = data_dir / "reports"
         md_target, html_target = _next_report_paths(reports_dir)
-        md_report = render_markdown_report(snapshot, notes=notes, analysis=analysis)
-        html_report = render_html_report(snapshot, notes=notes, analysis=analysis)
-        md_path = atomic_write_text(md_target, md_report + "\n")
-        html_path = atomic_write_text(html_target, html_report)
-        _prune_old_reports(reports_dir, max_keep=MAX_REPORT_FILES)
+        md_path: Path | None = None
+        html_path: Path | None = None
+        if user_cfg.report_format in ("md", "both"):
+            md_report = render_markdown_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                redact=user_cfg.redact_markdown,
+            )
+            md_path = atomic_write_text(md_target, md_report + "\n")
+        if user_cfg.report_format in ("html", "both"):
+            html_report = render_html_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                theme=user_cfg.theme,
+            )
+            html_path = atomic_write_text(html_target, html_report)
+        _prune_old_reports(reports_dir, max_keep=user_cfg.retention_count)
 
         updated_state = dict(analysis.updated_state)
         updated_state["last_run_at"] = snapshot["collected_at"]
@@ -672,9 +775,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(_format_run_terminal_summary(snapshot, analysis, md_path, html_path))
 
         if args.notify:
-            send_windows_toast(analysis, html_path.name)
+            report_name = html_path.name if html_path is not None else (md_path.name if md_path is not None else "")
+            send_windows_toast(analysis, report_name)
 
-        if args.open_report:
+        if args.open_report and html_path is not None:
             webbrowser.open(html_path.resolve().as_uri())
         return 0
 

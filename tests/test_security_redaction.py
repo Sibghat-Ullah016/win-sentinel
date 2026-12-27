@@ -2292,3 +2292,60 @@ class TestDataDirSymlinkGuards:
         assert sym_old.exists(), "Symlinked report file must not be unlinked"
         assert not norm_old.exists(), "Oldest normal report file should be pruned"
         assert norm_new.exists(), "Newest report file should be retained"
+
+
+class TestZeroNetworkAstGuard:
+    FORBIDDEN_NETWORK_MODULES: frozenset[str] = frozenset(
+        {
+            "urllib",
+            "urllib3",
+            "requests",
+            "http",
+            "socket",
+            "ftplib",
+            "smtplib",
+            "aiohttp",
+            "httpx",
+            "websockets",
+            "xmlrpc",
+        }
+    )
+
+    def test_src_tree_has_zero_networking_imports(self) -> None:
+        import ast
+
+        src_root = Path(__file__).resolve().parent.parent / "src"
+        py_files = sorted(src_root.rglob("*.py"))
+        assert len(py_files) >= 10, f"Expected Python source files under {src_root}"
+
+        violations: list[str] = []
+        for py_file in py_files:
+            rel_path = py_file.relative_to(src_root.parent)
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_level = alias.name.split(".")[0]
+                        if top_level in self.FORBIDDEN_NETWORK_MODULES:
+                            violations.append(f"{rel_path}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        top_level = node.module.split(".")[0]
+                        if top_level in self.FORBIDDEN_NETWORK_MODULES:
+                            violations.append(f"{rel_path}:{node.lineno}: from {node.module} import ...")
+                elif isinstance(node, ast.Call):
+                    func_name = ""
+                    if isinstance(node.func, ast.Name):
+                        func_name = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        func_name = node.func.attr
+                    if func_name in ("__import__", "import_module") and node.args:
+                        first_arg = node.args[0]
+                        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                            top_level = first_arg.value.split(".")[0]
+                            if top_level in self.FORBIDDEN_NETWORK_MODULES:
+                                violations.append(
+                                    f"{rel_path}:{node.lineno}: {func_name}({first_arg.value!r})"
+                                )
+
+        assert violations == [], "Forbidden networking imports found in src/:\n" + "\n".join(violations)

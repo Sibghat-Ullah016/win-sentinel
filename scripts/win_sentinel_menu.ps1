@@ -142,6 +142,86 @@ exit `$rc
     }
 }
 
+function Show-SettingsMenu {
+    while ($true) {
+        Write-Host ""
+        Write-Host "============================================================" -ForegroundColor Cyan
+        Write-Host "   win-sentinel - Settings / Preferences (--config)         " -ForegroundColor Cyan
+        Write-Host "============================================================" -ForegroundColor Cyan
+        Invoke-Sentinel -Arguments @("--config", "show")
+        Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+        Write-Host "  [1] Set Report Format         (html | md | both)" -ForegroundColor White
+        Write-Host "  [2] Set Auto-Open HTML        (true | false)" -ForegroundColor White
+        Write-Host "  [3] Set Report Theme          (auto | dark | light)" -ForegroundColor White
+        Write-Host "  [4] Set Battery Deferral %    (5..80)" -ForegroundColor White
+        Write-Host "  [5] Set Report Retention      (5..365)" -ForegroundColor White
+        Write-Host "  [6] Set Redact Local Markdown (true | false)" -ForegroundColor White
+        Write-Host "  [7] Reset All Settings to Defaults" -ForegroundColor Yellow
+        Write-Host "  [0] Back to Main Menu" -ForegroundColor DarkGray
+        Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+
+        $rawSetting = Read-MenuInput -Prompt "Select a setting (0-7)"
+        if ($null -eq $rawSetting) {
+            return
+        }
+        $settingChoice = ([string]$rawSetting).Trim()
+        Write-Host ""
+
+        switch ($settingChoice) {
+            "1" {
+                $val = Read-MenuInput -Prompt "Enter report_format (html / md / both)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("report_format={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "2" {
+                $val = Read-MenuInput -Prompt "Enter auto_open (true / false)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("auto_open={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "3" {
+                $val = Read-MenuInput -Prompt "Enter theme (auto / dark / light)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("theme={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "4" {
+                $val = Read-MenuInput -Prompt "Enter battery_deferral_pct (5-80)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("battery_deferral_pct={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "5" {
+                $val = Read-MenuInput -Prompt "Enter retention_count (5-365)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("retention_count={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "6" {
+                $val = Read-MenuInput -Prompt "Enter redact_markdown (true / false)"
+                if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                    Invoke-Sentinel -Arguments @("--config", "set", ("redact_markdown={0}" -f ([string]$val).Trim()))
+                }
+            }
+            "7" {
+                $confirmReset = Read-MenuInput -Prompt "Reset all settings in config.json to defaults? [y/N]"
+                if ($null -ne $confirmReset -and ([string]$confirmReset).Trim().ToLowerInvariant() -in @("y", "yes")) {
+                    Invoke-Sentinel -Arguments @("--config", "reset")
+                } else {
+                    Write-Host "Reset cancelled." -ForegroundColor DarkGray
+                }
+            }
+            "0" {
+                return
+            }
+            default {
+                Write-Host "Invalid selection '$settingChoice'. Please enter a number from 0 to 7." -ForegroundColor Red
+            }
+        }
+    }
+}
+
 while ($true) {
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Cyan
@@ -156,10 +236,11 @@ while ($true) {
     Write-Host "  [7] Update Baseline                         (--init)" -ForegroundColor White
     Write-Host "  [8] Export Redacted Bundle                  (--bundle)" -ForegroundColor White
     Write-Host "  [9] Open Latest HTML Report                 (data\reports\*.html)" -ForegroundColor White
+    Write-Host " [10] Settings / Preferences                  (--config)" -ForegroundColor White
     Write-Host "  [0] Exit" -ForegroundColor DarkGray
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
 
-    $rawChoice = Read-MenuInput -Prompt "Select an option (0-9)"
+    $rawChoice = Read-MenuInput -Prompt "Select an option (0-10)"
     if ($null -eq $rawChoice) {
         Write-Host "Input stream closed. Exiting." -ForegroundColor DarkGray
         break
@@ -218,12 +299,15 @@ while ($true) {
         "9" {
             Open-LatestHtmlReport -RepoRootPath $RepoRoot
         }
+        "10" {
+            Show-SettingsMenu
+        }
         "0" {
             Write-Host "Goodbye." -ForegroundColor DarkGray
             break
         }
         default {
-            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 9." -ForegroundColor Red
+            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 10." -ForegroundColor Red
         }
     }
 

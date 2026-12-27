@@ -5,8 +5,8 @@ import hashlib
 import html
 import json
 import os
+import platform
 import re
-import socket
 import tempfile
 import zipfile
 from collections.abc import Sequence
@@ -503,12 +503,17 @@ def _resolve_identity(
         if computer_name.strip():
             hosts.append(computer_name.strip())
     else:
+        computer_env = os.environ.get("COMPUTERNAME", "").strip()
+        node_name = platform.node().strip()
+        dns_domain = os.environ.get("USERDNSDOMAIN", "").strip()
+        base_host = computer_env or node_name
+        fqdn_candidate = f"{base_host}.{dns_domain}" if (base_host and dns_domain) else ""
         for raw_host in (
-            os.environ.get("COMPUTERNAME", ""),
-            socket.gethostname(),
-            socket.getfqdn(),
+            computer_env,
+            node_name,
+            fqdn_candidate,
             os.environ.get("USERDOMAIN", ""),
-            os.environ.get("USERDNSDOMAIN", ""),
+            dns_domain,
         ):
             cleaned = (raw_host or "").strip()
             if cleaned and cleaned.lower() not in {"localhost", "workgroup"}:
@@ -758,10 +763,46 @@ def render_markdown_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
     analysis: AnalysisReport | dict[str, Any] | None = None,
+    *,
+    redact: bool = True,
+    username: str | None = None,
+    computer_name: str | None = None,
+    strict_ipv4: bool = False,
 ) -> str:
-    """Render a structured, readable local Markdown diagnostic report."""
-    analysis_dict = _normalize_analysis(analysis)
-    collectors_list = snapshot["collectors"]
+    """Render a structured, readable local Markdown diagnostic report (redacted by default)."""
+    if redact:
+        safe_snapshot = redact_payload(
+            snapshot,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=strict_ipv4,
+        )
+        raw_analysis = _normalize_analysis(analysis)
+        analysis_dict = (
+            redact_payload(
+                raw_analysis,
+                username=username,
+                computer_name=computer_name,
+                strict_ipv4=strict_ipv4,
+            )
+            if raw_analysis is not None
+            else None
+        )
+        safe_notes = [
+            redact_text(
+                str(n),
+                username=username,
+                computer_name=computer_name,
+                redact_ipv4=strict_ipv4,
+            )
+            for n in notes
+        ]
+    else:
+        safe_snapshot = snapshot
+        analysis_dict = _normalize_analysis(analysis)
+        safe_notes = [str(n) for n in notes]
+
+    collectors_list = safe_snapshot["collectors"]
     has_perm_denied = _has_permission_denied_metrics(collectors_list)
 
     if analysis_dict is not None:
@@ -786,15 +827,15 @@ def render_markdown_report(
             f"`{available_metrics}/{total_metrics}` metrics available"
         )
 
-    collected_display = format_display_timestamp(snapshot.get("collected_at"))
+    collected_display = format_display_timestamp(safe_snapshot.get("collected_at"))
     lines = [
-        f"# win-sentinel Audit Report (`{snapshot['mode']}`)",
+        f"# win-sentinel Audit Report (`{safe_snapshot['mode']}`)",
         "",
         f"- **Collected:** {collected_display}",
-        f"- **Schema Version:** `{snapshot['schema_version']}`",
+        f"- **Schema Version:** `{safe_snapshot['schema_version']}`",
         f"- **Collection Coverage:** {coverage_line}",
     ]
-    for note in notes:
+    for note in safe_notes:
         lines.append(f"- **Note:** {note}")
 
     if analysis_dict is not None:
@@ -825,7 +866,7 @@ def render_markdown_report(
                 lines.append(f"> {_ADMIN_UNLOCK_TIP}")
 
         baseline_status = analysis_dict.get("baseline_status", "no_baseline")
-        if snapshot["mode"] == "run" or baseline_status != "no_baseline":
+        if safe_snapshot["mode"] == "run" or baseline_status != "no_baseline":
             lines.extend(["", f"## Configuration Drift Observations (`{baseline_status}`)"])
             baseline_note_display = _format_embedded_timestamps(
                 str(analysis_dict.get("baseline_note", "")),
@@ -940,7 +981,49 @@ def render_markdown_report(
     return "\n".join(lines)
 
 
-_HTML_CSS = """
+_HTML_DARK_VARS = """
+  --bg: #121417;
+  --surface: #181b20;
+  --surface-alt: #1e2229;
+  --border: #2b313b;
+  --border-strong: #3a424f;
+  --text: #e6e8ec;
+  --muted: #9aa3b2;
+  --accent: #7aa2f7;
+  --accent-soft: rgba(122, 162, 247, 0.12);
+  --ok-bg: rgba(34, 197, 94, 0.12);
+  --ok-fg: #86efac;
+  --ok-border: rgba(34, 197, 94, 0.35);
+  --ok-accent: #22c55e;
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-fg: #fcd34d;
+  --warn-border: rgba(245, 158, 11, 0.35);
+  --warn-accent: #f59e0b;
+  --crit-bg: rgba(239, 68, 68, 0.13);
+  --crit-fg: #fca5a5;
+  --crit-border: rgba(239, 68, 68, 0.35);
+  --crit-accent: #ef4444;
+  --info-bg: rgba(56, 189, 248, 0.12);
+  --info-fg: #7dd3fc;
+  --info-border: rgba(56, 189, 248, 0.32);
+  --info-accent: #38bdf8;
+  --admin-yes-bg: rgba(245, 158, 11, 0.14);
+  --admin-yes-fg: #f5d08a;
+  --admin-yes-border: rgba(245, 158, 11, 0.35);
+  --muted-bg: #242933;
+  --muted-fg: #b6becb;
+  --code-bg: #101318;
+  --code-bar: #1a1f27;
+  --code-fg: #e6e8ec;
+  --inline-code-bg: #252b35;
+  --callout-code-bg: rgba(255, 255, 255, 0.08);
+  --row-crit-bg: rgba(239, 68, 68, 0.08);
+  --row-warn-bg: rgba(245, 158, 11, 0.08);
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+""".strip()
+
+_HTML_CSS = (
+    """
 :root {
   color-scheme: light dark;
   --bg: #f6f5f2;
@@ -982,48 +1065,24 @@ _HTML_CSS = """
   --row-warn-bg: rgba(196, 127, 23, 0.06);
   --shadow: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 3px rgba(28, 25, 23, 0.03);
 }
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+"""
+    + _HTML_DARK_VARS
+    + """
+}
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #121417;
-    --surface: #181b20;
-    --surface-alt: #1e2229;
-    --border: #2b313b;
-    --border-strong: #3a424f;
-    --text: #e6e8ec;
-    --muted: #9aa3b2;
-    --accent: #7aa2f7;
-    --accent-soft: rgba(122, 162, 247, 0.12);
-    --ok-bg: rgba(34, 197, 94, 0.12);
-    --ok-fg: #86efac;
-    --ok-border: rgba(34, 197, 94, 0.35);
-    --ok-accent: #22c55e;
-    --warn-bg: rgba(245, 158, 11, 0.12);
-    --warn-fg: #fcd34d;
-    --warn-border: rgba(245, 158, 11, 0.35);
-    --warn-accent: #f59e0b;
-    --crit-bg: rgba(239, 68, 68, 0.13);
-    --crit-fg: #fca5a5;
-    --crit-border: rgba(239, 68, 68, 0.35);
-    --crit-accent: #ef4444;
-    --info-bg: rgba(56, 189, 248, 0.12);
-    --info-fg: #7dd3fc;
-    --info-border: rgba(56, 189, 248, 0.32);
-    --info-accent: #38bdf8;
-    --admin-yes-bg: rgba(245, 158, 11, 0.14);
-    --admin-yes-fg: #f5d08a;
-    --admin-yes-border: rgba(245, 158, 11, 0.35);
-    --muted-bg: #242933;
-    --muted-fg: #b6becb;
-    --code-bg: #101318;
-    --code-bar: #1a1f27;
-    --code-fg: #e6e8ec;
-    --inline-code-bg: #252b35;
-    --callout-code-bg: rgba(255, 255, 255, 0.08);
-    --row-crit-bg: rgba(239, 68, 68, 0.08);
-    --row-warn-bg: rgba(245, 158, 11, 0.08);
-    --shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  :root:not([data-theme="light"]) {
+"""
+    + _HTML_DARK_VARS
+    + """
   }
 }
+"""
+    + """
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -1441,6 +1500,7 @@ ul { margin: 8px 0; padding-left: 20px; }
   .copy-btn { display: none; }
 }
 """
+)
 
 
 def _badge_class(status: str) -> str:
@@ -1958,8 +2018,14 @@ def render_html_report(
     username: str | None = None,
     computer_name: str | None = None,
     strict_ipv4: bool = False,
+    theme: str = "auto",
 ) -> str:
     """Render an offline-first, strictly redacted & HTML-escaped executive HTML report."""
+    effective_theme = (
+        theme.strip().lower()
+        if isinstance(theme, str) and theme.strip().lower() in ("auto", "dark", "light")
+        else "auto"
+    )
     # Redact all dynamic fields before HTML escaping (preserves driver versions via redact_payload)
     safe_snapshot = redact_payload(
         snapshot,
@@ -2333,7 +2399,7 @@ def render_html_report(
     )
     parts: list[str] = [
         "<!DOCTYPE html>",
-        '<html lang="en">',
+        f'<html lang="en" data-theme="{effective_theme}">',
         "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -2429,6 +2495,10 @@ def export_redacted_bundle(
             redacted_snapshot,
             notes=("Redacted shareable diagnostic bundle (usernames, hostnames, IPs, MACs, serials removed).",),
             analysis=redacted_analysis,
+            redact=True,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=True,
         ),
         username=username,
         computer_name=computer_name,

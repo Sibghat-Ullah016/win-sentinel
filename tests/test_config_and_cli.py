@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import stat
+import subprocess
+import tomllib
+import zipfile
+from collections import namedtuple
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.analyzer import analyze_snapshot
+from src.main import main
+from src.models import CheckResult, Metric, MetricStatus, ModuleStatus
+from src.reporter import render_html_report, render_markdown_report
+
+FakeBattery = namedtuple("FakeBattery", ["percent", "secsleft", "power_plugged"])
+
+
+class TestPyprojectCliEntrypoint:
+    def test_pyproject_declares_setuptools_build_and_win_sentinel_script(self) -> None:
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+
+        build_sys = data.get("build-system", {})
+        assert build_sys.get("build-backend") == "setuptools.build_meta"
+        assert any(req.startswith("setuptools") for req in build_sys.get("requires", []))
+
+        project = data.get("project", {})
+        assert project.get("name") == "win-sentinel"
+        assert project.get("scripts", {}).get("win-sentinel") == "src.main:main"
+        assert "dynamic" in project and "version" in project["dynamic"]
+
+        setuptools_cfg = data.get("tool", {}).get("setuptools", {})
+        assert setuptools_cfg.get("dynamic", {}).get("version", {}).get("attr") == "src.__version__"
+        find_cfg = setuptools_cfg.get("packages", {}).get("find", {})
+        assert any(pat.startswith("src") for pat in find_cfg.get("include", []))
+
+    def test_main_has_clean_optional_argv_entrypoint(self, capsys: pytest.CaptureFixture[str]) -> None:
+        sig = inspect.signature(main)
+        argv_param = sig.parameters.get("argv")
+        assert argv_param is not None
+        assert argv_param.default is None
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--version"])
+        assert exc_info.value.code == 0
+        assert "win-sentinel" in capsys.readouterr().out
+
+
+class TestHardenedUserConfig:
+    def test_load_returns_defaults_without_creating_files(self, tmp_path: Path) -> None:
+        from src.config import DEFAULT_USER_CONFIG, load_user_config
+
+        data_dir = tmp_path / "fresh_data"
+        cfg, warnings = load_user_config(data_dir=data_dir)
+
+        assert warnings == []
+        assert cfg == DEFAULT_USER_CONFIG
+        assert cfg.report_format == "both"
+        assert cfg.auto_open is True
+        assert cfg.theme == "auto"
+        assert cfg.battery_deferral_pct == 20
+        assert cfg.retention_count == 30
+        assert cfg.redact_markdown is True
+        assert not data_dir.exists()
+
+    def test_save_and_reload_roundtrip_atomic_utf8_no_bom(self, tmp_path: Path) -> None:
+        from src.config import UserConfig, load_user_config, save_user_config
+
+        data_dir = tmp_path / "data"
+        custom = UserConfig(
+            report_format="html",
+            auto_open=False,
+            theme="dark",
+            battery_deferral_pct=35,
+            retention_count=60,
+            redact_markdown=False,
+        )
+        saved_path = save_user_config(custom, data_dir=data_dir)
+
+        assert saved_path == data_dir / "config.json"
+        raw_bytes = saved_path.read_bytes()
+        assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+        assert list(data_dir.glob("*.tmp")) == []
+
+        loaded, warnings = load_user_config(data_dir=data_dir)
+        assert warnings == []
+        assert loaded == custom
+
+    def test_clamps_integer_ranges_and_rejects_unknown_or_invalid_types(self, tmp_path: Path) -> None:
+        from src.config import load_user_config, set_user_config_value
+
+        data_dir = tmp_path / "data"
+
+        # Clamping via set_user_config_value
+        cfg_low, _path, _note = set_user_config_value("battery_deferral_pct", "1", data_dir=data_dir)
+        assert cfg_low.battery_deferral_pct == 5
+        cfg_high, _path, _note = set_user_config_value("battery_deferral_pct", "99", data_dir=data_dir)
+        assert cfg_high.battery_deferral_pct == 80
+        cfg_ret_low, _path, _note = set_user_config_value("retention_count", "0", data_dir=data_dir)
+        assert cfg_ret_low.retention_count == 5
+        cfg_ret_high, _path, _note = set_user_config_value("retention_count", "999", data_dir=data_dir)
+        assert cfg_ret_high.retention_count == 365
+
+        # Reject unknown key and invalid types/choices cleanly
+        with pytest.raises(ValueError, match="Unknown config key"):
+            set_user_config_value("unknown_option", "true", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("report_format", "pdf", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("theme", "solarized", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("auto_open", "maybe", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("redact_markdown", "2", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("battery_deferral_pct", "12.5", data_dir=data_dir)
+        with pytest.raises(ValueError):
+            set_user_config_value("retention_count", True, data_dir=data_dir)
+
+        # Corrupt JSON falls back to defaults with warning
+        (data_dir / "config.json").write_text("{not valid json", encoding="utf-8")
+        cfg_corrupt, warnings_corrupt = load_user_config(data_dir=data_dir)
+        assert cfg_corrupt.report_format == "both"
+        assert cfg_corrupt.redact_markdown is True
+        assert len(warnings_corrupt) >= 1
+
+        # Unknown keys, bool-as-int, and bad types in file fall back cleanly with warnings
+        (data_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "report_format": "pdf",
+                    "auto_open": "yes",
+                    "theme": 123,
+                    "battery_deferral_pct": True,
+                    "retention_count": 500,
+                    "redact_markdown": "false",
+                    "evil_extra_key": "injected",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_mixed, warnings_mixed = load_user_config(data_dir=data_dir)
+        assert cfg_mixed.report_format == "both"
+        assert cfg_mixed.auto_open is True
+        assert cfg_mixed.theme == "auto"
+        assert cfg_mixed.battery_deferral_pct == 20
+        assert cfg_mixed.retention_count == 365
+        assert cfg_mixed.redact_markdown is True
+        assert any("evil_extra_key" in w for w in warnings_mixed)
+        assert len(warnings_mixed) >= 5
+
+    def test_rejects_symlinks_and_reparse_points_on_config_and_parent(self, tmp_path: Path) -> None:
+        from src.config import DEFAULT_USER_CONFIG, load_user_config, reset_user_config, save_user_config
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        config_path = data_dir / "config.json"
+
+        # 1. Symlink config.json rejected on load, save, and reset
+        real_is_symlink = Path.is_symlink
+
+        def _fake_is_symlink(self_path: Path) -> bool:
+            if self_path == config_path:
+                return True
+            return real_is_symlink(self_path)
+
+        with patch.object(Path, "is_symlink", _fake_is_symlink):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                load_user_config(data_dir=data_dir)
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                save_user_config(DEFAULT_USER_CONFIG, data_dir=data_dir)
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                reset_user_config(data_dir=data_dir)
+
+        # 2. Junction/reparse-point parent dir rejected on load and save
+        junction_dir = tmp_path / "junction_data"
+        junction_dir.mkdir()
+        real_lstat = os.lstat
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+        def _fake_lstat(p, *args, **kwargs):
+            st = real_lstat(p, *args, **kwargs)
+            if Path(p) == junction_dir:
+                mock_st = MagicMock(wraps=st)
+                mock_st.st_mode = st.st_mode
+                mock_st.st_file_attributes = reparse_flag
+                return mock_st
+            return st
+
+        with patch("src.utils.os.lstat", side_effect=_fake_lstat):
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                load_user_config(data_dir=junction_dir)
+            with pytest.raises(ValueError, match="Symlink or reparse point rejected"):
+                save_user_config(DEFAULT_USER_CONFIG, data_dir=junction_dir)
+
+
+class TestConfigCli:
+    def test_config_show_set_reset_and_json_output(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        data_dir = tmp_path / "data"
+
+        # 1. --config show --json prints defaults cleanly
+        rc_show = main(["--config", "show", "--json", "--data-dir", str(data_dir)])
+        assert rc_show == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown == {
+            "report_format": "both",
+            "auto_open": True,
+            "theme": "auto",
+            "battery_deferral_pct": 20,
+            "retention_count": 30,
+            "redact_markdown": True,
+        }
+
+        # 2. --config set updates and persists
+        rc_set = main(["--config", "set", "theme=dark", "--data-dir", str(data_dir)])
+        assert rc_set == 0
+        assert "dark" in capsys.readouterr().out
+
+        rc_set2 = main(["--config", "set", "report_format=html", "--data-dir", str(data_dir)])
+        assert rc_set2 == 0
+        _ = capsys.readouterr()
+
+        rc_show_text = main(["--config", "show", "--data-dir", str(data_dir)])
+        assert rc_show_text == 0
+        text_out = capsys.readouterr().out
+        assert "theme" in text_out and "dark" in text_out
+        assert "report_format" in text_out and "html" in text_out
+
+        # 3. Invalid --config set returns non-zero and prints error to stderr
+        rc_bad = main(["--config", "set", "theme=neon", "--data-dir", str(data_dir)])
+        assert rc_bad != 0
+        assert "theme" in capsys.readouterr().err.lower()
+
+        rc_unknown = main(["--config", "set", "bogus=1", "--data-dir", str(data_dir)])
+        assert rc_unknown != 0
+        assert "unknown" in capsys.readouterr().err.lower()
+
+        # 4. --config reset restores defaults
+        rc_reset = main(["--config", "reset", "--json", "--data-dir", str(data_dir)])
+        assert rc_reset == 0
+        reset_payload = json.loads(capsys.readouterr().out)
+        assert reset_payload["theme"] == "auto"
+        assert reset_payload["report_format"] == "both"
+
+
+class TestConfigWiringRunAndReporter:
+    def _sample_sensitive_result(self) -> CheckResult:
+        return CheckResult(
+            module="security_tasks",
+            status=ModuleStatus.OK,
+            metrics=[
+                Metric(
+                    name="hardware.driver.wifi.version",
+                    value="23.40.0.4",
+                    unit="version",
+                    status=MetricStatus.HEALTHY,
+                    source="cim:Win32_PnPSignedDriver",
+                    reason=r"Host WORKSTATION-99 at C:\Users\alice_dev\Downloads",
+                ),
+                Metric(
+                    name="security.tasks.sample",
+                    value="ok",
+                    unit="status",
+                    status=MetricStatus.HEALTHY,
+                    source="cim:Get-ScheduledTask",
+                    reason="Task host=WORKSTATION-99 IP 192.168.1.42 MAC AA:BB:CC:DD:EE:FF SerialNumber=SN123456789",
+                ),
+            ],
+        )
+
+    def test_report_format_html_only_and_md_only_generate_zero_unwanted_files(
+        self, tmp_path: Path
+    ) -> None:
+        fake_res = self._sample_sensitive_result()
+
+        # 1. report_format=html -> generates ONLY .html (zero .md files)
+        html_data = tmp_path / "html_only"
+        assert main(["--config", "set", "report_format=html", "--data-dir", str(html_data)]) == 0
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            assert main(["--run", "--force", "--data-dir", str(html_data)]) == 0
+        assert len(list((html_data / "reports").glob("*.html"))) == 1
+        assert len(list((html_data / "reports").glob("*.md"))) == 0
+
+        # 2. report_format=md -> generates ONLY .md (zero .html files) and --open doesn't crash
+        md_data = tmp_path / "md_only"
+        assert main(["--config", "set", "report_format=md", "--data-dir", str(md_data)]) == 0
+        with (
+            patch("src.main.run_collectors", return_value=[fake_res]),
+            patch("src.main.webbrowser.open") as mock_open,
+        ):
+            assert main(["--run", "--force", "--open", "--data-dir", str(md_data)]) == 0
+        assert len(list((md_data / "reports").glob("*.md"))) == 1
+        assert len(list((md_data / "reports").glob("*.html"))) == 0
+        mock_open.assert_not_called()
+
+    def test_theme_wired_into_html_report(self, tmp_path: Path) -> None:
+        fake_res = self._sample_sensitive_result()
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [fake_res.to_dict()],
+        }
+        analysis = analyze_snapshot(snap)
+
+        dark_html = render_html_report(snap, analysis=analysis, theme="dark")
+        light_html = render_html_report(snap, analysis=analysis, theme="light")
+        auto_html = render_html_report(snap, analysis=analysis, theme="auto")
+
+        assert 'data-theme="dark"' in dark_html
+        assert ':root[data-theme="dark"]' in dark_html
+        assert 'data-theme="light"' in light_html
+        assert ':root:not([data-theme="light"])' in light_html
+        assert 'data-theme="auto"' in auto_html
+
+        # End-to-end via config.json + --run
+        data_dir = tmp_path / "themed"
+        assert main(["--config", "set", "theme=dark", "--data-dir", str(data_dir)]) == 0
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+        report_html = next((data_dir / "reports").glob("*.html")).read_text(encoding="utf-8")
+        assert 'data-theme="dark"' in report_html
+
+    def test_retention_count_and_battery_deferral_wired_into_run(self, tmp_path: Path) -> None:
+        fake_res = self._sample_sensitive_result()
+        data_dir = tmp_path / "ret_data"
+        reports_dir = data_dir / "reports"
+        reports_dir.mkdir(parents=True)
+
+        assert main(["--config", "set", "retention_count=5", "--data-dir", str(data_dir)]) == 0
+        assert main(["--config", "set", "battery_deferral_pct=50", "--data-dir", str(data_dir)]) == 0
+
+        # Battery at 35% unplugged defers when threshold is 50%
+        mid_batt = FakeBattery(percent=35.0, secsleft=3600, power_plugged=False)
+        with (
+            patch("src.main.psutil.sensors_battery", return_value=mid_batt),
+            patch("src.main.run_collectors") as mock_run,
+        ):
+            assert main(["--run", "--data-dir", str(data_dir)]) == 0
+        mock_run.assert_not_called()
+
+        # Pre-seed 7 older report pairs; running with retention_count=5 prunes down to 5 total groups
+        for idx in range(7):
+            stem = f"sentinel_report_2025-01-0{idx + 1}_01-00-AM"
+            for ext in (".html", ".md"):
+                p = reports_dir / f"{stem}{ext}"
+                p.write_text(f"old {idx}", encoding="utf-8")
+                ts = 1_700_000_000 + idx * 3600
+                os.utime(p, (ts, ts))
+
+        with patch("src.main.run_collectors", return_value=[fake_res]):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+
+        assert len(list(reports_dir.glob("*.html"))) == 5
+        assert len(list(reports_dir.glob("*.md"))) == 5
+
+    def test_markdown_redaction_default_on_opt_out_and_bundle_always_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        fake_res = self._sample_sensitive_result()
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [fake_res.to_dict()],
+        }
+        analysis = analyze_snapshot(snap)
+
+        # Direct renderer default: redacted (parity with HTML) while preserving driver version
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            md_default = render_markdown_report(snap, analysis=analysis)
+            md_unredacted = render_markdown_report(snap, analysis=analysis, redact=False)
+
+        assert "alice_dev" not in md_default
+        assert "WORKSTATION-99" not in md_default
+        assert "192.168.1.42" not in md_default
+        assert "SN123456789" not in md_default
+        assert "23.40.0.4" in md_default
+
+        assert "alice_dev" in md_unredacted
+        assert "WORKSTATION-99" in md_unredacted
+        assert "192.168.1.42" in md_unredacted
+
+        # End-to-end: redact_markdown=false affects local .md, NEVER --bundle
+        data_dir = tmp_path / "privacy_data"
+        assert main(["--config", "set", "redact_markdown=false", "--data-dir", str(data_dir)]) == 0
+        with (
+            patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}),
+            patch("src.main.run_collectors", return_value=[fake_res]),
+        ):
+            assert main(["--run", "--force", "--data-dir", str(data_dir)]) == 0
+
+        local_md = next((data_dir / "reports").glob("*.md")).read_text(encoding="utf-8")
+        local_html = next((data_dir / "reports").glob("*.html")).read_text(encoding="utf-8")
+        assert "alice_dev" in local_md
+        assert "WORKSTATION-99" in local_md
+        assert "alice_dev" not in local_html
+        assert "WORKSTATION-99" not in local_html
+
+        bundle_zip = tmp_path / "strict_bundle.zip"
+        with patch.dict("os.environ", {"USERNAME": "alice_dev", "COMPUTERNAME": "WORKSTATION-99"}):
+            assert main(["--bundle", "--data-dir", str(data_dir), "--out", str(bundle_zip)]) == 0
+
+        with zipfile.ZipFile(bundle_zip, "r") as zf:
+            for member in ("manifest.json", "snapshot.json", "report.md", "report.html"):
+                blob = zf.read(member).decode("utf-8")
+                assert "alice_dev" not in blob, f"Bundle {member} leaked username!"
+                assert "WORKSTATION-99" not in blob, f"Bundle {member} leaked hostname!"
+                assert "192.168.1.42" not in blob, f"Bundle {member} leaked IP!"
+                assert "SN123456789" not in blob, f"Bundle {member} leaked serial!"
+
+
+class TestMenuSettingsIntegration:
+    def test_menu_has_settings_option_delegating_to_cli_without_json_duplication(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        raw = menu_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "win_sentinel_menu.ps1 must be UTF-8 without BOM"
+        assert b"\r\n" in raw, "win_sentinel_menu.ps1 must use CRLF"
+        assert b"\n" not in raw.replace(b"\r\n", b""), "win_sentinel_menu.ps1 must not contain bare LF"
+
+        text = raw.decode("utf-8")
+        assert "Settings / Preferences" in text
+        assert '"--config", "show"' in text
+        assert '"--config", "set"' in text
+        assert '"--config", "reset"' in text
+        # No duplicated JSON parsing/writing logic in PowerShell
+        assert "ConvertFrom-Json" not in text
+        assert "ConvertTo-Json" not in text
+
+        ps_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 } else { 'PARSE_OK' }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        assert "PARSE_OK" in completed.stdout
+
