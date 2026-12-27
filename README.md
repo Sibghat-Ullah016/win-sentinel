@@ -43,14 +43,14 @@ python -m venv .venv
 
 ---
 
-## Technical Reference (`v1.3.0`)
+## Technical Reference (`v1.4.0`)
 
 <details>
 <summary><strong>1. All CLI Commands &amp; Flags</strong></summary>
 
 | Command | Behavior | Writes / Modifications |
 | --- | --- | --- |
-| `.\.venv\Scripts\python.exe -m src.main --version` | Prints the installed version (`win-sentinel 1.3.0`) and exits `0`. | **None** |
+| `.\.venv\Scripts\python.exe -m src.main --version` | Prints the installed version (`win-sentinel 1.4.0`) and exits `0`. | **None** |
 | `.\.venv\Scripts\python.exe -m src.main --dry-run` | Prints planned collectors, thresholds, allowlisted culprit paths, and write boundaries without running queries. | **None** |
 | `.\.venv\Scripts\python.exe -m src.main --portable-audit` | One-time stateless read-only audit printed to stdout. | **None** |
 | `.\.venv\Scripts\python.exe -m src.main --init` | Creates or replaces `data/baseline.json` (backing up prior baseline to `baseline.prev.json`; warns if critical issues exist). | `data/baseline.json`, `baseline.prev.json` |

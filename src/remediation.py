@@ -466,20 +466,46 @@ def _forbidden_protected_roots(env: Mapping[str, str] | None = None) -> tuple[Pa
 
 
 def _is_forbidden_personal_path(path: Path, env: Mapping[str, str] | None = None) -> bool:
+    source_env = os.environ if env is None else env
     resolved = path.resolve(strict=False)
     norm_resolved = Path(os.path.normcase(str(resolved)))
-    for protected_root in _forbidden_protected_roots(env):
+    for protected_root in _forbidden_protected_roots(source_env):
         norm_protected = Path(os.path.normcase(str(protected_root)))
-        if norm_resolved == norm_protected or norm_resolved.is_relative_to(norm_protected):
+        if (
+            norm_resolved == norm_protected
+            or norm_resolved.is_relative_to(norm_protected)
+            or norm_protected.is_relative_to(norm_resolved)
+        ):
             return True
-    user_profile, personal_roots = _forbidden_personal_roots(env)
+
+    # Block AppData / LocalAppData / Roaming roots themselves (and their ancestors),
+    # while still allowing legitimate disposable subdirectories inside them.
+    appdata_roots: list[Path] = []
+    for var in ("LOCALAPPDATA", "APPDATA"):
+        p = _safe_local_dir(source_env.get(var))
+        if p is not None:
+            appdata_roots.append(p.resolve(strict=False))
+
+    user_profile, personal_roots = _forbidden_personal_roots(source_env)
+    if user_profile is not None:
+        appdata_roots.append((user_profile / "AppData").resolve(strict=False))
+
+    for appdata_root in appdata_roots:
+        norm_appdata = Path(os.path.normcase(str(appdata_root)))
+        if norm_resolved == norm_appdata or norm_appdata.is_relative_to(norm_resolved):
+            return True
+
     if user_profile is not None:
         norm_profile = Path(os.path.normcase(str(user_profile)))
-        if norm_resolved == norm_profile:
+        if norm_resolved == norm_profile or norm_profile.is_relative_to(norm_resolved):
             return True
         for forbidden_root in personal_roots:
             norm_root = Path(os.path.normcase(str(forbidden_root)))
-            if norm_resolved == norm_root or norm_resolved.is_relative_to(norm_root):
+            if (
+                norm_resolved == norm_root
+                or norm_resolved.is_relative_to(norm_root)
+                or norm_root.is_relative_to(norm_resolved)
+            ):
                 return True
         return False
 
@@ -585,6 +611,16 @@ def _is_symlink_or_reparse_path(path: Path) -> bool:
         return True
 
 
+def _has_reparse_ancestor(path: Path) -> bool:
+    """Return True if any ancestor directory of path is a symlink or NTFS reparse point."""
+    for ancestor in path.parents:
+        if ancestor == ancestor.parent:
+            continue
+        if _is_symlink_or_reparse_path(ancestor):
+            return True
+    return False
+
+
 def scan_disposable_caches(
     targets: Sequence[CacheTarget] | None = None,
     *,
@@ -613,8 +649,12 @@ def scan_disposable_caches(
                 res.skipped_access_denied += 1
                 continue
 
-            if os.path.islink(root) or stat.S_ISLNK(root_st.st_mode) or _is_reparse_stat(root_st) or (
-                hasattr(root, "is_junction") and root.is_junction()
+            if (
+                _has_reparse_ancestor(root)
+                or os.path.islink(root)
+                or stat.S_ISLNK(root_st.st_mode)
+                or _is_reparse_stat(root_st)
+                or (hasattr(root, "is_junction") and root.is_junction())
             ):
                 res.skipped_reparse += 1
                 continue

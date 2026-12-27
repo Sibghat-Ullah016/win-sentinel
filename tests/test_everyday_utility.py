@@ -709,6 +709,71 @@ class TestCleanPreviewMode:
         out = capsys.readouterr().out
         assert str(safe_cache.resolve(strict=False)) in out
 
+    def test_clean_preview_rejects_reparse_ancestors_inverse_containment_and_appdata_roots(
+        self, tmp_path: Path
+    ) -> None:
+        from src.remediation import (
+            CacheTarget,
+            _is_forbidden_personal_path,
+            get_disposable_cache_targets,
+            scan_disposable_caches,
+        )
+
+        fake_home = tmp_path / "Users" / "tester"
+        fake_appdata = fake_home / "AppData"
+        fake_local = fake_appdata / "Local"
+        fake_roaming = fake_appdata / "Roaming"
+        fake_temp = fake_local / "Temp"
+        fake_temp.mkdir(parents=True)
+        fake_roaming.mkdir(parents=True)
+
+        fake_env = {
+            "USERPROFILE": str(fake_home),
+            "APPDATA": str(fake_roaming),
+            "LOCALAPPDATA": str(fake_local),
+            "TEMP": str(fake_temp),
+            "SystemRoot": str(tmp_path / "Windows"),
+            "ProgramFiles": str(tmp_path / "Program Files"),
+            "ProgramData": str(tmp_path / "ProgramData"),
+        }
+
+        # 1. Inverse-containment: ancestors of USERPROFILE / protected roots must be blocked
+        assert _is_forbidden_personal_path(tmp_path / "Users", env=fake_env) is True
+        assert _is_forbidden_personal_path(tmp_path, env=fake_env) is True
+        assert _is_forbidden_personal_path(Path(__file__).resolve().parent.parent.parent, env=fake_env) is True
+
+        # 2. AppData / LocalAppData / Roaming roots themselves must be blocked,
+        #    while valid disposable subdirs inside LocalAppData remain allowed
+        assert _is_forbidden_personal_path(fake_appdata, env=fake_env) is True
+        assert _is_forbidden_personal_path(fake_local, env=fake_env) is True
+        assert _is_forbidden_personal_path(fake_roaming, env=fake_env) is True
+        assert _is_forbidden_personal_path(fake_temp, env=fake_env) is False
+        assert _is_forbidden_personal_path(fake_local / "pip" / "Cache", env=fake_env) is False
+
+        # Poisoned TEMP pointing to LocalAppData root must be filtered out by get_disposable_cache_targets
+        poisoned_env = dict(fake_env, TEMP=str(fake_local), TMP=str(tmp_path / "Users"))
+        targets = {t.key: t for t in get_disposable_cache_targets(env=poisoned_env)}
+        assert targets["temp"].paths == ()
+
+        # 3. Ancestor reparse point on cache root must be rejected during scan_disposable_caches
+        nested_parent = tmp_path / "safe_drive" / "junction_ancestor"
+        nested_cache = nested_parent / "cache_dir"
+        nested_cache.mkdir(parents=True)
+        stale_file = nested_cache / "old.tmp"
+        stale_file.write_bytes(b"x" * 128)
+        os.utime(stale_file, (1_000_000_000, 1_000_000_000))
+
+        target = CacheTarget(key="pip_cache", label="pip Cache", paths=(nested_cache,))
+        with patch(
+            "src.remediation._is_symlink_or_reparse_path",
+            side_effect=lambda p: p == nested_parent,
+        ):
+            results = scan_disposable_caches([target], now_ts=1_700_000_000.0)
+
+        assert len(results) == 1
+        assert results[0].skipped_reparse >= 1
+        assert results[0].candidates == []
+
     def test_fix_guides_use_python_module_invocation_not_nonexistent_console_script(self) -> None:
         from src.fix_guides import _EXACT_GUIDES
 
@@ -1466,6 +1531,71 @@ class TestPr2PowerShellScripts:
         assert "DisallowStartIfOnBatteries=True" in whatif_proc.stdout
         assert "StopIfGoingOnBatteries=False" in whatif_proc.stdout
 
+    def test_register_task_elevated_hardening_checks_owner_ancestors_children_and_pyvenv_home(
+        self, tmp_path: Path
+    ) -> None:
+        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        reg_script = scripts_dir / "register_task.ps1"
+        raw = reg_script.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "register_task.ps1 must be UTF-8 without BOM"
+        assert b"\r\n" in raw, "register_task.ps1 must use CRLF line endings"
+        assert b"\n" not in raw.replace(b"\r\n", b""), "register_task.ps1 must not contain bare LF"
+
+        reg_text = raw.decode("utf-8")
+
+        # 1. Static contract: checks NTFS owner, ancestor reparse points, child runtime paths, and pyvenv.cfg home
+        assert "pyvenv.cfg" in reg_text
+        assert "GetOwner(" in reg_text or ".Owner" in reg_text
+        assert r".venv\Scripts" in reg_text or '".venv", "Scripts"' in reg_text or 'Join-Path $venvDir "Scripts"' in reg_text
+        assert "site-packages" in reg_text
+        assert "Test-HasReparseAncestor" in reg_text or "Split-Path -Parent" in reg_text
+
+        # 2. Behavioral PowerShell test: extract helper functions from register_task.ps1 and test pyvenv.cfg home & owner rejection
+        fake_repo = tmp_path / "repo"
+        (fake_repo / ".venv" / "Scripts").mkdir(parents=True)
+        (fake_repo / ".venv" / "Lib" / "site-packages").mkdir(parents=True)
+        (fake_repo / "src").mkdir(parents=True)
+        (fake_repo / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        fake_py = fake_repo / ".venv" / "Scripts" / "pythonw.exe"
+        fake_py.write_bytes(b"")
+
+        # Case A: Missing pyvenv.cfg must be rejected immediately
+        ps_missing_cfg = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{reg_script}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { Write-Error 'Parse failed'; exit 2 }; "
+            "$funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false); "
+            "foreach ($f in $funcs) { Invoke-Expression $f.Extent.Text }; "
+            f"try {{ Assert-ElevatedWorkspaceHardened -RepoRootPath '{fake_repo}' -PythonExePath '{fake_py}'; Write-Output 'UNEXPECTED_PASS'; exit 1 }} "
+            "catch { Write-Output ('REJECTED:' + $_.Exception.Message); exit 0 }"
+        )
+        proc_a = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_missing_cfg],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc_a.returncode == 0, proc_a.stdout or proc_a.stderr
+        assert "REJECTED:" in proc_a.stdout
+        assert "pyvenv.cfg" in proc_a.stdout.lower()
+
+        # Case B: pyvenv.cfg with a user-writable home directory must report both owner and base Python home findings
+        fake_base_py = tmp_path / "user_base_python"
+        fake_base_py.mkdir()
+        (fake_repo / ".venv" / "pyvenv.cfg").write_text(f"home = {fake_base_py}\n", encoding="utf-8")
+
+        proc_b = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_missing_cfg],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc_b.returncode == 0, proc_b.stdout or proc_b.stderr
+        assert "REJECTED:" in proc_b.stdout
+        assert "owner" in proc_b.stdout.lower()
+
 
 class TestStartBatLauncher:
     def test_start_bat_exists_encoding_and_safety_contract(self) -> None:
@@ -1479,13 +1609,17 @@ class TestStartBatLauncher:
 
         text = raw.decode("utf-8")
         non_empty_lines = [line.strip() for line in text.splitlines() if line.strip()]
-        assert non_empty_lines[:3] == [
+        assert non_empty_lines[:4] == [
             "@echo off",
             "setlocal EnableExtensions",
+            'set "NoDefaultCurrentDirectoryInExePath=1"',
             'cd /d "%~dp0"',
         ]
+        assert non_empty_lines[4].lower().startswith("if errorlevel 1 goto ")
 
-        assert r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" in text
+        assert r'"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"' in text
+        assert r'"%SystemRoot%\py.exe"' in text
+        assert r'.\.venv\Scripts\python.exe -c "import psutil"' in text
         assert "-NoProfile" in text
         assert "-ExecutionPolicy Bypass" in text
         assert r'-File "%~dp0scripts\win_sentinel_menu.ps1"' in text
@@ -1512,14 +1646,29 @@ class TestStartBatLauncher:
             assert forbidden not in lower, f"start.bat must not contain forbidden token {forbidden!r}"
 
     def test_start_bat_launches_menu_and_reports_missing_python_cleanly(self, tmp_path: Path) -> None:
+        import sys
+        import psutil
+
         launcher = Path(__file__).resolve().parent.parent / "start.bat"
         assert launcher.exists(), "start.bat must exist in repository root"
         launcher_bytes = launcher.read_bytes()
 
-        # 1. Existing .venv and baseline -> launches scripts\win_sentinel_menu.ps1 even in path with spaces
+        # 1. Existing .venv (with psutil available) and baseline -> launches scripts\win_sentinel_menu.ps1 even in path with spaces
         ready_dir = tmp_path / "win sentinel test"
-        (ready_dir / ".venv" / "Scripts").mkdir(parents=True)
-        (ready_dir / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+        ready_dir.mkdir(parents=True)
+        venv_proc = subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(ready_dir / ".venv")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert venv_proc.returncode == 0, venv_proc.stderr or venv_proc.stdout
+        site_packages = ready_dir / ".venv" / "Lib" / "site-packages"
+        site_packages.mkdir(parents=True, exist_ok=True)
+        psutil_parent = str(Path(psutil.__file__).resolve().parent.parent)
+        (site_packages / "test_psutil.pth").write_text(psutil_parent + "\n", encoding="utf-8")
+
         (ready_dir / "data").mkdir(parents=True)
         (ready_dir / "data" / "baseline.json").write_text("{}", encoding="utf-8")
         (ready_dir / "scripts").mkdir(parents=True)
@@ -1541,7 +1690,37 @@ class TestStartBatLauncher:
         assert launch_proc.returncode == 0, launch_proc.stderr or launch_proc.stdout
         assert "MENU_LAUNCHED" in launch_proc.stdout
 
-        # 2. Missing .venv and no Python on PATH -> prints friendly python.org guidance, pauses, exits 1
+        # 2. Partial .venv (python.exe exists, psutil missing) -> retries pip install instead of skipping to --init
+        partial_dir = tmp_path / "partial_venv"
+        partial_dir.mkdir()
+        partial_venv_proc = subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(partial_dir / ".venv")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert partial_venv_proc.returncode == 0, partial_venv_proc.stderr or partial_venv_proc.stdout
+        (partial_dir / "requirements.txt").write_text("psutil==7.2.2\n", encoding="utf-8")
+        partial_bat = partial_dir / "start.bat"
+        partial_bat.write_bytes(launcher_bytes)
+
+        partial_proc = subprocess.run(
+            ["cmd.exe", "/c", str(partial_bat)],
+            cwd=str(partial_dir),
+            input="\n",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert partial_proc.returncode == 1
+        partial_combined = partial_proc.stdout + "\n" + partial_proc.stderr
+        assert "requirements.txt" in partial_combined
+        assert "Failed to install required packages" in partial_combined
+        assert "Creating your initial system baseline" not in partial_combined
+
+        # 3. Missing .venv and no Python on PATH (and no %SystemRoot%\py.exe) -> prints friendly python.org guidance, pauses, exits 1
         no_py_dir = tmp_path / "missing_python"
         no_py_dir.mkdir()
         no_py_bat = no_py_dir / "start.bat"
@@ -1550,7 +1729,7 @@ class TestStartBatLauncher:
         empty_path_dir.mkdir()
 
         minimal_env = {
-            "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+            "SystemRoot": str(empty_path_dir),
             "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
             "PATH": str(empty_path_dir),
         }
@@ -1594,9 +1773,9 @@ class TestReadmeDocumentation:
         assert text.count("<details>") >= 5
         assert text.count("<summary>") >= 5
 
-        # Preserves verified v1.3.0 CLI commands and flags
+        # Preserves verified v1.4.0 CLI commands and flags
         for flag in (
-            "win-sentinel 1.3.0",
+            "win-sentinel 1.4.0",
             "--version",
             "--dry-run",
             "--portable-audit",
@@ -1610,7 +1789,8 @@ class TestReadmeDocumentation:
             "--data-dir",
             "--json",
         ):
-            assert flag in text, f"README.md missing v1.3.0 CLI reference {flag!r}"
+            assert flag in text, f"README.md missing v1.4.0 CLI reference {flag!r}"
+        assert "## Technical Reference (`v1.4.0`)" in text
 
         # Preserves exact CSP, privacy boundaries, automation, sample playbook, and dev links
         for fact in (

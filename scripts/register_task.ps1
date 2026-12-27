@@ -67,6 +67,22 @@ function Test-HasReparsePoint {
     return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
 }
 
+function Test-HasReparseAncestor {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $current = $Path
+    while (-not [string]::IsNullOrWhiteSpace($current)) {
+        if (Test-HasReparsePoint -Path $current) {
+            return $current
+        }
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
+    }
+    return $null
+}
+
 function Assert-ElevatedWorkspaceHardened {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRootPath,
@@ -97,12 +113,56 @@ function Assert-ElevatedWorkspaceHardened {
     )
     $dangerousInt = ([int64]([int]$dangerousWriteMask)) -bor 0x10000000 -bor 0x40000000
 
-    $pathsToCheck = @(
+    $venvDir = Join-Path $RepoRootPath ".venv"
+    $venvScriptsDir = Join-Path $venvDir "Scripts"
+    $venvSitePackagesDir = Join-Path $venvDir "Lib\site-packages"
+    $pyvenvCfg = Join-Path $venvDir "pyvenv.cfg"
+    $srcDir = Join-Path $RepoRootPath "src"
+
+    if (-not (Test-Path -LiteralPath $pyvenvCfg)) {
+        throw "Refusing -RunLevel Highest: missing virtual environment config '$pyvenvCfg'. Cannot verify base Python installation hardening."
+    }
+    if (Test-HasReparsePoint -Path $pyvenvCfg) {
+        throw "Refusing -RunLevel Highest: NTFS symlink or reparse point detected at '$pyvenvCfg'."
+    }
+
+    $basePythonHome = $null
+    foreach ($cfgLine in (Get-Content -LiteralPath $pyvenvCfg -ErrorAction Stop)) {
+        if ($cfgLine -match '^\s*home\s*=\s*(.+?)\s*$') {
+            $basePythonHome = $Matches[1].Trim()
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($basePythonHome) -or -not (Test-Path -LiteralPath $basePythonHome)) {
+        throw "Refusing -RunLevel Highest: valid base Python 'home' directory not found in '$pyvenvCfg' (value: '$basePythonHome')."
+    }
+
+    foreach ($ancestorTarget in @($RepoRootPath, $basePythonHome)) {
+        $reparseAncestor = Test-HasReparseAncestor -Path $ancestorTarget
+        if ($null -ne $reparseAncestor) {
+            throw "Refusing -RunLevel Highest: NTFS symlink or reparse point detected in path hierarchy at '$reparseAncestor'. Elevated scheduled tasks cannot target symlinked paths. Use '-RunLevel Limited' or install into a hardened local directory."
+        }
+    }
+
+    $pathsToCheck = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(
         $RepoRootPath,
         $PythonExePath,
-        (Join-Path $RepoRootPath ".venv"),
-        (Join-Path $RepoRootPath "src")
-    )
+        $venvDir,
+        $pyvenvCfg,
+        $venvScriptsDir,
+        $venvSitePackagesDir,
+        $srcDir,
+        $basePythonHome
+    )) {
+        $pathsToCheck.Add($p)
+    }
+
+    if (Test-Path -LiteralPath $srcDir) {
+        foreach ($srcItem in (Get-ChildItem -LiteralPath $srcDir -Recurse -Force -ErrorAction Stop)) {
+            $pathsToCheck.Add($srcItem.FullName)
+        }
+    }
 
     $unsafeFindings = New-Object System.Collections.Generic.List[string]
     foreach ($checkPath in $pathsToCheck) {
@@ -113,6 +173,20 @@ function Assert-ElevatedWorkspaceHardened {
             throw "Refusing -RunLevel Highest: NTFS symlink or reparse point detected at '$checkPath'. Elevated scheduled tasks cannot target symlinked paths. Use '-RunLevel Limited' or install into a hardened local directory."
         }
         $acl = Get-Acl -LiteralPath $checkPath
+        $ownerName = $acl.Owner
+        $ownerSid = $null
+        try {
+            $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $ownerSid = $null
+        }
+        $ownerAllowed = (
+            ($null -ne $ownerSid -and $allowedAdminSids -contains $ownerSid) -or
+            ($allowedAdminNames -contains $ownerName)
+        )
+        if (-not $ownerAllowed) {
+            $unsafeFindings.Add("'$checkPath' owner is non-admin '$ownerName'")
+        }
         foreach ($rule in $acl.Access) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
                 continue
@@ -139,13 +213,13 @@ function Assert-ElevatedWorkspaceHardened {
     }
 
     if ($unsafeFindings.Count -gt 0) {
-        $sample = ($unsafeFindings | Select-Object -Unique -First 4) -join "; "
+        $sample = ($unsafeFindings | Select-Object -Unique -First 6) -join "; "
         throw (
-            "Refusing -RunLevel Highest: workspace is user-writable (Local Privilege Escalation risk - " +
-            "non-privileged identities can modify code executed as Administrator). " +
-            "Unsafe NTFS ACL(s): $sample. " +
-            "Recommendation: use '-RunLevel Limited' for user-writable dev folders, or move win-sentinel to an " +
-            "Administrators/SYSTEM-only directory (e.g., '%ProgramFiles%\win-sentinel') and lock down NTFS ACLs before using '-RunLevel Highest'."
+            "Refusing -RunLevel Highest: workspace or base Python installation is not ACL-hardened (Local Privilege Escalation risk - " +
+            "non-privileged identities own or can modify code executed as Administrator). " +
+            "Unsafe NTFS ACL/owner finding(s): $sample. " +
+            "Recommendation: use '-RunLevel Limited' for user-writable dev folders, or move win-sentinel (with a system-wide Python install) to an " +
+            "Administrators/SYSTEM-only directory (e.g., '%ProgramFiles%\win-sentinel') and lock down NTFS ownership and ACLs before using '-RunLevel Highest'."
         )
     }
 }

@@ -1,12 +1,27 @@
 @echo off
 setlocal EnableExtensions
+set "NoDefaultCurrentDirectoryInExePath=1"
 cd /d "%~dp0"
+if errorlevel 1 goto :cwd_failed
 
-if exist ".venv\Scripts\python.exe" goto :check_baseline
+if exist ".venv\Scripts\python.exe" goto :check_deps
 
 set "BOOTSTRAP_PY="
+set "BOOTSTRAP_ARGS="
+if exist "%SystemRoot%\py.exe" (
+    "%SystemRoot%\py.exe" -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "BOOTSTRAP_PY=%SystemRoot%\py.exe"
+        set "BOOTSTRAP_ARGS=-3"
+    )
+)
+if defined BOOTSTRAP_PY goto :create_venv
+
 py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
-if not errorlevel 1 set "BOOTSTRAP_PY=py -3"
+if not errorlevel 1 (
+    set "BOOTSTRAP_PY=py"
+    set "BOOTSTRAP_ARGS=-3"
+)
 if defined BOOTSTRAP_PY goto :create_venv
 
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
@@ -29,6 +44,14 @@ echo.
 pause
 exit /b 1
 
+:cwd_failed
+echo.
+echo ERROR: Could not switch to the win-sentinel folder (%~dp0).
+echo Make sure you extracted win-sentinel to a local drive (not a UNC network path), then try again.
+echo.
+pause
+exit /b 1
+
 :create_venv
 echo.
 echo ============================================================
@@ -38,10 +61,16 @@ echo.
 echo Creating a local Python environment (.venv) and installing packages...
 echo This only happens once and may take a minute.
 echo.
-%BOOTSTRAP_PY% -m venv ".venv"
+"%BOOTSTRAP_PY%" %BOOTSTRAP_ARGS% -m venv ".venv"
 if errorlevel 1 goto :venv_failed
 if not exist ".venv\Scripts\python.exe" goto :venv_failed
+goto :install_deps
 
+:check_deps
+.\.venv\Scripts\python.exe -c "import psutil" >nul 2>&1
+if not errorlevel 1 goto :check_baseline
+
+:install_deps
 echo Installing dependencies from requirements.txt...
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 if errorlevel 1 goto :pip_failed
@@ -82,7 +111,7 @@ exit /b 1
 
 :launch_menu
 if not exist "scripts\win_sentinel_menu.ps1" goto :menu_missing
-%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\win_sentinel_menu.ps1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\win_sentinel_menu.ps1"
 exit /b %ERRORLEVEL%
 
 :menu_missing
