@@ -759,6 +759,77 @@ def _render_alert_bullets(
     return lines
 
 
+def _render_fix_verification_markdown(fix_verification: dict[str, Any]) -> list[str]:
+    """Render a concise, scannable Fix Verification section in Markdown."""
+    status = str(fix_verification.get("status") or "unknown")
+    headline = str(fix_verification.get("headline") or "").strip()
+    message = str(fix_verification.get("message") or "").strip()
+    prev_ts = fix_verification.get("previous_timestamp")
+    curr_ts = fix_verification.get("current_timestamp")
+    prev_verdict = fix_verification.get("previous_verdict")
+    curr_verdict = fix_verification.get("current_verdict")
+    counts = fix_verification.get("counts") or {}
+
+    lines = ["", f"## Fix Verification (`{status}`)"]
+    if headline:
+        lines.append(f"- **Summary:** {headline}")
+    if prev_ts:
+        lines.append(
+            f"- **Compared:** {format_display_timestamp(str(prev_ts))} -> "
+            f"{format_display_timestamp(str(curr_ts or ''))}"
+        )
+    if prev_verdict and curr_verdict:
+        verdict_text = (
+            f"`{prev_verdict}` -> `{curr_verdict}`"
+            if prev_verdict != curr_verdict
+            else f"`{curr_verdict}` (unchanged)"
+        )
+        lines.append(f"- **Verdict Change:** {verdict_text}")
+    elif curr_verdict:
+        lines.append(f"- **Current Verdict:** `{curr_verdict}`")
+
+    if status != "no_previous_snapshot":
+        lines.append(
+            f"- **Counts:** `{counts.get('resolved', 0)}` resolved · "
+            f"`{counts.get('improved', 0)}` improved · "
+            f"`{counts.get('persistent', 0)}` persistent · "
+            f"`{counts.get('new_or_regressed', 0)}` new/regressed · "
+            f"`{counts.get('inconclusive', 0)}` inconclusive"
+        )
+    if message:
+        lines.append(f"- {message}")
+
+    buckets = (
+        ("Resolved", fix_verification.get("resolved") or ()),
+        ("Improved", fix_verification.get("improved") or ()),
+        ("New / Regressed", fix_verification.get("new_or_regressed") or ()),
+        ("Persistent", fix_verification.get("persistent") or ()),
+        ("Inconclusive (Not Marked Resolved)", fix_verification.get("inconclusive") or ()),
+    )
+    for title, items in buckets:
+        if not items:
+            continue
+        lines.extend(["", f"### {title} ({len(items)})"])
+        for item in items:
+            metric_key = _esc_md_cell(item.get("metric_key") or "")
+            label = str(item.get("label") or metric_key)
+            prev_sev = str(item.get("previous_severity") or "none")
+            curr_sev = str(item.get("current_severity") or "unknown")
+            prev_val = item.get("previous_value")
+            curr_val = item.get("current_value")
+            val_chunk = ""
+            if prev_val is not None or curr_val is not None:
+                left = "—" if prev_val is None else str(prev_val)
+                right = "—" if curr_val is None else str(curr_val)
+                val_chunk = f" ({left} -> {right})"
+            detail = str(item.get("detail") or "").strip()
+            detail_chunk = f" — {detail}" if detail else ""
+            lines.append(
+                f"- **{label}** (`{metric_key}`): `{prev_sev}` -> `{curr_sev}`{val_chunk}{detail_chunk}"
+            )
+    return lines
+
+
 def render_markdown_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
@@ -768,6 +839,7 @@ def render_markdown_report(
     username: str | None = None,
     computer_name: str | None = None,
     strict_ipv4: bool = False,
+    fix_verification: dict[str, Any] | None = None,
 ) -> str:
     """Render a structured, readable local Markdown diagnostic report (redacted by default)."""
     if redact:
@@ -797,10 +869,21 @@ def render_markdown_report(
             )
             for n in notes
         ]
+        safe_fix_verification = (
+            redact_payload(
+                fix_verification,
+                username=username,
+                computer_name=computer_name,
+                strict_ipv4=strict_ipv4,
+            )
+            if fix_verification is not None
+            else None
+        )
     else:
         safe_snapshot = snapshot
         analysis_dict = _normalize_analysis(analysis)
         safe_notes = [str(n) for n in notes]
+        safe_fix_verification = fix_verification
 
     collectors_list = safe_snapshot["collectors"]
     has_perm_denied = _has_permission_denied_metrics(collectors_list)
@@ -837,6 +920,9 @@ def render_markdown_report(
     ]
     for note in safe_notes:
         lines.append(f"- **Note:** {note}")
+
+    if safe_fix_verification is not None:
+        lines.extend(_render_fix_verification_markdown(safe_fix_verification))
 
     if analysis_dict is not None:
         health = analysis_dict["health"]

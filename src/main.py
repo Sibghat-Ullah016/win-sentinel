@@ -62,6 +62,7 @@ from src.reporter import (
     compute_verdict,
     export_redacted_bundle,
     format_local_short_timestamp,
+    redact_payload,
     render_html_report,
     render_markdown_report,
 )
@@ -74,6 +75,7 @@ from src.storage import (
     save_history_snapshot,
     save_state,
 )
+from src.verify_fix import compare_snapshots_for_fix, format_fix_verification_text
 from src.why_slow import collect_why_slow, format_why_slow_report
 
 # Backwards-compatible alias for earlier tests/importers
@@ -199,6 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run collectors against existing baseline, update rolling history/state, and write MD+HTML reports.",
     )
     mode.add_argument(
+        "--verify-fix",
+        action="store_true",
+        help="Run a fresh scan and compare against the immediately preceding history snapshot to verify fixes.",
+    )
+    mode.add_argument(
         "--bundle",
         action="store_true",
         help="Export a redacted, allowlisted diagnostic ZIP bundle without modifying baseline or state.",
@@ -262,7 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="open_report",
         default=False,
-        help="Open the generated HTML report in the default browser after --run.",
+        help="Open the generated HTML report in the default browser after --run or --verify-fix.",
     )
     parser.add_argument(
         "--notify",
@@ -307,6 +314,7 @@ def format_dry_run(data_dir: Path) -> str:
             "- `--portable-audit` writes: **none** (`baseline.json` and `state.json` never created or modified)",
             f"- `--init` writes: `{data_dir / 'baseline.json'}` (backs up existing to `baseline.prev.json`)",
             f"- `--run` writes: `{data_dir / 'history'}`, `{data_dir / 'reports'}` (`.md` + `.html`), and `{data_dir / 'state.json'}` (never modifies `baseline.json`)",
+            f"- `--verify-fix` writes: `{data_dir / 'history'}`, `{data_dir / 'reports'}` (`.md` + `.html`), and `{data_dir / 'state.json'}` after comparing against the previous history snapshot",
             f"- `--bundle` writes: redacted ZIP archive to `{data_dir / 'bundles'}` (or `--out`) without modifying `baseline.json` or `state.json`",
         ]
     )
@@ -478,6 +486,7 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
             args.portable_audit,
             args.init,
             args.run,
+            args.verify_fix,
             args.bundle,
             args.why_slow,
             args.preflight,
@@ -489,8 +498,11 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
     if args.out is not None and not args.bundle:
         parser.error("--out is only valid with --bundle")
 
-    if (args.force or args.open_report or args.notify) and not args.run:
-        parser.error("--force, --open, and --notify are only valid with --run")
+    if (args.force or args.notify) and not args.run:
+        parser.error("--force and --notify are only valid with --run")
+
+    if args.open_report and not (args.run or args.verify_fix):
+        parser.error("--open is only valid with --run or --verify-fix")
 
     if args.output_json and (args.fix_safe or args.clean_preview) and not args.dry_run:
         parser.error("--json with --fix-safe or --clean-preview requires --dry-run (non-interactive preview)")
@@ -594,6 +606,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.portable_audit,
             args.init,
             args.run,
+            args.verify_fix,
             args.bundle,
             args.why_slow,
             args.fix_safe,
@@ -609,7 +622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_dry_run(data_dir))
             return 0
         parser.error(
-            "one of the mode arguments (--run, --init, --portable-audit, --bundle, --why-slow, "
+            "one of the mode arguments (--run, --verify-fix, --init, --portable-audit, --bundle, --why-slow, "
             "--fix-safe, --clean-preview, --preflight, --config, --dry-run) is required"
         )
 
@@ -838,6 +851,104 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_report_path = html_path if html_path is not None else md_path
             report_name = target_report_path.name if target_report_path is not None else ""
             send_windows_toast(analysis, report_name, report_path=target_report_path)
+
+        if args.open_report and user_cfg.auto_open and html_path is not None:
+            webbrowser.open(html_path.resolve().as_uri())
+        return 0
+
+    if args.verify_fix:
+        user_cfg, cfg_warnings = load_user_config(data_dir=data_dir)
+        notes = list(cfg_warnings)
+
+        baseline, baseline_recovery = load_baseline(data_dir=data_dir)
+        if baseline_recovery:
+            notes.append(f"Baseline recovery performed: `{baseline_recovery}`.")
+
+        # Load prior history BEFORE saving the new snapshot so --verify-fix never self-diffs.
+        prior_history, hist_recoveries = _load_history_payloads(data_dir=data_dir)
+        for rec in hist_recoveries:
+            notes.append(f"History recovery performed: `{rec}`.")
+
+        compatible_prior = [
+            h
+            for h in prior_history
+            if isinstance(h, dict) and h.get("schema_version", SCHEMA_VERSION) == SCHEMA_VERSION
+        ]
+        previous_snapshot = compatible_prior[-1] if compatible_prior else None
+
+        state, state_recovery = load_state(data_dir=data_dir)
+        if state_recovery:
+            notes.append(f"State recovery performed: `{state_recovery}`.")
+
+        batch_timings = {}
+        results = run_collectors(timings_out=batch_timings)
+        snapshot = _build_snapshot("verify_fix", results, batch_timings=batch_timings)
+
+        analysis = analyze_snapshot(
+            snapshot,
+            baseline=baseline,
+            history=prior_history,
+            state=state,
+        )
+        fix_verification = compare_snapshots_for_fix(
+            previous_snapshot,
+            snapshot,
+            current_analysis=analysis,
+        )
+
+        history_path = save_history_snapshot(snapshot, data_dir=data_dir)
+        notes.append(f"History snapshot saved to `{history_path.name}`.")
+
+        reports_dir = data_dir / "reports"
+        md_target, html_target = _next_report_paths(reports_dir)
+        md_path: Path | None = None
+        html_path: Path | None = None
+        if user_cfg.report_format in ("md", "both"):
+            md_report = render_markdown_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                redact=user_cfg.redact_markdown,
+                fix_verification=fix_verification,
+            )
+            md_path = atomic_write_text(md_target, md_report + "\n")
+        if user_cfg.report_format in ("html", "both"):
+            html_report = render_html_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                theme=user_cfg.theme,
+            )
+            html_path = atomic_write_text(html_target, html_report)
+        _prune_old_reports(reports_dir, max_keep=user_cfg.retention_count)
+
+        updated_state = dict(analysis.updated_state)
+        updated_state["last_run_at"] = snapshot["collected_at"]
+        updated_state["baseline_present"] = baseline is not None
+        updated_state["last_collectors"] = {r.module: r.status.value for r in results}
+        if batch_timings:
+            updated_state["last_batch_timings"] = dict(batch_timings)
+        save_state(updated_state, data_dir=data_dir)
+
+        if args.output_json:
+            print(
+                json.dumps(
+                    {
+                        "fix_verification": redact_payload(fix_verification),
+                        "snapshot": redact_payload(snapshot),
+                        "analysis": redact_payload(analysis.to_dict()),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(format_fix_verification_text(fix_verification))
+            if html_path is not None and md_path is not None:
+                print(f"HTML Report: {html_path} | Markdown: {md_path.name}")
+            elif html_path is not None:
+                print(f"HTML Report: {html_path}")
+            elif md_path is not None:
+                print(f"Markdown Report: {md_path}")
 
         if args.open_report and user_cfg.auto_open and html_path is not None:
             webbrowser.open(html_path.resolve().as_uri())

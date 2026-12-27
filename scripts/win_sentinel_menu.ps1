@@ -278,10 +278,11 @@ while ($true) {
     Write-Host "  [8] Export Redacted Bundle                  (--bundle)" -ForegroundColor White
     Write-Host "  [9] Open Latest Report                      (data\reports\*.html / *.md)" -ForegroundColor White
     Write-Host " [10] Settings / Preferences                  (--config)" -ForegroundColor White
+    Write-Host " [11] Verify a Fix                            (--verify-fix)" -ForegroundColor Green
     Write-Host "  [0] Exit" -ForegroundColor DarkGray
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
 
-    $rawChoice = Read-MenuInput -Prompt "Select an option (0-10)"
+    $rawChoice = Read-MenuInput -Prompt "Select an option (0-11)"
     if ($null -eq $rawChoice) {
         Write-Host "Input stream closed. Exiting." -ForegroundColor DarkGray
         break
@@ -362,12 +363,29 @@ while ($true) {
         "10" {
             Show-SettingsMenu
         }
+        "11" {
+            Write-Host "Running Fix Verification against previous snapshot..." -ForegroundColor Cyan
+            $cfg = Get-SentinelConfig
+            $runStartedAt = Get-Date
+            if ($cfg.auto_open) {
+                if ($cfg.report_format -eq "md") {
+                    Invoke-Sentinel -Arguments @("--verify-fix")
+                    if ($LASTEXITCODE -eq 0) {
+                        Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat "md"
+                    }
+                } else {
+                    Invoke-Sentinel -Arguments @("--verify-fix", "--open")
+                }
+            } else {
+                Invoke-Sentinel -Arguments @("--verify-fix")
+            }
+        }
         "0" {
             Write-Host "Goodbye." -ForegroundColor DarkGray
             break
         }
         default {
-            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 10." -ForegroundColor Red
+            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 11." -ForegroundColor Red
         }
     }
 
