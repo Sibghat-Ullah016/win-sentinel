@@ -14,6 +14,7 @@ from src.collectors.os_servicing import (
 from src.collectors.security_tasks import _collect_defender
 from src.config import MIN_FREE_GB, get_system_drive
 from src.models import Metric, MetricStatus
+from src.win_nav import format_settings_guidance
 
 
 def _collect_efi_free_mb() -> tuple[Metric, str | None]:
@@ -61,7 +62,7 @@ def run_preflight() -> PreflightReport:
                     f"{sys_drive} Free Space",
                     "FAIL",
                     f"Only {free_gb:.1f} GB free (need >= {MIN_FREE_GB:.0f} GB)",
-                    "Free space via `--clean-preview` or Storage Settings (ms-settings:storagesense).",
+                    f"Free space via `--clean-preview` or {format_settings_guidance('ms-settings:storagesense')}.",
                 )
             )
     except OSError as exc:
@@ -219,7 +220,11 @@ def run_preflight() -> PreflightReport:
                 "Defender Real-Time Protection",
                 "FAIL",
                 "Real-Time Protection is disabled",
-                "Re-enable Real-Time Protection in Windows Security (ms-settings:windowsdefender) unless another AV manages it.",
+                (
+                    f"Re-enable Real-Time Protection in "
+                    f"{format_settings_guidance('ms-settings:windowsdefender', sub_path='Virus & threat protection')} "
+                    "unless another AV manages it."
+                ),
             )
         )
     elif rtp is not None and rtp.status == MetricStatus.PERMISSION_DENIED:
@@ -229,7 +234,7 @@ def run_preflight() -> PreflightReport:
                 "Defender Real-Time Protection",
                 "ADMIN",
                 "Requires elevated terminal to verify Defender status",
-                "Re-run as Administrator or check Windows Security (ms-settings:windowsdefender).",
+                f"Re-run as Administrator or check {format_settings_guidance('ms-settings:windowsdefender')}.",
             )
         )
     else:

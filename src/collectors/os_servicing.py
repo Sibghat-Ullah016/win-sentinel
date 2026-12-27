@@ -20,6 +20,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+from src.win_nav import format_settings_guidance
 
 _CBS_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
 _WU_REBOOT_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
@@ -389,7 +390,7 @@ def collect_os_servicing(
                     summary=f"{indicator_count} pending-reboot indicator(s) present",
                     evidence=f"winreg: cbs={cbs_val}, windows_update={wu_val}, file_rename={pfr_val} (advisory indicators, not absolute proof)",
                     confidence="medium",
-                    fix_hint="Restart Windows manually when convenient and check Windows Update (ms-settings:windowsupdate).",
+                    fix_hint=f"Restart Windows manually when convenient and check {format_settings_guidance('ms-settings:windowsupdate')}.",
                     blast_radius=BlastRadius.SAFE,
                     dedup_key="servicing.pending_reboot_indicators",
                 )
@@ -639,7 +640,7 @@ def collect_os_servicing(
                             "(verify Update History in case a specific KB is retrying)"
                         ),
                         confidence="high",
-                        fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
+                        fix_hint=f"Review {format_settings_guidance('ms-settings:windowsupdate-history')} manually.",
                         blast_radius=BlastRadius.SAFE,
                         dedup_key="servicing.windows_update_failures_7d",
                     )
@@ -681,7 +682,7 @@ def collect_os_servicing(
                             + f" signature={wu_signature}"
                         ),
                         confidence="high",
-                        fix_hint="Review Windows Update history (ms-settings:windowsupdate-history) manually.",
+                        fix_hint=f"Review {format_settings_guidance('ms-settings:windowsupdate-history')} manually.",
                         blast_radius=BlastRadius.SAFE,
                         dedup_key="servicing.windows_update_failures_7d",
                     )

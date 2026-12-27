@@ -17,6 +17,7 @@ import psutil
 from src.collector_runner import is_access_denied_error, run_powershell_json
 from src.collectors.powershell_batch import PowerShellBatchContext
 from src.fix_guides import get_fix_guide
+from src.win_nav import format_settings_guidance
 from src.config import (
     CRITICAL_FREE_GB,
     CRITICAL_FREE_PERCENT,
@@ -350,7 +351,7 @@ def _collect_volumes() -> tuple[list[Metric], list[Alert], list[str]]:
                     evidence=f"psutil.disk_usage({part.mountpoint}): {reason}",
                     confidence="high",
                     fix_hint=(
-                        "Inspect Storage Settings (ms-settings:storagesense) and manually clean "
+                        f"Inspect {format_settings_guidance('ms-settings:storagesense')} and manually clean "
                         "large Downloads, temporary files, or package caches."
                     ),
                     blast_radius=BlastRadius.SAFE,

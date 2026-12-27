@@ -1,9 +1,47 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from src.models import AlertCategory, BlastRadius
+from src.win_nav import (
+    ALLOWLISTED_SETTINGS_URIS,
+    SETTINGS_NAV_REGISTRY,
+    SYSTEM_TOOL_REGISTRY,
+    SettingsNavTarget,
+    SystemToolTarget,
+    format_settings_guidance,
+    format_tool_guidance,
+    get_settings_nav,
+)
+
+__all__ = [
+    "ALLOWLISTED_SETTINGS_URIS",
+    "FixGuide",
+    "FixPlaybook",
+    "PlaybookStep",
+    "SETTINGS_NAV_REGISTRY",
+    "SYSTEM_TOOL_REGISTRY",
+    "SettingsNavTarget",
+    "SystemToolTarget",
+    "build_startup_bloat_guidance",
+    "enrich_alert_with_fix_guide",
+    "format_settings_guidance",
+    "format_tool_guidance",
+    "get_fix_guide",
+    "get_settings_nav",
+]
+
+_LOGON_TASKS_PS_COMMAND: str = (
+    "Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' -and "
+    "($_.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }) } "
+    "| Select-Object TaskPath, TaskName, State, Author"
+)
+_BROWSER_UPDATER_WARNING: str = (
+    "Known browser updater tasks (such as Brave, Chrome, or Edge updater tasks) are usually "
+    "legitimate updaters — disabling them can pause browser security updates."
+)
 
 
 @dataclass(frozen=True)
@@ -66,9 +104,10 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="storage.windows_old_present",
         title="Previous Windows Installation Folder (Windows.old)",
         fix_hint=(
-            "If your current Windows build is stable, try Storage Settings (`ms-settings:storagesense`) -> "
-            "Cleanup recommendations -> Previous Windows installation(s), or use Disk Cleanup "
-            "(`cleanmgr` -> select C: -> Clean up system files -> Previous Windows installation(s))."
+            f"If your current Windows build is stable, open "
+            f"{format_settings_guidance('ms-settings:storagesense', sub_path='Cleanup recommendations -> Previous Windows installation(s)')}, "
+            f"or use {format_tool_guidance('cleanmgr')} -> select C: -> Clean up system files -> "
+            f"Previous Windows installation(s)."
         ),
         blast_radius=BlastRadius.BACKUP_FIRST,
         explanation="Removing Windows.old reclaims disk space but disables rolling back to the previous Windows version.",
@@ -77,16 +116,19 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
             steps=(
                 PlaybookStep(
                     instruction=(
-                        "Try Windows Storage Settings first: open `ms-settings:storagesense` -> "
-                        "Cleanup recommendations -> Previous Windows installation(s) -> Clean up."
+                        f"Try Windows Storage Settings first: open "
+                        f"{format_settings_guidance('ms-settings:storagesense', sub_path='Cleanup recommendations -> Previous Windows installation(s) -> Clean up')}."
                     ),
                 ),
                 PlaybookStep(
                     instruction=(
-                        "If Storage Sense does not list or remove `Windows.old`, use Disk Cleanup as the reliable "
-                        'fallback: press `Win + R`, run `cleanmgr`, select `C:`, click "Clean up system files", '
-                        'select `C:` again, check "Previous Windows installation(s)", and click OK.'
+                        f"If Storage Sense does not list or remove `Windows.old`, use "
+                        f"{format_tool_guidance('cleanmgr')} as the reliable fallback: select `C:`, "
+                        f'click "Clean up system files", select `C:` again, check '
+                        f'"Previous Windows installation(s)", and click OK.'
                     ),
+                    command="cleanmgr",
+                    language="Win + R",
                 ),
             ),
             warning=(
@@ -141,7 +183,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         title="High Physical Memory Utilization",
         fix_hint=(
             "Review active processes in Task Manager (Ctrl+Shift+Esc) and disable unnecessary "
-            "startup apps manually in Startup Settings (ms-settings:startupapps)."
+            f"startup apps manually in {format_settings_guidance('ms-settings:startupapps')}."
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="High RAM usage on 8 GB systems is typically driven by browser tabs and background startup apps.",
@@ -180,7 +222,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="hardware.tpm_not_ready",
         title="TPM Security Processor Not Ready",
         fix_hint=(
-            "Open Windows Security -> Device security -> Security processor details (ms-settings:deviceencryption) "
+            f"Open {format_settings_guidance('ms-settings:windowsdefender', sub_path='Open Windows Security -> Device security -> Security processor details')} "
             "and review firmware TPM status before making changes."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
@@ -210,7 +252,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="stability.whea_errors_7d",
         title="WHEA Hardware Error Reports",
         fix_hint=(
-            "Open Event Viewer (eventvwr.msc) -> Windows Logs -> System -> filter by "
+            f"Open {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} -> filter by "
             "`Microsoft-Windows-WHEA-Logger` and verify BIOS/chipset driver versions manually."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
@@ -220,8 +262,8 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="stability.unexpected_shutdowns_7d",
         title="Unexpected Shutdown Events (Kernel-Power 41)",
         fix_hint=(
-            "Inspect surrounding timestamps in Event Viewer (eventvwr.msc) -> System log around "
-            "Event ID 41 to distinguish power loss, battery drop, sleep/resume hang, or driver bugcheck."
+            f"Inspect surrounding timestamps in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            "around Event ID 41 to distinguish power loss, battery drop, sleep/resume hang, or driver bugcheck."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Kernel-Power 41 confirms an unclean shutdown occurred, not by itself proof of overheating or hardware failure.",
@@ -230,8 +272,8 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="stability.gpu_driver_resets_7d",
         title="Display / GPU Driver Resets",
         fix_hint=(
-            "Inspect Display / Event ID 4101 timestamps in Event Viewer (eventvwr.msc) and check "
-            "Windows Update (ms-settings:windowsupdate) or OEM GPU driver release notes manually."
+            f"Inspect Display / Event ID 4101 timestamps in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            f"and check {format_settings_guidance('ms-settings:windowsupdate')} or OEM GPU driver release notes manually."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Repeated GPU timeouts (TDR) can stem from driver regressions, heavy workloads, or power transitions.",
@@ -240,8 +282,8 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="stability.audio_failures_7d",
         title="Audio Subsystem Failure Events",
         fix_hint=(
-            "Review Windows Audio events in Event Viewer (eventvwr.msc) and verify OEM audio driver "
-            "status in Sound Settings (ms-settings:sound)."
+            f"Review Windows Audio events in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            f"and verify OEM audio driver status in {format_settings_guidance('ms-settings:sound')}."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Audio service or driver resets point to audio driver instability rather than hardware failure.",
@@ -250,7 +292,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="servicing.pending_reboot_indicators",
         title="Pending Reboot Indicators Detected",
         fix_hint=(
-            "Check Windows Update (ms-settings:windowsupdate) and perform a manual Restart when convenient."
+            f"Check {format_settings_guidance('ms-settings:windowsupdate')} and perform a manual Restart when convenient."
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Pending-reboot registry flags are advisory signals; some installers leave benign file-rename entries until restart.",
@@ -264,7 +306,10 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
                     ),
                 ),
                 PlaybookStep(
-                    instruction="After restarting, open `ms-settings:windowsupdate` to confirm no remaining updates are waiting.",
+                    instruction=(
+                        f"After restarting, open {format_settings_guidance('ms-settings:windowsupdate')} "
+                        "to confirm no remaining updates are waiting."
+                    ),
                 ),
             ),
             verify="Re-run win-sentinel and confirm `servicing.pending_reboot.indicator_count` drops to `0`.",
@@ -274,7 +319,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="servicing.windows_update_failures_7d",
         title="Windows Update Installation Failures",
         fix_hint=(
-            "Inspect failed KB error codes in Update History (ms-settings:windowsupdate-history) "
+            f"Inspect failed KB error codes in {format_settings_guidance('ms-settings:windowsupdate-history')} "
             "and verify adequate free space on the system drive."
         ),
         blast_radius=BlastRadius.SAFE,
@@ -283,7 +328,10 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
             requires_admin=False,
             steps=(
                 PlaybookStep(
-                    instruction="Open Windows Update history (`ms-settings:windowsupdate-history`) to identify the failing KB or driver name.",
+                    instruction=(
+                        f"Open {format_settings_guidance('ms-settings:windowsupdate-history')} "
+                        "to identify the failing KB or driver name."
+                    ),
                 ),
                 PlaybookStep(
                     instruction=(
@@ -317,7 +365,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="security.defender_rtp_disabled",
         title="Microsoft Defender Real-Time Protection Disabled",
         fix_hint=(
-            "Open Windows Security (ms-settings:windowsdefender) -> Virus & threat protection "
+            f"Open {format_settings_guidance('ms-settings:windowsdefender', sub_path='Virus & threat protection')} "
             "and verify whether Real-Time Protection should be re-enabled or is intentionally managed by another AV."
         ),
         blast_radius=BlastRadius.NEEDS_ADMIN,
@@ -327,7 +375,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="security.defender_tamper_disabled",
         title="Microsoft Defender Tamper Protection Disabled",
         fix_hint=(
-            "Open Windows Security (ms-settings:windowsdefender) -> Virus & threat protection settings "
+            f"Open {format_settings_guidance('ms-settings:windowsdefender', sub_path='Virus & threat protection -> Manage settings')} "
             "and review Tamper Protection manually."
         ),
         blast_radius=BlastRadius.NEEDS_ADMIN,
@@ -337,8 +385,8 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="security.task_executable_missing",
         title="Scheduled Task Points to Missing Executable",
         fix_hint=(
-            "Open Task Scheduler (taskschd.msc) and inspect the listed non-Microsoft task manually "
-            "to confirm whether it is a leftover from an uninstalled app before disabling it."
+            f"Open {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} and inspect the listed "
+            "non-Microsoft task manually to confirm whether it is a leftover from an uninstalled app before disabling it."
         ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Orphaned tasks should always be reviewed by a human before disabling; never auto-delete tasks.",
@@ -347,8 +395,8 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         alert_id="startup.new_bloat_added",
         title="New Third-Party Startup Item Detected",
         fix_hint=(
-            "Open Startup Settings (ms-settings:startupapps) and review newly added third-party apps "
-            "to disable any you do not need at sign-in."
+            f"Review newly added third-party startup apps in {format_settings_guidance('ms-settings:startupapps')} "
+            f"(or inspect `Task:` logon tasks in {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')})."
         ),
         blast_radius=BlastRadius.SAFE,
         explanation="Tracking newly added third-party startup entries helps prevent silent login slowdown.",
@@ -363,7 +411,10 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
     "stability.storage_warnings_7d": FixGuide(
         alert_id="stability.storage_warnings_7d",
         title="Storage Subsystem Warning Events",
-        fix_hint="Correlate Event Viewer storage events (129/153) with SSD reliability counters and ensure backups are current.",
+        fix_hint=(
+            f"Correlate storage events (129/153) in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            "with SSD reliability counters and ensure backups are current."
+        ),
         blast_radius=BlastRadius.BACKUP_FIRST,
         explanation="Storage reset/retry events alone are not proof of physical SSD failure, but warrant correlation with drive counters.",
     ),
@@ -380,18 +431,131 @@ _CATEGORY_FALLBACKS: dict[AlertCategory, FixGuide] = {
     AlertCategory.STABILITY: FixGuide(
         alert_id="fallback.stability",
         title="System Stability Event Observation",
-        fix_hint="Inspect Event Viewer (eventvwr.msc) around the reported UTC timestamps to confirm root cause.",
+        fix_hint=(
+            f"Inspect {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            "around the reported UTC timestamps to confirm root cause."
+        ),
         blast_radius=BlastRadius.MANUAL_REVIEW,
         explanation="Stability alerts summarize structured Event Log evidence for manual review.",
     ),
     AlertCategory.CONFIG: FixGuide(
         alert_id="fallback.config",
         title="Configuration Observation",
-        fix_hint="Review the setting manually in Windows Settings (ms-settings:home) if unexpected.",
+        fix_hint=f"Review the setting manually in {format_settings_guidance('ms-settings:home')} if unexpected.",
         blast_radius=BlastRadius.SAFE,
         explanation="Configuration observations highlight settings or state changes without implying hardware failure.",
     ),
 }
+
+
+def build_startup_bloat_guidance(items: Sequence[str]) -> tuple[str, FixPlaybook]:
+    """Build source-aware fix_hint and playbook for startup.new_bloat_added entries.
+
+    Routes `Task:` logon scheduled tasks to Task Scheduler (`taskschd.msc` + read-only
+    `Get-ScheduledTask` inspection + browser updater note), Registry/Startup-folder/UWP
+    entries to Startup Settings (`ms-settings:startupapps`), and mixed entries to both.
+    """
+    cleaned = [str(item).strip() for item in items if str(item).strip()]
+    task_items = [item for item in cleaned if item.lower().startswith("task:")]
+    app_items = [item for item in cleaned if not item.lower().startswith("task:")]
+
+    if task_items and not app_items:
+        fix_hint = (
+            f"Open {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+            "to inspect the newly added logon scheduled task(s). "
+            f"{_BROWSER_UPDATER_WARNING}"
+        )
+        playbook = FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+                        "and locate the newly listed `Task:` entry (scheduled logon tasks do not appear in Startup Apps):"
+                    ),
+                    command="taskschd.msc",
+                    language="Win + R",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Run this read-only PowerShell command to list active logon-triggered scheduled tasks "
+                        "with their paths and authors:"
+                    ),
+                    command=_LOGON_TASKS_PS_COMMAND,
+                    language="powershell",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Only disable a task if you are sure you do not want it running at sign-in; "
+                        "leave known browser updater tasks (e.g., Brave, Chrome, Edge) enabled unless you manage updates manually."
+                    ),
+                ),
+            ),
+            warning=_BROWSER_UPDATER_WARNING,
+            verify="Re-run win-sentinel after any change to confirm only expected logon scheduled tasks remain active.",
+        )
+        return fix_hint, playbook
+
+    if app_items and not task_items:
+        fix_hint = (
+            f"Open {format_settings_guidance('ms-settings:startupapps')} and review newly added "
+            "third-party startup apps to disable any you do not need at sign-in."
+        )
+        playbook = FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_settings_guidance('ms-settings:startupapps')} and locate the newly added app(s)."
+                    ),
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Toggle **Off** any third-party app you do not need launching automatically at sign-in."
+                    ),
+                ),
+            ),
+            verify="Re-run win-sentinel to confirm disabled apps no longer appear in active startup items.",
+        )
+        return fix_hint, playbook
+
+    # Mixed entries (or empty fallback): provide both Startup Settings and Task Scheduler guidance clearly
+    fix_hint = (
+        f"Review newly added startup apps in {format_settings_guidance('ms-settings:startupapps')}, "
+        f"and inspect newly added `Task:` logon scheduled tasks in "
+        f"{format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')}. "
+        f"{_BROWSER_UPDATER_WARNING}"
+    )
+    playbook = FixPlaybook(
+        requires_admin=False,
+        steps=(
+            PlaybookStep(
+                instruction=(
+                    f"For Registry, Startup folder, or Store startup apps, open "
+                    f"{format_settings_guidance('ms-settings:startupapps')} and toggle **Off** any app you do not need at sign-in."
+                ),
+            ),
+            PlaybookStep(
+                instruction=(
+                    f"For `Task:` scheduled tasks, open "
+                    f"{format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} to inspect them:"
+                ),
+                command="taskschd.msc",
+                language="Win + R",
+            ),
+            PlaybookStep(
+                instruction=(
+                    "Run this read-only PowerShell command to list active logon-triggered scheduled tasks "
+                    "with their paths and authors:"
+                ),
+                command=_LOGON_TASKS_PS_COMMAND,
+                language="powershell",
+            ),
+        ),
+        warning=_BROWSER_UPDATER_WARNING,
+        verify="Re-run win-sentinel to confirm only expected startup apps and logon tasks remain active.",
+    )
+    return fix_hint, playbook
 
 
 def get_fix_guide(
@@ -407,7 +571,7 @@ def get_fix_guide(
             alert_id=alert_id,
             title="Low Volume Free Space",
             fix_hint=(
-                "Open Storage Settings (ms-settings:storagesense) and manually review large Downloads, "
+                f"Open {format_settings_guidance('ms-settings:storagesense')} and manually review large Downloads, "
                 "temporary files, or package caches (`pip`, `npm`)."
             ),
             blast_radius=BlastRadius.SAFE,

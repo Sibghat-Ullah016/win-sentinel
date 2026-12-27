@@ -25,6 +25,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+from src.win_nav import format_settings_guidance
 
 _BYTES_PER_GB = float(1024**3)
 _RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -418,7 +419,10 @@ def collect_memory_startup(
                     summary=f"Memory pressure observed ({ram_used_pct:.1f}% used, {ram_avail_gb:.2f} GB available)",
                     evidence=f"psutil.virtual_memory(): total={ram_total_gb} GB, available={ram_avail_gb} GB",
                     confidence="high",
-                    fix_hint="Inspect active processes in Task Manager (Ctrl+Shift+Esc) and review Startup Apps (ms-settings:startupapps).",
+                    fix_hint=(
+                        "Inspect active processes in Task Manager (Ctrl+Shift+Esc) and review startup apps in "
+                        f"{format_settings_guidance('ms-settings:startupapps')}."
+                    ),
                     blast_radius=BlastRadius.SAFE,
                     dedup_key="memory.ram_pressure",
                 )

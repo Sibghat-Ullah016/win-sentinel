@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.config import MAX_HISTORY_RUNS
-from src.fix_guides import enrich_alert_with_fix_guide
+from src.fix_guides import build_startup_bloat_guidance, enrich_alert_with_fix_guide
 from src.models import SCHEMA_VERSION, utc_now_iso
 from src.utils import index_snapshot_metrics, parse_iso_utc
 
@@ -684,6 +684,7 @@ def _detect_new_startup_bloat(
     bloat_digest = hashlib.sha256(
         "\n".join(sorted(item.lower() for item in redacted_added)).encode("utf-8")
     ).hexdigest()[:8]
+    bloat_fix_hint, bloat_playbook = build_startup_bloat_guidance(redacted_added)
     alert = enrich_alert_with_fix_guide(
         {
             "alert_id": "startup.new_bloat_added",
@@ -692,7 +693,8 @@ def _detect_new_startup_bloat(
             "summary": f"New third-party startup item(s) detected: {joined}",
             "evidence": f"New user_installed startup entries compared to prior snapshot: {joined}",
             "confidence": "high",
-            "fix_hint": "Review newly added startup apps in Startup Settings (ms-settings:startupapps) and disable any you do not recognize.",
+            "fix_hint": bloat_fix_hint,
+            "fix_playbook": bloat_playbook.to_dict(),
             "blast_radius": "safe",
             "dedup_key": f"startup.new_bloat_added:{bloat_digest}",
         }

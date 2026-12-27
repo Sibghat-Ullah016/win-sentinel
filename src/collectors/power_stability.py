@@ -21,6 +21,7 @@ from src.models import (
     utc_now_iso,
 )
 from src.utils import get_powercfg_exe
+from src.win_nav import format_settings_guidance, format_tool_guidance
 
 _FAST_STARTUP_SUBKEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
 _GUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
@@ -351,7 +352,10 @@ def _collect_stability_events(
                 summary=f"{whea_count} WHEA-Logger hardware error report(s) in last 7 days",
                 evidence=f"eventlog:System Provider=Microsoft-Windows-WHEA-Logger count={whea_count} latest={whea_events[0].get('TimeUtc')}",
                 confidence="high",
-                fix_hint="Inspect WHEA Event IDs in Event Viewer (eventvwr.msc) and verify BIOS/chipset drivers.",
+                fix_hint=(
+                    f"Inspect WHEA Event IDs in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                    "and verify BIOS/chipset drivers."
+                ),
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key="stability.whea_errors_7d",
             )
@@ -383,7 +387,10 @@ def _collect_stability_events(
                 summary=f"{kp41_count} unexpected shutdown(s) (Kernel-Power 41) in last 7 days",
                 evidence=f"eventlog:System Kernel-Power ID=41 count={kp41_count} latest={kp41_events[0].get('TimeUtc')} (unexpected shutdown evidence only; not proof of overheating)",
                 confidence="high",
-                fix_hint="Check power/battery delivery, sleep/resume stability, and recent driver changes in Event Viewer.",
+                fix_hint=(
+                    "Check power/battery delivery, sleep/resume stability, and recent driver changes in "
+                    f"{format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')}."
+                ),
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key="stability.unexpected_shutdowns_7d",
             )
@@ -415,7 +422,10 @@ def _collect_stability_events(
                 summary=f"{gpu_count} display/GPU driver reset event(s) in last 7 days",
                 evidence=f"eventlog:System Display/GPU providers count={gpu_count} latest={gpu_events[0].get('TimeUtc')}",
                 confidence="high",
-                fix_hint="Inspect Event ID 4101 timestamps and verify GPU driver stability manually.",
+                fix_hint=(
+                    f"Inspect Event ID 4101 timestamps in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                    f"and check {format_settings_guidance('ms-settings:windowsupdate')} or OEM GPU driver release notes manually."
+                ),
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key="stability.gpu_driver_resets_7d",
             )
@@ -447,7 +457,10 @@ def _collect_stability_events(
                 summary=f"{audio_count} audio subsystem failure event(s) in last 7 days",
                 evidence=f"eventlog:System Audio providers count={audio_count} latest={audio_events[0].get('TimeUtc')}",
                 confidence="medium",
-                fix_hint="Review Windows Audio service/driver events in Event Viewer and check OEM audio driver version.",
+                fix_hint=(
+                    f"Review Windows Audio service/driver events in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                    f"and check {format_settings_guidance('ms-settings:sound')} or OEM audio driver version."
+                ),
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key="stability.audio_failures_7d",
             )
@@ -479,7 +492,10 @@ def _collect_stability_events(
                     "(Event 129/153 alone is not proof of physical SSD failure)"
                 ),
                 confidence="medium",
-                fix_hint="Correlate storage Event IDs in Event Viewer with SSD reliability counters and ensure backups are current.",
+                fix_hint=(
+                    f"Correlate storage Event IDs in {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                    "with SSD reliability counters and ensure backups are current."
+                ),
                 blast_radius=BlastRadius.BACKUP_FIRST,
                 dedup_key="stability.storage_warnings_7d",
             )

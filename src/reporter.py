@@ -19,6 +19,7 @@ from src.analyzer import AnalysisReport
 from src.fix_guides import get_fix_guide
 from src.models import SCHEMA_VERSION, utc_now_iso
 from src.utils import is_reparse_or_symlink, validate_safe_write_path
+from src.win_nav import extract_allowlisted_settings_targets, extract_system_tools
 
 MAX_BUNDLE_BYTES: int = 5_000_000
 BUNDLE_ALLOWLIST: tuple[str, ...] = (
@@ -1438,6 +1439,38 @@ body.dev-mode .dev-only-inline { display: inline; }
   justify-content: center;
 }
 .step-text { font-size: 0.9rem; overflow-wrap: anywhere; }
+.nav-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 8px;
+}
+.nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  line-height: 1.3;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nav-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+  text-decoration: none;
+}
+.nav-meta {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .code-block {
   margin-top: 6px;
   border-radius: 8px;
@@ -1975,6 +2008,45 @@ def _build_kpi_tiles(
     ]
 
 
+def _render_nav_actions_html(
+    text: str,
+    *,
+    existing_command: str = "",
+    include_tool_blocks: bool = True,
+) -> tuple[str, bool]:
+    """Render allowlisted clickable ms-settings: links and copyable Win+R tool blocks for HTML."""
+    parts: list[str] = []
+    has_copy = False
+
+    for target in extract_allowlisted_settings_targets(text):
+        menu_html = _esc(target.menu_path).replace(" -&gt; ", " &rarr; ")
+        parts.append(
+            '<div class="nav-action">'
+            f'<a class="nav-btn" href="{_esc(target.uri)}">{_esc(target.label)}</a>'
+            f'<span class="nav-meta">{menu_html} &middot; '
+            f'Press <code>Win + R</code>, paste <code>{_esc(target.run_command)}</code></span>'
+            "</div>"
+        )
+
+    if include_tool_blocks:
+        existing_low = existing_command.strip().lower()
+        for tool in extract_system_tools(text):
+            if existing_low and tool.command.lower() in existing_low:
+                continue
+            has_copy = True
+            parts.append(
+                '<div class="code-block">'
+                '<div class="code-bar">'
+                f'<span class="code-lang">{_esc(tool.language)} &middot; {_esc(tool.name)}</span>'
+                '<button type="button" class="copy-btn" data-label="Copy" aria-label="Copy command">Copy</button>'
+                "</div>"
+                f"<pre><code>{_esc(tool.command)}</code></pre>"
+                "</div>"
+            )
+
+    return "".join(parts), has_copy
+
+
 def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
     """Render a structured fix playbook as an offline-safe HTML action card block."""
     parts: list[str] = ['<div class="playbook">']
@@ -1982,10 +2054,12 @@ def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
 
     warning = str(playbook.get("warning") or "").strip()
     if warning:
+        warn_nav_html, warn_copy = _render_nav_actions_html(warning)
+        has_copy_btn = has_copy_btn or warn_copy
         parts.append(
             '<div class="callout callout-warn">'
             '<div class="callout-title">Warning</div>'
-            f"<div>{_format_inline_rich_html(warning)}</div>"
+            f"<div>{_format_inline_rich_html(warning)}{warn_nav_html}</div>"
             "</div>"
         )
 
@@ -1997,8 +2071,15 @@ def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
         instruction = str(step.get("instruction") or "").strip()
         if not instruction:
             continue
-        li_parts = [f'<div class="step-text">{_format_inline_rich_html(instruction)}</div>']
         command = str(step.get("command") or "").strip()
+        step_nav_html, step_nav_copy = _render_nav_actions_html(
+            instruction,
+            existing_command=command,
+        )
+        has_copy_btn = has_copy_btn or step_nav_copy
+        li_parts = [f'<div class="step-text">{_format_inline_rich_html(instruction)}</div>']
+        if step_nav_html:
+            li_parts.append(step_nav_html)
         if command:
             has_copy_btn = True
             lang = str(step.get("language") or "").strip() or "shell"
@@ -2019,10 +2100,12 @@ def _render_playbook_html(playbook: dict[str, Any]) -> tuple[str, bool]:
 
     verify = str(playbook.get("verify") or "").strip()
     if verify:
+        verify_nav_html, verify_copy = _render_nav_actions_html(verify)
+        has_copy_btn = has_copy_btn or verify_copy
         parts.append(
             '<div class="callout callout-verify">'
             '<div class="callout-title">Verify</div>'
-            f"<div>{_format_inline_rich_html(verify)}</div>"
+            f"<div>{_format_inline_rich_html(verify)}{verify_nav_html}</div>"
             "</div>"
         )
 
@@ -2127,9 +2210,12 @@ def _render_html_alerts(
             has_copy_buttons = has_copy_buttons or pb_has_copy
             items.append(pb_html)
         else:
+            hint_raw = str(alert.get("fix_hint", ""))
+            hint_nav_html, hint_has_copy = _render_nav_actions_html(hint_raw)
+            has_copy_buttons = has_copy_buttons or hint_has_copy
             items.append(
                 f'<div class="alert-hint"><strong>Next step:</strong> '
-                f'{_format_inline_code_html(str(alert.get("fix_hint", "")))}</div>'
+                f"{_format_inline_code_html(hint_raw)}{hint_nav_html}</div>"
             )
 
         explanation = str(alert.get("fix_explanation") or "").strip()
@@ -2838,7 +2924,8 @@ def render_html_report(
     if safe_notes:
         body_parts.append("<ul>")
         for note in safe_notes:
-            body_parts.append(f"<li>{_format_inline_code_html(note)}</li>")
+            note_nav_html, _ = _render_nav_actions_html(note)
+            body_parts.append(f"<li>{_format_inline_code_html(note)}{note_nav_html}</li>")
         body_parts.append("</ul>")
     body_parts.append("</div>")
 

@@ -25,6 +25,7 @@ from src.models import (
     utc_now_iso,
 )
 from src.utils import get_powercfg_exe, is_running_as_admin
+from src.win_nav import format_settings_guidance
 
 
 def is_admin() -> bool:
@@ -1466,7 +1467,9 @@ def _derive_hardware_metric_alerts(metrics: list[Metric]) -> list[Alert]:
                     summary="TPM security processor is reported as not ready",
                     evidence=f"{m.source}: TpmReady=False",
                     confidence="high",
-                    fix_hint="Review Windows Security -> Device security -> Security processor details (ms-settings:deviceencryption).",
+                    fix_hint=(
+                        f"Review {format_settings_guidance('ms-settings:windowsdefender', sub_path='Open Windows Security -> Device security -> Security processor details')}."
+                    ),
                     blast_radius=BlastRadius.MANUAL_REVIEW,
                     dedup_key="hardware.tpm_not_ready",
                 )

@@ -49,7 +49,7 @@ _FORBIDDEN_PERSONAL_DIR_NAMES: frozenset[str] = frozenset(
 _EDGE_MANUAL_POLICY_WARNING: str = (
     "No Microsoft Edge policy key exists. Creating HKCU\\SOFTWARE\\Policies\\Microsoft\\Edge "
     "would cause Edge to show 'Managed by your organization'. Change Background Mode manually "
-    "at edge://settings/system (or delete that policy key to undo if set via policy)."
+    "in Microsoft Edge by opening edge://settings/system in the address bar (or delete that policy key to undo if set via policy)."
 )
 
 

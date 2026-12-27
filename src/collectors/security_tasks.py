@@ -24,6 +24,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
+from src.win_nav import format_settings_guidance, format_tool_guidance
 
 _ENV_VAR_RE = re.compile(r"%([^%]+)%")
 _NON_EXEC_CLASSES = frozenset(
@@ -276,7 +277,10 @@ def _collect_defender(
                         summary="Windows Defender Real-Time Protection is disabled",
                         evidence="cim:Get-MpComputerStatus RealTimeProtectionEnabled=False",
                         confidence="high",
-                        fix_hint="Review Windows Security -> Virus & threat protection (ms-settings:windowsdefender) unless another active AV intentionally manages protection.",
+                        fix_hint=(
+                            f"Review {format_settings_guidance('ms-settings:windowsdefender', sub_path='Virus & threat protection')} "
+                            "unless another active AV intentionally manages protection."
+                        ),
                         blast_radius=BlastRadius.NEEDS_ADMIN,
                         dedup_key="security.defender_rtp_disabled",
                     )
@@ -316,7 +320,10 @@ def _collect_defender(
                     summary="Windows Defender Tamper Protection is disabled",
                     evidence="cim:Get-MpComputerStatus IsTamperProtected=False",
                     confidence="high",
-                    fix_hint="Verify Tamper Protection manually in Windows Security (ms-settings:windowsdefender).",
+                    fix_hint=(
+                        f"Verify Tamper Protection manually in "
+                        f"{format_settings_guidance('ms-settings:windowsdefender', sub_path='Virus & threat protection -> Manage settings')}."
+                    ),
                     blast_radius=BlastRadius.NEEDS_ADMIN,
                     dedup_key="security.defender_tamper_disabled",
                 )
@@ -437,7 +444,10 @@ def _collect_scheduled_tasks(
                 summary=f"{missing_count} non-Microsoft scheduled task action(s) point to missing executables",
                 evidence=f"cim:Get-ScheduledTask missing targets: {sample}",
                 confidence="high",
-                fix_hint="Inspect listed tasks manually in Task Scheduler (taskschd.msc) before deciding whether to disable or remove them; never auto-delete.",
+                fix_hint=(
+                    f"Inspect listed tasks manually in {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+                    "before deciding whether to disable or remove them; never auto-delete."
+                ),
                 blast_radius=BlastRadius.MANUAL_REVIEW,
                 dedup_key=f"security.task_executable_missing:{digest}",
             )
