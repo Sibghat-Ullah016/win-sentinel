@@ -806,6 +806,169 @@ class TestRedactionEngine:
         # Persisted snapshot JSON stays untouched UTC ISO-8601
         assert snap["collectors"][0]["alerts"][0]["evidence"] == "WindowsUpdateClient last_failure=2026-12-24T11:20:59Z"
 
+    def test_redacts_windows_sids_including_concatenated_task_names_across_outputs(
+        self, tmp_path: Path
+    ) -> None:
+        import html as html_mod
+        import re
+
+        sid_upper = "S-1-5-21-1234567890-2345678901-3456789012-1001"
+        sid_lower = "s-1-5-21-987654321-123456789-555555555-500"
+        task_name = f"Task:BraveSoftwareUpdateTaskUser{sid_upper}UA"
+
+        redacted_task = redact_text(task_name)
+        assert sid_upper not in redacted_task
+        assert redacted_task == "Task:BraveSoftwareUpdateTaskUser<REDACTED_SID>UA"
+
+        redacted_lower = redact_text(f"Account {sid_lower} triggered task")
+        assert sid_lower not in redacted_lower
+        assert "<REDACTED_SID>" in redacted_lower
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "memory_startup",
+                    "status": "ok",
+                    "duration_ms": 40,
+                    "metrics": [
+                        {
+                            "name": "startup.user_installed.items",
+                            "value": task_name,
+                            "unit": "list",
+                            "status": "healthy",
+                            "source": "aggregated",
+                            "reason": f"Matched {task_name}",
+                        }
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "startup.new_bloat_added",
+                            "category": "config",
+                            "severity": "warning",
+                            "summary": f"New startup item detected: {task_name}",
+                            "evidence": f"ScheduledTask={task_name}",
+                            "confidence": "high",
+                            "fix_hint": "Review Task Scheduler",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "startup.new_bloat_added",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        html_out = render_html_report(snap, analysis=analysis)
+        md_out = render_markdown_report(snap, analysis=analysis)
+
+        assert sid_upper not in html_out
+        assert "&lt;REDACTED_SID&gt;" in html_out
+        assert sid_upper not in md_out
+        assert "<REDACTED_SID>" in md_out
+
+        summary_match = re.search(
+            r'<pre id="redacted-summary-data"[^>]*>(.*?)</pre>',
+            html_out,
+            flags=re.DOTALL,
+        )
+        assert summary_match is not None
+        summary_text = html_mod.unescape(summary_match.group(1))
+        assert sid_upper not in summary_text
+        assert "<REDACTED_SID>" in summary_text
+
+        bundle_zip = tmp_path / "sid_bundle.zip"
+        export_redacted_bundle(snap, analysis, bundle_zip)
+        with zipfile.ZipFile(bundle_zip, "r") as zf:
+            for member in BUNDLE_ALLOWLIST:
+                blob = zf.read(member).decode("utf-8")
+                assert sid_upper not in blob, f"Bundle {member} leaked Windows SID"
+
+    def test_redacts_ipv4_in_report_notes_and_copy_summary_while_preserving_driver_versions(
+        self,
+    ) -> None:
+        import html as html_mod
+        import re
+
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "is_admin": False,
+            "collectors": [
+                {
+                    "module": "hardware_smart",
+                    "status": "ok",
+                    "duration_ms": 50,
+                    "metrics": [
+                        {
+                            "name": "hardware.driver.wifi.version",
+                            "value": "23.40.0.4",
+                            "unit": "version",
+                            "status": "healthy",
+                            "source": "cim:Win32_PnPSignedDriver",
+                            "reason": "Wi-Fi driver 23.40.0.4 installed",
+                        },
+                        {
+                            "name": "hardware.driver.gpu.version",
+                            "value": "31.0.120.4",
+                            "unit": "version",
+                            "status": "healthy",
+                            "source": "cim:Win32_PnPSignedDriver",
+                            "reason": "GPU driver 31.0.120.4 installed",
+                        },
+                    ],
+                    "alerts": [
+                        {
+                            "alert_id": "stability.gpu_driver_resets_7d",
+                            "category": "stability",
+                            "severity": "warning",
+                            "summary": "GPU driver reset reported on host 192.168.50.10",
+                            "evidence": "amdkmdag driver version 31.0.120.4 reset",
+                            "confidence": "high",
+                            "fix_hint": "Update GPU driver",
+                            "blast_radius": "manual_review",
+                            "dedup_key": "stability.gpu_driver_resets_7d",
+                        }
+                    ],
+                    "errors": [],
+                }
+            ],
+        }
+        analysis = analyze_snapshot(snap)
+        notes = ["Backup failed on 192.168.1.42 and fallback 10.0.0.5"]
+
+        html_out = render_html_report(snap, notes=notes, analysis=analysis)
+        md_out = render_markdown_report(snap, notes=notes, analysis=analysis)
+
+        # Notes strictly redact IPv4 in both HTML and Markdown even with default strict_ipv4=False
+        assert "192.168.1.42" not in html_out
+        assert "10.0.0.5" not in html_out
+        assert "192.168.1.42" not in md_out
+        assert "10.0.0.5" not in md_out
+        assert "&lt;REDACTED_IP&gt;" in html_out
+        assert "<REDACTED_IP>" in md_out
+
+        # Copy Redacted Summary (#redacted-summary-data) strictly redacts IPv4 even on driver alerts
+        summary_match = re.search(
+            r'<pre id="redacted-summary-data"[^>]*>(.*?)</pre>',
+            html_out,
+            flags=re.DOTALL,
+        )
+        assert summary_match is not None
+        summary_text = html_mod.unescape(summary_match.group(1))
+        assert "192.168.50.10" not in summary_text
+        assert "<REDACTED_IP>" in summary_text
+
+        # Driver version metrics stay intact in report bodies
+        assert "23.40.0.4" in html_out
+        assert "31.0.120.4" in html_out
+        assert "23.40.0.4" in md_out
+        assert "31.0.120.4" in md_out
+
 
 class TestRedactedZipBundle:
     def test_export_bundle_contains_only_allowlisted_redacted_files_and_valid_manifest(

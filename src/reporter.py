@@ -68,6 +68,7 @@ _CLI_SECRET_RE = re.compile(
     r'("[^"]*"|\'[^\']*\'|[^\s,;]+)'
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_WIN_SID_RE = re.compile(r"(?i)S-1-5-21(?:-\d+){3,}")
 _ISO_UTC_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"
 )
@@ -627,6 +628,7 @@ def redact_text(
     out = _SERIAL_KV_RE.sub(r"\1<REDACTED_SERIAL>", out)
     out = _CLI_SECRET_RE.sub(r"\1<REDACTED_ARG>", out)
     out = _BEARER_RE.sub(r"\1<REDACTED_TOKEN>", out)
+    out = _WIN_SID_RE.sub("<REDACTED_SID>", out)
     return out
 
 
@@ -887,7 +889,7 @@ def render_markdown_report(
                 str(n),
                 username=username,
                 computer_name=computer_name,
-                redact_ipv4=strict_ipv4,
+                redact_ipv4=True,
             )
             for n in notes
         ]
@@ -2676,7 +2678,7 @@ def _build_redacted_plain_summary(
     priv_label: str,
     username: str | None = None,
     computer_name: str | None = None,
-    strict_ipv4: bool = False,
+    strict_ipv4: bool = True,
 ) -> str:
     """Build a strictly redacted plain-text summary suitable for clipboard sharing."""
     metrics = _index_snapshot_metrics(safe_snapshot)
@@ -2830,7 +2832,7 @@ def render_html_report(
             str(n),
             username=username,
             computer_name=computer_name,
-            redact_ipv4=strict_ipv4,
+            redact_ipv4=True,
         )
         for n in notes
     ]
@@ -2879,7 +2881,7 @@ def render_html_report(
         priv_label=priv_label,
         username=username,
         computer_name=computer_name,
-        strict_ipv4=strict_ipv4,
+        strict_ipv4=True,
     )
 
     body_parts: list[str] = [

@@ -210,13 +210,13 @@ class TestSubprocessSafetyAndFallback:
         assert isinstance(argv, list)
         assert Path(argv[0]).is_absolute()
         assert argv[0].lower().endswith(r"\windowspowershell\v1.0\powershell.exe")
-        assert argv[1:6] == [
+        assert argv[1:4] == [
             "-NoProfile",
             "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
             "-Command",
         ]
+        assert "-ExecutionPolicy" not in argv
+        assert "Bypass" not in argv
         assert kwargs.get("shell", False) is False
         assert kwargs.get("timeout") == 20
 

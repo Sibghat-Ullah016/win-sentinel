@@ -810,3 +810,96 @@ class TestMenuSettingsIntegration:
         ):
             assert expected in lines, f"Expected {expected!r} in output:\n{completed.stdout}"
 
+    def test_menu_elevated_launcher_neutralizes_unicode_smart_quote_breakout(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$q2018 = [char]0x2018; $q2019 = [char]0x2019; $q201A = [char]0x201A; $q201B = [char]0x201B; "
+            "$RepoRoot = 'C:\\Users\\O' + $q2019 + '; Write-Output INJECTED_ROOT; #' + $q2018 + '\\win-sentinel'; "
+            "$PythonExe = 'C:\\Users\\O' + $q201A + '; Write-Output INJECTED_PY; #\\python.exe'; "
+            "$script:CapturedEncoded = $null; "
+            "function Start-Process { "
+            "  param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [string]$Verb, [switch]$Wait, [switch]$PassThru) "
+            "  $idx = [Array]::IndexOf($ArgumentList, '-EncodedCommand'); "
+            "  if ($idx -ge 0 -and ($idx + 1) -lt $ArgumentList.Length) { $script:CapturedEncoded = $ArgumentList[$idx + 1] }; "
+            "  return [pscustomobject]@{ ExitCode = 0 } "
+            "}; "
+            "$evilArg = '--run' + $q201B + '; Write-Output INJECTED_ARG; #'; "
+            "$ok = Invoke-SentinelElevated -Arguments @($evilArg, '--force'); "
+            "if (-not $ok -or [string]::IsNullOrEmpty($script:CapturedEncoded)) { exit 3 }; "
+            "$decoded = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($script:CapturedEncoded)); "
+            "$innerTokens = $null; $innerErrors = $null; "
+            "$innerAst = [System.Management.Automation.Language.Parser]::ParseInput($decoded, [ref]$innerTokens, [ref]$innerErrors); "
+            "Write-Output ('PARSE_ERRORS=' + $innerErrors.Count); "
+            "$cmds = $innerAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true); "
+            "$cmdNames = @($cmds | ForEach-Object { $_.GetCommandName() }); "
+            "Write-Output ('HAS_WRITE_OUTPUT=' + ($cmdNames -contains 'Write-Output')); "
+            "$strLiterals = @($innerAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value }); "
+            "Write-Output ('ROOT_ROUNDTRIP=' + ($strLiterals -contains $RepoRoot)); "
+            "Write-Output ('PY_ROUNDTRIP=' + ($strLiterals -contains $PythonExe)); "
+            "Write-Output ('ARG_ROUNDTRIP=' + ($strLiterals -contains $evilArg));"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = set(completed.stdout.splitlines())
+        assert "PARSE_ERRORS=0" in lines, completed.stdout
+        assert "HAS_WRITE_OUTPUT=False" in lines, completed.stdout
+        assert "ROOT_ROUNDTRIP=True" in lines, completed.stdout
+        assert "PY_ROUNDTRIP=True" in lines, completed.stdout
+        assert "ARG_ROUNDTRIP=True" in lines, completed.stdout
+
+    def test_menu_settings_numeric_inputs_reject_non_numeric_injection_before_python(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "function Get-SentinelConfig { return @{ report_format='both'; auto_open=$true; theme='auto'; battery_deferral_pct=20; retention_count=30; redact_markdown=$true } }; "
+            "$script:Invoked = New-Object System.Collections.Generic.List[string]; "
+            "function Invoke-Sentinel { param([string[]]$Arguments) $script:Invoked.Add(($Arguments -join ' ')) }; "
+            "$script:HostOut = New-Object System.Collections.Generic.List[string]; "
+            "function Write-Host { param([object]$Object = '', [ConsoleColor]$ForegroundColor, [switch]$NoNewline) $script:HostOut.Add([string]$Object) }; "
+            "$script:Inputs = [System.Collections.Queue]::new(@("
+            "  '4', '50\" --config reset',"
+            "  '4', '-10',"
+            "  '4', '35%',"
+            "  '5', '50\\\" --data-dir C:\\Temp --config reset',"
+            "  '5', '60',"
+            "  '0'"
+            ")); "
+            "function Read-MenuInput { param([string]$Prompt) if ($script:Inputs.Count -gt 0) { return $script:Inputs.Dequeue() } return $null }; "
+            "Show-SettingsMenu; "
+            "Write-Output ('INVOKED_COUNT=' + $script:Invoked.Count); "
+            "foreach ($call in $script:Invoked) { Write-Output ('CALL=' + $call) }; "
+            "$rejectedMsgs = @($script:HostOut | Where-Object { $_ -match 'Invalid|whole number|number' }); "
+            "Write-Output ('REJECTED_MSG_COUNT=' + $rejectedMsgs.Count);"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = completed.stdout.splitlines()
+        assert "INVOKED_COUNT=2" in lines, completed.stdout
+        assert "CALL=--config set battery_deferral_pct=35" in lines, completed.stdout
+        assert "CALL=--config set retention_count=60" in lines, completed.stdout
+        assert not any("--config reset" in line or "--data-dir" in line for line in lines), completed.stdout
+        rejected_line = next((line for line in lines if line.startswith("REJECTED_MSG_COUNT=")), "REJECTED_MSG_COUNT=0")
+        assert int(rejected_line.split("=", 1)[1]) >= 3, completed.stdout
+
+

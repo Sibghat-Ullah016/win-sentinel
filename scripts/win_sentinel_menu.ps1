@@ -245,9 +245,9 @@ function Invoke-SentinelElevated {
     param([string[]]$Arguments)
     $system32Dir = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
     $psExe = Join-Path $system32Dir "WindowsPowerShell\v1.0\powershell.exe"
-    $escapedRoot = $RepoRoot.Replace("'", "''")
-    $escapedPy = $PythonExe.Replace("'", "''")
-    $escapedArgs = ($Arguments | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ", "
+    $escapedRoot = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($RepoRoot)
+    $escapedPy = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($PythonExe)
+    $escapedArgs = ($Arguments | ForEach-Object { "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($_) + "'" }) -join ", "
     $innerScript = @"
 Set-Location -LiteralPath '$escapedRoot'
 & '$escapedPy' -m src.main @($escapedArgs)
@@ -346,13 +346,22 @@ function Show-SettingsMenu {
                 $val = Read-MenuInput -Prompt "Skip automatic scans when battery is under what %? (5 - 80)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
                     $cleaned = ([string]$val).Trim().TrimEnd('%').Trim()
-                    Invoke-Sentinel -Arguments @("--config", "set", ("battery_deferral_pct={0}" -f $cleaned))
+                    if ($cleaned -match '^\d+$') {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("battery_deferral_pct={0}" -f $cleaned))
+                    } else {
+                        Write-Host "Invalid battery percentage '$val'. Enter a whole number between 5 and 80." -ForegroundColor Red
+                    }
                 }
             }
             "5" {
                 $val = Read-MenuInput -Prompt "How many recent reports should be kept? (5 - 365)"
                 if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
-                    Invoke-Sentinel -Arguments @("--config", "set", ("retention_count={0}" -f ([string]$val).Trim()))
+                    $cleaned = ([string]$val).Trim()
+                    if ($cleaned -match '^\d+$') {
+                        Invoke-Sentinel -Arguments @("--config", "set", ("retention_count={0}" -f $cleaned))
+                    } else {
+                        Write-Host "Invalid report count '$val'. Enter a whole number between 5 and 365." -ForegroundColor Red
+                    }
                 }
             }
             "6" {

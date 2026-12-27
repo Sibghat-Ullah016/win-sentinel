@@ -435,8 +435,6 @@ def run_powershell_batch(
         resolve_powershell_exe(),
         "-NoProfile",
         "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
         "-Command",
         script,
     ]
