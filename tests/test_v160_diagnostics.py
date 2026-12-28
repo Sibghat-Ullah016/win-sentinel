@@ -36,7 +36,6 @@ class TestBsodEventCorrelator:
             "8002",
             "8003",
             "11002",
-            "11004",
             "ReasonCode",
             "CrashEvents",
             "RecentUpdates",
@@ -45,6 +44,7 @@ class TestBsodEventCorrelator:
             "WifiError",
         ):
             assert token in body, f"Missing {token!r} in power_stability_events batch query"
+        assert "11004" not in body, "Informational Event ID 11004 must be excluded from WLAN query"
 
         # Strictly read-only, capped, no network/write cmdlets
         lowered = body.lower()
@@ -257,15 +257,22 @@ class TestWifiInstabilityCorrelator:
         assert target.menu_path == "Settings -> Network & internet -> Wi-Fi"
         assert target.run_command == "ms-settings:network-wifi"
 
-    def test_below_noise_threshold_and_user_initiated_disconnects_emit_no_alert(self) -> None:
+    def test_below_noise_threshold_and_benign_reasons_emit_no_alert(self) -> None:
         payload = {
             "Events": [],
             "CrashEvents": [],
             "RecentUpdates": [],
             "RecentServices": [],
             "WifiEvents": [
+                # Event 11004 must be completely ignored
+                {"Id": 11004, "TimeUtc": "2026-12-26T07:00:00Z", "ReasonCode": "0x00000000", "ReasonText": "Wireless security stopped."},
+                # Benign 8003 reasons
                 {"Id": 8003, "TimeUtc": "2026-12-26T08:00:00Z", "ReasonCode": "0x00000000", "ReasonText": "The network is disconnected by the user."},
-                {"Id": 8003, "TimeUtc": "2026-12-26T09:00:00Z", "ReasonCode": "0x00000000", "ReasonText": "User initiated disconnect"},
+                {"Id": 8003, "TimeUtc": "2026-12-26T08:15:00Z", "ReasonCode": "0x00020001", "ReasonText": "The client wants to establish a new connection."},
+                {"Id": 8003, "TimeUtc": "2026-12-26T08:30:00Z", "ReasonCode": "0x00020002", "ReasonText": "The network is disconnected due to a temporary-disconnect request."},
+                # Benign 8002 reason
+                {"Id": 8002, "TimeUtc": "2026-12-26T09:00:00Z", "ReasonCode": "0x00028001", "ReasonText": "No connectable Access Point was visible."},
+                # Only 2 genuinely non-benign events remain
                 {"Id": 8002, "TimeUtc": "2026-12-26T10:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Driver disconnected"},
                 {"Id": 11002, "TimeUtc": "2026-12-26T11:00:00Z", "ReasonCode": "0x00010002", "ReasonText": "Auth failed"},
             ],
@@ -277,15 +284,36 @@ class TestWifiInstabilityCorrelator:
         assert metric.status == MetricStatus.HEALTHY
         assert alerts == []
 
-    def test_above_threshold_emits_instability_alert_with_reason_codes_and_nav(self) -> None:
+        # 14 hard failures -> still HEALTHY (threshold is >= 15)
+        hard_14 = [
+            {"Id": 8002, "TimeUtc": f"2026-12-26T{i:02d}:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Drop"}
+            for i in range(14)
+        ]
+        m14, a14 = power_stability._collect_wifi_instability({"WifiEvents": hard_14, "WifiError": None})
+        assert next(m for m in m14 if m.name == "stability.wifi_disconnects.7d").status == MetricStatus.HEALTHY
+        assert a14 == []
+
+        # 39 total non-benign 8003 events -> still HEALTHY (threshold is >= 40)
+        tot_39 = [
+            {"Id": 8003, "TimeUtc": "2026-12-26T12:00:00Z", "ReasonCode": "0x00028009", "ReasonText": "Signal lost"}
+            for _ in range(39)
+        ]
+        m39, a39 = power_stability._collect_wifi_instability({"WifiEvents": tot_39, "WifiError": None})
+        assert next(m for m in m39 if m.name == "stability.wifi_disconnects.7d").status == MetricStatus.HEALTHY
+        assert a39 == []
+
+    def test_above_threshold_emits_warning_capped_alert_with_reason_codes_and_nav(self) -> None:
+        # 15 hard failures (8002 + 11002) -> WARNING
         wifi_events = [
-            {"Id": 8002, "TimeUtc": "2026-12-26T08:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Driver disconnected"},
-            {"Id": 11002, "TimeUtc": "2026-12-26T09:00:00Z", "ReasonCode": "0x00010002", "ReasonText": "Auth timeout"},
-            {"Id": 11004, "TimeUtc": "2026-12-26T10:00:00Z", "ReasonCode": "0x00010002", "ReasonText": "Security failed"},
+            {"Id": 8002, "TimeUtc": f"2026-12-26T{i:02d}:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Driver disconnected"}
+            for i in range(8)
+        ] + [
+            {"Id": 11002, "TimeUtc": f"2026-12-26T{i:02d}:30:00Z", "ReasonCode": "0x00010002", "ReasonText": "Auth timeout"}
+            for i in range(7)
         ]
         metrics, alerts = power_stability._collect_wifi_instability({"WifiEvents": wifi_events, "WifiError": None})
         metric = next(m for m in metrics if m.name == "stability.wifi_disconnects.7d")
-        assert metric.value == 3
+        assert metric.value == 15
         assert metric.status == MetricStatus.WARNING
         assert len(alerts) == 1
         alert = alerts[0]
@@ -297,15 +325,48 @@ class TestWifiInstabilityCorrelator:
         assert "0x00010002" in alert.evidence
         assert "0x00028003" in alert.evidence
 
-        # Critical threshold (>= 10 hard failures)
+        # 40 total non-benign 8003 events -> WARNING
+        tot_40 = [
+            {"Id": 8003, "TimeUtc": "2026-12-26T12:00:00Z", "ReasonCode": "0x00028009", "ReasonText": "Signal lost"}
+            for _ in range(40)
+        ]
+        m40, a40 = power_stability._collect_wifi_instability({"WifiEvents": tot_40, "WifiError": None})
+        assert next(m for m in m40 if m.name == "stability.wifi_disconnects.7d").status == MetricStatus.WARNING
+        assert a40[0].severity == AlertSeverity.WARNING
+
+        # Severity MUST stay capped at WARNING even with 100 hard failures (never CRITICAL)
         many_events = [
-            {"Id": 8002, "TimeUtc": f"2026-12-26T{i:02d}:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Drop"}
-            for i in range(10)
+            {"Id": 8002, "TimeUtc": "2026-12-26T12:00:00Z", "ReasonCode": "0x00028003", "ReasonText": "Drop"}
+            for _ in range(100)
         ]
         c_metrics, c_alerts = power_stability._collect_wifi_instability({"WifiEvents": many_events, "WifiError": None})
         c_metric = next(m for m in c_metrics if m.name == "stability.wifi_disconnects.7d")
-        assert c_metric.status == MetricStatus.CRITICAL
-        assert c_alerts[0].severity == AlertSeverity.CRITICAL
+        assert c_metric.status == MetricStatus.WARNING
+        assert c_alerts[0].severity == AlertSeverity.WARNING
+
+    def test_analyzer_caps_wifi_penalty_at_5_even_if_critical_status(self) -> None:
+        snap = {
+            "schema_version": 1,
+            "collected_at": "2026-12-27T12:00:00Z",
+            "mode": "run",
+            "collectors": [
+                {
+                    "module": "power_stability",
+                    "status": "ok",
+                    "metrics": [
+                        {"name": "stability.whea_errors.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.unexpected_shutdowns.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.gpu_driver_resets.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.audio_failures.7d", "value": 0, "unit": "events", "status": "healthy", "source": "eventlog", "reason": ""},
+                        {"name": "stability.wifi_disconnects.7d", "value": 100, "unit": "events", "status": "critical", "source": "eventlog", "reason": "100 drops"},
+                    ],
+                    "alerts": [],
+                    "errors": [],
+                }
+            ],
+        }
+        report = analyze_snapshot(snap)
+        assert report.stability.penalty_points == 5
 
     def test_wifi_log_unavailable_reports_unavailable_without_error(self) -> None:
         metrics, alerts = power_stability._collect_wifi_instability({"WifiEvents": [], "WifiError": "log_unavailable"})

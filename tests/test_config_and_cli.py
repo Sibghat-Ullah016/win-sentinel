@@ -902,4 +902,51 @@ class TestMenuSettingsIntegration:
         rejected_line = next((line for line in lines if line.startswith("REJECTED_MSG_COUNT=")), "REJECTED_MSG_COUNT=0")
         assert int(rejected_line.split("=", 1)[1]) >= 3, completed.stdout
 
+    def test_menu_named_checkpoints_validation_and_options(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        raw = menu_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), "win_sentinel_menu.ps1 must be UTF-8 without BOM"
+        assert b"\r\n" in raw, "win_sentinel_menu.ps1 must use CRLF"
+        assert b"\n" not in raw.replace(b"\r\n", b""), "win_sentinel_menu.ps1 must not contain bare LF"
+
+        text = raw.decode("utf-8")
+        assert "[12] Save Named Checkpoint" in text
+        assert "[13] Compare Against Checkpoint" in text
+        assert "Test-ValidCheckpointName" in text
+        assert '"--checkpoint"' in text
+        assert '"--compare-checkpoint"' in text
+        assert '"--list-checkpoints"' in text
+        assert "ConvertFrom-Json" not in text
+        assert "ConvertTo-Json" not in text
+
+        # Zero raw CLI flags in Write-Host display text
+        for line in text.splitlines():
+            if "Write-Host" in line:
+                for raw_flag in ("--checkpoint", "--compare-checkpoint", "--list-checkpoints"):
+                    assert raw_flag not in line, f"Raw CLI flag {raw_flag!r} found in menu display: {line}"
+
+        # Test Test-ValidCheckpointName via PowerShell AST loader
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$good = @('pre_update', 'before-driver', 'A', ('a' * 48)); "
+            "$bad = @('', '../evil', 'a/b', 'a\\b', '-dash', '_under', 'has space', 'a;calc', ('a' * 49)); "
+            "foreach ($g in $good) { if (-not (Test-ValidCheckpointName -Name $g)) { Write-Output ('BAD_REJECT=' + $g); exit 1 } }; "
+            "foreach ($b in $bad) { if (Test-ValidCheckpointName -Name $b) { Write-Output ('BAD_ACCEPT=' + $b); exit 1 } }; "
+            "Write-Output 'CP_VALIDATE_OK'"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        assert "CP_VALIDATE_OK" in completed.stdout
+
+
 

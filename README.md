@@ -38,17 +38,21 @@ python -m venv .venv
 
 - **Health Audit (`--run`):** Runs six read-only collectors backed by a batched single-subprocess PowerShell/CIM runner, generating an executive HTML report with a **Plain-English / Developer Mode** toggle (raw metric keys, `Source` column, and **Batch Query Timings**), **One-Click Copy Redacted Summary** (with `file://` clipboard fallback), inline **SVG Trends** sparklines (`C:` free space, Battery Health %, Startup Apps), and accurate total scan duration.
 - **Fix Verification (`--verify-fix`):** Runs a fresh scan and diffs it against the immediately preceding history snapshot—displaying resolved, improved, unchanged, regressed, and anti-false-positive `inconclusive` outcomes (when a previously unhealthy sensor becomes unreadable/permission-denied) alongside a Verify-Fix confirmation banner in the HTML report and structured `--verify-fix --json` output.
+- **Named Checkpoints (`--checkpoint`, `--compare-checkpoint`, `--list-checkpoints`):** Save labeled snapshots (e.g., before a driver or Windows update) under `data/checkpoints/` and compare a fresh scan later—showing improvements, regressions, unchanged items, inconclusive sensors, and configuration changes in a redacted Checkpoint Comparison banner in HTML and Markdown reports.
+- **Offline BSOD & Wi-Fi Event Correlator:** Correlates 7-day bugcheck/unexpected-shutdown events (`1001`, `41`, `6008`) with recent Windows Updates (`19`) and newly installed services/drivers (`7045`) within 48 hours prior as probable-cause hints (no binary `.dmp` parsing), and detects repeated non-benign WLAN-AutoConfig instability (`8002`, `8003`, `11002`; excluding informational `11004` and benign disconnect reasons, capped at `warning`).
+- **Fixed-Path Hidden Space Hogs:** Measures a strict fixed allowlist (`SoftwareDistribution\Download`, `Minidump`, `hiberfil.sys` via single `stat`, `Windows.old`, vendor caches `AMD`/`NVIDIA`/`Intel`/`Dell`/`HP`/`SWSetup`, and `%TEMP%`) under bounded depth, file, and time caps without following symlinks or scanning personal documents.
+- **Suspicious Startup Watchdog:** Flags startup entries and logon scheduled tasks pointing to high-risk user-writable paths (`\AppData\Local\Temp\`, `\Users\Public\`, `\Downloads\`), script/LOLBin launchers (`powershell`, `wscript`, `cscript`, `mshta`, `cmd /c`), or unsigned/invalid non-Microsoft executables (capped at 20 batched read-only `Get-AuthenticodeSignature` checks), with source-aware routing to Startup Settings or Task Scheduler.
 - **Why-Slow (`--why-slow`):** Fast (<5s) live diagnosis showing which apps, hidden elevated system CPU load, pagefile pressure, disk I/O, recent stalls, or battery drain are slowing your laptop right now.
 - **Update Pre-Flight (`--preflight`):** Checks disk space, EFI space, pending reboots, battery/AC power, and antivirus status before a Windows Update—returning `SAFE TO UPDATE`, `PROCEED WITH CAUTION`, or `FIX THIS FIRST`.
 - **Safe Cache Cleanup (`--clean-preview`):** Previews resolved paths and optionally clears only 4 safe disposable caches (`%TEMP%` >10 min old, `pip`, `npm`, `CrashDumps`) while strictly blocking personal, system, and repo folders.
 - **Fix-Safe (`--fix-safe`):** Interactively restores up to 3 reversible settings (`Fast Startup`, `PCIe ASPM AC`, and existing `Edge Background Mode` policy) back to your baseline if an update flips them.
-- **Hardened Preferences (`--config`) & Everyday Menu:** Configure report format (`html`/`md`/`both`), auto-open, theme (`auto`/`dark`/`light`), battery deferral threshold, report retention, and Markdown PII redaction in `data/config.json`—via `--config` or the plain-English grouped Main Menu (11 options) and Settings Submenu.
+- **Hardened Preferences (`--config`) & Everyday Menu:** Configure report format (`html`/`md`/`both`), auto-open, theme (`auto`/`dark`/`light`), battery deferral threshold, report retention, and Markdown PII redaction in `data/config.json`—via `--config` or the plain-English grouped Main Menu (13 options) and Settings Submenu.
 - **Weekly Silent Check (`register_task.ps1`):** Optional invisible Task Scheduler check (`pythonw.exe`) that stays silent when healthy and sends a click-to-open Windows Toast notification when an actionable issue or new drift appears.
 - **Redacted Support Bundle (`--bundle`):** Exports an allowlisted, PII-redacted ZIP (`data/bundles/`) that is safe to share when asking for troubleshooting help.
 
 ---
 
-## Technical Reference (`v1.5.0`)
+## Technical Reference (`v1.6.0`)
 
 <details>
 <summary><strong>1. All CLI Commands &amp; Flags</strong></summary>
@@ -57,12 +61,15 @@ Every command below works with `.\.venv\Scripts\win-sentinel.exe` or `.\.venv\Sc
 
 | Command | Behavior | Writes / Modifications |
 | --- | --- | --- |
-| `win-sentinel --version` | Prints the installed version (`win-sentinel 1.5.0`) and exits `0`. | **None** |
+| `win-sentinel --version` | Prints the installed version (`win-sentinel 1.6.0`) and exits `0`. | **None** |
 | `win-sentinel --dry-run` | Prints planned collectors, thresholds, allowlisted culprit paths, and write boundaries without running queries. | **None** |
 | `win-sentinel --portable-audit` | One-time stateless read-only audit printed to stdout. | **None** |
 | `win-sentinel --init` | Creates or replaces `data/baseline.json` (backing up prior baseline to `baseline.prev.json`; warns if critical issues exist). | `data/baseline.json`, `baseline.prev.json` |
 | `win-sentinel --run [--open] [--notify] [--force]` | Audits against baseline, updates 4-run history & 7-day alert/drift cooldowns, and writes reports according to `data/config.json` (`both`/`html`/`md`, redacted by default, auto-pruning beyond `retention_count`). Defers if unplugged under `battery_deferral_pct` (default `20%`) unless `--force` (emitting JSON when `--json` is set). `--open` explicitly opens the HTML report; `--notify` sends a click-to-open Windows Toast only when actionable issues or new drift exist. | `data/history/`, `data/reports/`, `data/state.json` |
 | `win-sentinel --verify-fix [--open] [--json]` | Runs a fresh scan and compares against the immediately preceding compatible snapshot in `data/history/` (before saving the new snapshot) to verify fixes without self-diffing, classifying sensors that drop to unavailable/permission-denied as `inconclusive`. Writes reports with a Verify-Fix confirmation banner; `--open` explicitly opens the HTML report. | `data/history/`, `data/reports/`, `data/state.json` |
+| `win-sentinel --checkpoint <name> [--json]` | Runs a read-only scan and atomically saves a named checkpoint under `data/checkpoints/<name>.json`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$` (rejects traversal/separators/spaces). | `data/checkpoints/<name>.json` |
+| `win-sentinel --compare-checkpoint <name> [--open] [--json]` | Runs a fresh scan and compares against a saved named checkpoint (reusing fix-verification and drift diffing), rendering a redacted Checkpoint Comparison banner in HTML and Markdown reports. | `data/reports/` |
+| `win-sentinel --list-checkpoints [--json]` | Lists saved named checkpoints under `data/checkpoints/` newest-first without modifying or following symlinks. | **None** |
 | `win-sentinel --config show \| set <key>=<value> \| reset` | Displays, updates, or resets hardened user preferences in `data/config.json` (`report_format`, `auto_open`, `theme`, `battery_deferral_pct`, `retention_count`, `redact_markdown`). Rejects symlinks, validates/clamps values, and writes atomically. | `data/config.json` (`set`/`reset` only) |
 | `win-sentinel --bundle [--out path.zip]` | Exports an allowlisted, strictly redacted ZIP (`manifest.json`, `snapshot.json`, `report.md`, `report.html`). | `data/bundles/` (or `--out`) |
 | `win-sentinel --why-slow` | Fast (<5s) read-only live diagnosis of RAM, overall vs visible CPU (detecting hidden elevated load), pagefile, disk I/O, 30-min stalls, and battery drain. | **None** |
@@ -72,8 +79,8 @@ Every command below works with `.\.venv\Scripts\win-sentinel.exe` or `.\.venv\Sc
 
 Common options & preferences:
 - `--data-dir <path>` overrides the Sentinel-owned persistent data directory (default: `./data`).
-- `--json` outputs machine-readable JSON for `--portable-audit`, `--init`, `--run` (including low-battery deferral), `--verify-fix`, `--bundle`, `--why-slow`, `--preflight`, `--fix-safe --dry-run`, `--clean-preview --dry-run`, and `--config`.
-- `--open` is an explicit CLI override for `--run` and `--verify-fix` (CLI runs do not unexpectedly launch a browser without `--open`; the interactive menu reads `auto_open` from `data/config.json` and passes `--open` accordingly).
+- `--json` outputs machine-readable JSON for `--portable-audit`, `--init`, `--run` (including low-battery deferral), `--verify-fix`, `--checkpoint`, `--compare-checkpoint`, `--list-checkpoints`, `--bundle`, `--why-slow`, `--preflight`, `--fix-safe --dry-run`, `--clean-preview --dry-run`, and `--config`.
+- `--open` is an explicit CLI override for `--run`, `--verify-fix`, and `--compare-checkpoint` (CLI runs do not unexpectedly launch a browser without `--open`; the interactive menu reads `auto_open` from `data/config.json` and passes `--open` accordingly).
 - `data/config.json` defaults: `report_format=both`, `auto_open=true`, `theme=auto`, `battery_deferral_pct=20` (`5`–`80`), `retention_count=30` (`5`–`365`), `redact_markdown=true`.
 
 </details>
@@ -107,10 +114,10 @@ Batched Read-Only PowerShell/CIM Runner (src/collectors/powershell_batch.py + sr
         │
         ▼
 Six Independent Read-Only Collectors (src/collectors/)
-  ├─ memory_startup   (RAM, pagefile pressure, StartupApproved-aware startup audit, Edge policy vs user, OneDrive)
-  ├─ storage_hygiene  (Volumes GB + %, Windows.old, Storage Sense, non-mounting GPT EFI Free MB, depth-6 cache scan)
+  ├─ memory_startup   (RAM, pagefile pressure, StartupApproved-aware startup audit, suspicious path/LOLBin/Authenticode watchdog capped at 20 checks, Edge policy vs user, OneDrive)
+  ├─ storage_hygiene  (Volumes GB + %, Windows.old, Storage Sense, non-mounting GPT EFI Free MB, depth-6 cache scan, fixed-path hidden space hogs)
   ├─ hardware_smart   (Batched CIM disk reliability, Standard Mode skips admin-only CIM queries, battery health vs charge %, thermal, BIOS/drivers, TPM/Secure Boot)
-  ├─ power_stability  (Power plan, Fast Startup, PCIe ASPM, boot type, per-provider capped 7-day Event Log queries)
+  ├─ power_stability  (Power plan, Fast Startup, PCIe ASPM, boot type, per-provider capped 7-day Event Log queries, BSOD 48h correlator, noise-calibrated Wi-Fi instability)
   ├─ os_servicing     (Windows 11 build normalization, separated servicing vs file-rename reboot flags, Event ID 25 offline/transient filtering, Event ID 19 & KB recovery, CBS events)
   └─ security_tasks   (Defender RTP + 3rd-party AV awareness, Tamper Protection, PATHEXT-aware task audit)
         │
@@ -121,10 +128,10 @@ Analyzer, Verify-Fix Diff Engine & Navigation Playbooks (src/analyzer.py, src/ve
   ├─ 4-run rolling trends + 7-day alert/drift-fingerprint cooldown & escalation tracking
   └─ Allowlisted ms-settings: links, Windows 11 menu paths, Win + R fallbacks, source-aware startup routing
         │
-        ├──> Redacted Markdown & Executive HTML Reports (src/reporter.py -> data/reports/: Plain-English/Dev toggle, SVG sparklines, Verify-Fix banner)
+        ├──> Redacted Markdown & Executive HTML Reports (src/reporter.py -> data/reports/: Plain-English/Dev toggle, SVG sparklines, Verify-Fix & Checkpoint banners)
         ├──> Click-to-Open Windows WinRT Toast Notifier (--notify -> src/notifier.py)
         ├──> Allowlisted Redacted Shareable ZIP Bundle (--bundle -> data/bundles/)
-        └──> Atomic Local Storage & Hardened Preferences (src/storage.py, src/config.py -> data/baseline.json, config.json, state.json, history/)
+        └──> Atomic Local Storage, Checkpoints & Hardened Preferences (src/storage.py, src/checkpoints.py, src/config.py -> data/baseline.json, checkpoints/, config.json, state.json, history/)
 ```
 
 </details>
@@ -147,10 +154,10 @@ Create a Desktop shortcut (preview first with `-WhatIf`):
 .\scripts\create_shortcut.ps1
 ```
 
-The plain-English grouped **Main Menu** provides 11 options (`[0]` Exit):
+The plain-English grouped **Main Menu** provides 13 options (`[0]` Exit):
 - **Health & Checks:** `[1]` Quick Health Check (`--run --force`, auto-opening per settings), `[2]` Full Hardware Check (Admin UAC `--run --force` with pause-on-exit summary, then opens the new report from the non-elevated parent menu after reparse-point checks), `[3]` Why Is My Laptop Slow? (`--why-slow`), `[4]` Check If a Fix Worked (`--verify-fix`).
 - **Maintenance & Safety:** `[5]` Check Safe Cache to Clean (`--clean-preview`), `[6]` Pre-Update Safety Check (`--preflight`), `[7]` Restore Safe Settings (`--fix-safe`, with optional Admin rerun for HKLM settings), `[8]` Save Current PC as Normal (`--init`).
-- **Reports & Settings:** `[9]` Open Latest Report, `[10]` Create Shareable Report (`--bundle`), `[11]` Settings.
+- **Reports & Settings:** `[9]` Open Latest Report, `[10]` Create Shareable Report (`--bundle`), `[11]` Settings, `[12]` Save Named Checkpoint (`--checkpoint <name>`), `[13]` Compare Against Checkpoint (`--list-checkpoints` + `--compare-checkpoint <name>`).
 
 Option `[11]` opens the plain-English **Settings Submenu** (`[1]`–`[7]` + `[0]` Back), accepting human-friendly values (`Web Page` / `Text` / `Both`, `On` / `Off`, `Auto` / `Dark` / `Light`, battery `%`, report retention count, privacy redaction toggle, and default reset) backed by `data/config.json`.
 

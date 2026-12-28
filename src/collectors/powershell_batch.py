@@ -376,7 +376,7 @@ def get_default_batch_queries(
             "if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { } }; "
             "$wifiEvents = @(); $wifiErr = $null; "
             "try { "
-            "$wRaw = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; Id=@(8002,8003,11002,11004); StartTime=$since } -MaxEvents 100 -ErrorAction Stop "
+            "$wRaw = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; Id=@(8002,8003,11002); StartTime=$since } -MaxEvents 100 -ErrorAction Stop "
             "| Sort-Object TimeCreated -Descending); "
             "$wifiEvents = @($wRaw | ForEach-Object { "
             "$rc = ''; $rt = ''; "

@@ -218,6 +218,14 @@ function Open-LatestHtmlReport {
     Start-Process -FilePath $latestReport.FullName
 }
 
+function Test-ValidCheckpointName {
+    param([AllowNull()][string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) {
+        return $false
+    }
+    return ($Name -cmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$')
+}
+
 function Read-MenuInput {
     param([Parameter(Mandatory = $true)][string]$Prompt)
     if ([Console]::IsInputRedirected) {
@@ -414,10 +422,12 @@ while ($true) {
     Write-Host "   [9] Open Latest Report          View your last saved report" -ForegroundColor White
     Write-Host "  [10] Create Shareable Report     Hides private info for AI/support" -ForegroundColor White
     Write-Host "  [11] Settings                    Format, theme, auto-open & privacy" -ForegroundColor White
+    Write-Host "  [12] Save Named Checkpoint       Saves a named snapshot before changes" -ForegroundColor White
+    Write-Host "  [13] Compare Against Checkpoint  Checks changes since a saved checkpoint" -ForegroundColor White
     Write-Host "   [0] Exit" -ForegroundColor DarkGray
     Write-Host "------------------------------------------------------------------" -ForegroundColor DarkCyan
 
-    $rawChoice = Read-MenuInput -Prompt "Select an option (0-11)"
+    $rawChoice = Read-MenuInput -Prompt "Select an option (0-13)"
     if ($null -eq $rawChoice) {
         Write-Host "Input stream closed. Exiting." -ForegroundColor DarkGray
         break
@@ -515,12 +525,55 @@ while ($true) {
         "11" {
             Show-SettingsMenu
         }
+        "12" {
+            $rawCp = Read-MenuInput -Prompt "Enter checkpoint name (letters, digits, _, -; max 48 chars)"
+            if ($null -eq $rawCp) {
+                Write-Host "Checkpoint save cancelled." -ForegroundColor DarkGray
+            } else {
+                $cpName = ([string]$rawCp).Trim()
+                if (-not (Test-ValidCheckpointName -Name $cpName)) {
+                    Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
+                } else {
+                    Write-Host "Saving named checkpoint '$cpName'..." -ForegroundColor Cyan
+                    Invoke-Sentinel -Arguments @("--checkpoint", $cpName)
+                }
+            }
+        }
+        "13" {
+            Write-Host "Listing saved checkpoints..." -ForegroundColor Cyan
+            Invoke-Sentinel -Arguments @("--list-checkpoints")
+            $rawCp = Read-MenuInput -Prompt "Enter checkpoint name to compare against"
+            if ($null -eq $rawCp) {
+                Write-Host "Checkpoint comparison cancelled." -ForegroundColor DarkGray
+            } else {
+                $cpName = ([string]$rawCp).Trim()
+                if (-not (Test-ValidCheckpointName -Name $cpName)) {
+                    Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
+                } else {
+                    Write-Host "Comparing current PC state against checkpoint '$cpName'..." -ForegroundColor Cyan
+                    $cfg = Get-SentinelConfig
+                    $runStartedAt = Get-Date
+                    if ($cfg.auto_open) {
+                        if ($cfg.report_format -eq "md") {
+                            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
+                            if ($LASTEXITCODE -eq 0) {
+                                Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat "md"
+                            }
+                        } else {
+                            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName, "--open")
+                        }
+                    } else {
+                        Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
+                    }
+                }
+            }
+        }
         "0" {
             Write-Host "Goodbye." -ForegroundColor DarkGray
             break
         }
         default {
-            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 11." -ForegroundColor Red
+            Write-Host "Invalid selection '$choice'. Please enter a number from 0 to 13." -ForegroundColor Red
         }
     }
 

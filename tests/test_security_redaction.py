@@ -1209,15 +1209,15 @@ class TestCliPhase4Features:
         import src
         from src.main import format_dry_run
 
-        assert getattr(src, "__version__", None) == "1.5.0"
+        assert getattr(src, "__version__", None) == "1.6.0"
 
         with pytest.raises(SystemExit) as exc_info:
             main(["--version"])
         assert exc_info.value.code == 0
-        assert capsys.readouterr().out.strip() == "win-sentinel 1.5.0"
+        assert capsys.readouterr().out.strip() == "win-sentinel 1.6.0"
 
         dry_plan = format_dry_run(tmp_path)
-        assert "1.5.0" in dry_plan
+        assert "1.6.0" in dry_plan
 
     def test_run_json_low_battery_deferral_emits_structured_json(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

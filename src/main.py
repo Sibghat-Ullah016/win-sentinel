@@ -17,6 +17,15 @@ import psutil
 
 from src import __version__
 from src.analyzer import analyze_snapshot
+from src.checkpoints import (
+    compare_with_checkpoint,
+    format_checkpoint_comparison_text,
+    format_checkpoints_list_text,
+    list_checkpoints,
+    load_checkpoint,
+    save_checkpoint,
+    validate_checkpoint_name,
+)
 from src.collectors.hardware_smart import collect_hardware_smart
 from src.collectors.memory_startup import collect_memory_startup
 from src.collectors.os_servicing import collect_os_servicing
@@ -249,6 +258,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ACTION",
         help="View or update user preferences in data/config.json: --config show | --config set <key>=<value> | --config reset.",
     )
+    mode.add_argument(
+        "--checkpoint",
+        metavar="NAME",
+        default=None,
+        help="Run a read-only scan and save a named checkpoint under data/checkpoints/<NAME>.json.",
+    )
+    mode.add_argument(
+        "--compare-checkpoint",
+        metavar="NAME",
+        default=None,
+        help="Run a fresh scan and compare against a saved named checkpoint.",
+    )
+    mode.add_argument(
+        "--list-checkpoints",
+        action="store_true",
+        help="List saved named checkpoints under data/checkpoints/.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -282,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="open_report",
         default=False,
-        help="Open the generated HTML report in the default browser after --run or --verify-fix.",
+        help="Open the generated HTML report in the default browser after --run, --verify-fix, or --compare-checkpoint.",
     )
     parser.add_argument(
         "--notify",
@@ -515,6 +541,9 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
             args.why_slow,
             args.preflight,
             bool(args.config),
+            bool(args.checkpoint),
+            bool(args.compare_checkpoint),
+            args.list_checkpoints,
         )
     ):
         parser.error("--dry-run can only be used standalone or with --fix-safe / --clean-preview")
@@ -525,8 +554,8 @@ def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace
     if (args.force or args.notify) and not args.run:
         parser.error("--force and --notify are only valid with --run")
 
-    if args.open_report and not (args.run or args.verify_fix):
-        parser.error("--open is only valid with --run or --verify-fix")
+    if args.open_report and not (args.run or args.verify_fix or args.compare_checkpoint):
+        parser.error("--open is only valid with --run, --verify-fix, or --compare-checkpoint")
 
     if args.output_json and (args.fix_safe or args.clean_preview) and not args.dry_run:
         parser.error("--json with --fix-safe or --clean-preview requires --dry-run (non-interactive preview)")
@@ -637,6 +666,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.clean_preview,
             args.preflight,
             bool(args.config),
+            bool(args.checkpoint),
+            bool(args.compare_checkpoint),
+            args.list_checkpoints,
         )
     )
     _validate_cli_args(parser, args)
@@ -647,8 +679,137 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         parser.error(
             "one of the mode arguments (--run, --verify-fix, --init, --portable-audit, --bundle, --why-slow, "
-            "--fix-safe, --clean-preview, --preflight, --config, --dry-run) is required"
+            "--fix-safe, --clean-preview, --preflight, --config, --checkpoint, --compare-checkpoint, "
+            "--list-checkpoints, --dry-run) is required"
         )
+
+    if args.list_checkpoints:
+        cps = list_checkpoints(data_dir=data_dir)
+        if args.output_json:
+            print(json.dumps({"checkpoints": cps}, indent=2))
+        else:
+            print(format_checkpoints_list_text(cps))
+        return 0
+
+    if args.checkpoint is not None:
+        try:
+            cp_name = validate_checkpoint_name(args.checkpoint)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        batch_timings = {}
+        scan_meta = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "checkpoint",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
+        try:
+            cp_path = save_checkpoint(cp_name, snapshot, data_dir=data_dir)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        analysis = analyze_snapshot(snapshot)
+        if args.output_json:
+            print(
+                json.dumps(
+                    {
+                        "checkpoint_name": cp_name,
+                        "checkpoint_path": str(cp_path),
+                        "snapshot": redact_payload(snapshot),
+                        "analysis": redact_payload(analysis.to_dict()),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Saved checkpoint '{cp_name}' to {cp_path}")
+        return 0
+
+    if args.compare_checkpoint is not None:
+        try:
+            cp_name = validate_checkpoint_name(args.compare_checkpoint)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        cp_snapshot, cp_err = load_checkpoint(cp_name, data_dir=data_dir)
+        if cp_err is not None or cp_snapshot is None:
+            print(f"Error: {cp_err or 'Checkpoint not found.'}", file=sys.stderr)
+            return 1
+        user_cfg, cfg_warnings = load_user_config(data_dir=data_dir)
+        notes = list(cfg_warnings)
+        batch_timings = {}
+        scan_meta = {}
+        scan_started = time.perf_counter()
+        results = run_collectors(timings_out=batch_timings, scan_meta_out=scan_meta)
+        wall_ms = int((time.perf_counter() - scan_started) * 1000)
+        snapshot = _build_snapshot(
+            "compare_checkpoint",
+            results,
+            batch_timings=batch_timings,
+            scan_duration_ms=scan_meta.get("scan_duration_ms", wall_ms),
+            batch_duration_ms=scan_meta.get("batch_duration_ms"),
+        )
+        analysis = analyze_snapshot(snapshot, baseline=cp_snapshot)
+        comparison = compare_with_checkpoint(
+            cp_name,
+            cp_snapshot,
+            snapshot,
+            current_analysis=analysis,
+        )
+        reports_dir = data_dir / "reports"
+        md_target, html_target = _next_report_paths(reports_dir)
+        md_path: Path | None = None
+        html_path: Path | None = None
+        if user_cfg.report_format in ("md", "both"):
+            md_report = render_markdown_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                redact=user_cfg.redact_markdown,
+                checkpoint_comparison=comparison,
+            )
+            md_path = atomic_write_text(md_target, md_report + "\n")
+        if user_cfg.report_format in ("html", "both"):
+            html_report = render_html_report(
+                snapshot,
+                notes=notes,
+                analysis=analysis,
+                theme=user_cfg.theme,
+                checkpoint_comparison=comparison,
+            )
+            html_path = atomic_write_text(html_target, html_report)
+        _prune_old_reports(reports_dir, max_keep=user_cfg.retention_count)
+        if args.output_json:
+            print(
+                json.dumps(
+                    {
+                        "checkpoint_comparison": redact_payload(comparison, strict_ipv4=True),
+                        "snapshot": redact_payload(snapshot),
+                        "analysis": redact_payload(analysis.to_dict()),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(format_checkpoint_comparison_text(comparison))
+            if html_path is not None and md_path is not None:
+                print(f"HTML Report: {html_path} | Markdown: {md_path.name}")
+            elif html_path is not None:
+                print(f"HTML Report: {html_path}")
+            elif md_path is not None:
+                print(f"Markdown Report: {md_path}")
+        if args.open_report and html_path is not None:
+            try:
+                webbrowser.open(html_path.resolve().as_uri())
+            except OSError:
+                pass
+        return 0
 
     if args.config:
         return _run_config_cli(args.config, data_dir=data_dir, output_json=args.output_json)

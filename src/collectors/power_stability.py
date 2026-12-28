@@ -45,15 +45,18 @@ _BOOT_TYPE_LABELS: dict[int, str] = {
     1: "hybrid_fast_startup",
     2: "resume",
 }
-_WIFI_HARD_FAILURE_IDS: frozenset[int] = frozenset({8002, 11002, 11004})
-_WIFI_WARNING_TOTAL: int = 5
-_WIFI_WARNING_HARD: int = 3
-_WIFI_CRITICAL_TOTAL: int = 15
-_WIFI_CRITICAL_HARD: int = 10
-_WIFI_USER_DISCONNECT_MARKERS: tuple[str, ...] = (
+_WIFI_HARD_FAILURE_IDS: frozenset[int] = frozenset({8002, 11002})
+_WIFI_WARNING_TOTAL: int = 40
+_WIFI_WARNING_HARD: int = 15
+_WIFI_BENIGN_8003_MARKERS: tuple[str, ...] = (
     "user initiated",
     "disconnected by the user",
     "disconnected by user",
+    "wants to establish a new connection",
+    "temporary-disconnect request",
+)
+_WIFI_BENIGN_8002_MARKERS: tuple[str, ...] = (
+    "no connectable access point was visible",
 )
 _BUGCHECK_HEX_RE = re.compile(r"0x[0-9a-fA-F]{1,8}")
 _BSOD_UNCERTAINTY_NOTE = (
@@ -299,7 +302,7 @@ def _build_power_stability_event_cmd() -> str:
         "if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { } }; "
         "$wifiEvents = @(); $wifiErr = $null; "
         "try { "
-        "$wRaw = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; Id=@(8002,8003,11002,11004); StartTime=$since } -MaxEvents 100 -ErrorAction Stop "
+        "$wRaw = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; Id=@(8002,8003,11002); StartTime=$since } -MaxEvents 100 -ErrorAction Stop "
         "| Sort-Object TimeCreated -Descending); "
         "$wifiEvents = @($wRaw | ForEach-Object { "
         "$rc = ''; $rt = ''; "
@@ -659,16 +662,18 @@ def _collect_wifi_instability(
 
     for ev in raw_wifi:
         ev_id = ev.get("Id")
-        if ev_id not in (8002, 8003, 11002, 11004):
+        if ev_id not in (8002, 8003, 11002):
             continue
         reason_code = str(ev.get("ReasonCode") or "").strip()
         reason_text = str(ev.get("ReasonText") or "").strip()
         rt_low = reason_text.lower()
-        # Filter benign user-initiated disconnects on 8003 to prevent false positives
+        # Filter benign disconnects and visibility misses to prevent false positives
         if ev_id == 8003 and (
-            any(marker in rt_low for marker in _WIFI_USER_DISCONNECT_MARKERS)
+            any(marker in rt_low for marker in _WIFI_BENIGN_8003_MARKERS)
             or reason_code in ("0", "0x0", "0x00000000")
         ):
+            continue
+        if ev_id == 8002 and any(marker in rt_low for marker in _WIFI_BENIGN_8002_MARKERS):
             continue
         actionable.append(ev)
         if ev_id in _WIFI_HARD_FAILURE_IDS:
@@ -677,12 +682,10 @@ def _collect_wifi_instability(
         reason_counts[code_key] = reason_counts.get(code_key, 0) + 1
 
     total_actionable = len(actionable)
-    if total_actionable >= _WIFI_CRITICAL_TOTAL or hard_failure_count >= _WIFI_CRITICAL_HARD:
-        status = MetricStatus.CRITICAL
-        severity = AlertSeverity.CRITICAL
-    elif total_actionable >= _WIFI_WARNING_TOTAL or hard_failure_count >= _WIFI_WARNING_HARD:
+    # Cap Wi-Fi instability severity strictly at WARNING (never CRITICAL)
+    if total_actionable >= _WIFI_WARNING_TOTAL or hard_failure_count >= _WIFI_WARNING_HARD:
         status = MetricStatus.WARNING
-        severity = AlertSeverity.WARNING
+        severity: AlertSeverity | None = AlertSeverity.WARNING
     else:
         status = MetricStatus.HEALTHY
         severity = None

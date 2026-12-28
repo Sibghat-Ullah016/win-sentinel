@@ -412,10 +412,10 @@ def _assess_stability(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
     wifi_val = _as_number(wifi_obj)
     if wifi_val is not None and int(wifi_val) > 0 and wifi_status in ("warning", "critical"):
         wifi_count = int(wifi_val)
-        pts = 10 if wifi_status == "critical" else 5
+        pts = 5
         penalty_points += pts
         reasons.append(
-            f"{wifi_count} actionable Wi-Fi failure/disconnect event(s) in last 7 days (+{pts} capped/10)"
+            f"{wifi_count} actionable Wi-Fi failure/disconnect event(s) in last 7 days (+{pts} capped/5)"
         )
 
     if penalty_points >= 30:

@@ -1936,15 +1936,18 @@ class TestReadmeDocumentation:
         assert text.count("<details>") >= 5
         assert text.count("<summary>") >= 5
 
-        # Preserves verified v1.5.0 CLI commands and flags
+        # Preserves verified v1.6.0 CLI commands and flags
         for flag in (
-            "win-sentinel 1.5.0",
+            "win-sentinel 1.6.0",
             "--version",
             "--dry-run",
             "--portable-audit",
             "--init",
             "--run",
             "--verify-fix",
+            "--checkpoint",
+            "--compare-checkpoint",
+            "--list-checkpoints",
             "--config",
             "--bundle",
             "--why-slow",
@@ -1954,8 +1957,8 @@ class TestReadmeDocumentation:
             "--data-dir",
             "--json",
         ):
-            assert flag in text, f"README.md missing v1.5.0 CLI reference {flag!r}"
-        assert "## Technical Reference (`v1.5.0`)" in text
+            assert flag in text, f"README.md missing v1.6.0 CLI reference {flag!r}"
+        assert "## Technical Reference (`v1.6.0`)" in text
 
         # Preserves exact CSP, privacy boundaries, automation, sample playbook, and dev links
         for fact in (

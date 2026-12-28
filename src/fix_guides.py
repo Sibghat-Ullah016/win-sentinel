@@ -482,7 +482,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
             f"{format_tool_guidance('devmgmt.msc', sub_path='Network adapters')}."
         ),
         blast_radius=BlastRadius.SAFE,
-        explanation="Repeated WLAN-AutoConfig failure events (8002, 11002, 11004) or non-user disconnects (8003) indicate unstable Wi-Fi connectivity or driver/power transitions.",
+        explanation="Repeated WLAN-AutoConfig failure events (8002, 11002) or non-benign disconnects (8003) indicate unstable Wi-Fi connectivity or driver/power transitions.",
         playbook=FixPlaybook(
             requires_admin=False,
             steps=(
@@ -504,7 +504,7 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
                     instruction="Run this read-only PowerShell command to inspect recent WLAN-AutoConfig disconnect/failure IDs:",
                     command=(
                         "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; "
-                        "Id=@(8002,8003,11002,11004); StartTime=(Get-Date).AddDays(-7)} -MaxEvents 15 | "
+                        "Id=@(8002,8003,11002); StartTime=(Get-Date).AddDays(-7)} -MaxEvents 15 | "
                         "Format-Table TimeCreated, Id -AutoSize"
                     ),
                     language="powershell",

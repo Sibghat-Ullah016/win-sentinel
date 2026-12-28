@@ -854,6 +854,71 @@ def _render_fix_verification_markdown(fix_verification: dict[str, Any]) -> list[
     return lines
 
 
+def _render_checkpoint_comparison_markdown(comparison: dict[str, Any]) -> list[str]:
+    """Render a concise, scannable Checkpoint Comparison section in Markdown."""
+    cp_name = str(comparison.get("checkpoint_name") or "").strip()
+    status = str(comparison.get("status") or "unknown")
+    headline = str(comparison.get("headline") or "").strip()
+    cp_ts = comparison.get("checkpoint_timestamp")
+    curr_ts = comparison.get("current_timestamp")
+    prev_verdict = comparison.get("previous_verdict")
+    curr_verdict = comparison.get("current_verdict")
+    counts = comparison.get("counts") or {}
+
+    lines = ["", f"## Checkpoint Comparison (`{cp_name}` · `{status}`)"]
+    if headline:
+        lines.append(f"- **Summary:** {headline}")
+    if cp_ts:
+        lines.append(
+            f"- **Compared:** {format_display_timestamp(str(cp_ts))} -> "
+            f"{format_display_timestamp(str(curr_ts or ''))}"
+        )
+    if prev_verdict and curr_verdict:
+        verdict_text = (
+            f"`{prev_verdict}` -> `{curr_verdict}`"
+            if prev_verdict != curr_verdict
+            else f"`{curr_verdict}` (unchanged)"
+        )
+        lines.append(f"- **Verdict Change:** {verdict_text}")
+    lines.append(
+        f"- **Counts:** `{counts.get('improvements', 0)}` improved · "
+        f"`{counts.get('regressions', 0)}` regressed · "
+        f"`{counts.get('unchanged', 0)}` unchanged · "
+        f"`{counts.get('inconclusive', 0)}` inconclusive · "
+        f"`{counts.get('config_changes', 0)}` config change(s)"
+    )
+
+    for title, items in (
+        ("Regressions", comparison.get("regressions") or ()),
+        ("Improvements", comparison.get("improvements") or ()),
+        ("Unchanged", comparison.get("unchanged") or ()),
+        ("Inconclusive", comparison.get("inconclusive") or ()),
+    ):
+        if not items:
+            continue
+        lines.extend(["", f"### {title} ({len(items)})"])
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metric_key = _esc_md_cell(item.get("metric_key") or "")
+            label = str(item.get("label") or metric_key)
+            detail = str(item.get("detail") or "").strip()
+            detail_chunk = f" — {detail}" if detail else ""
+            lines.append(f"- **{label}** (`{metric_key}`){detail_chunk}")
+
+    cfg_changes = comparison.get("config_changes") or ()
+    if cfg_changes:
+        lines.extend(["", f"### Configuration Changes ({len(cfg_changes)})"])
+        for d in cfg_changes:
+            if not isinstance(d, dict):
+                continue
+            label = str(d.get("label") or d.get("metric") or "")
+            metric = _esc_md_cell(d.get("metric") or "")
+            summary = str(d.get("summary") or "").strip()
+            lines.append(f"- **{label}** (`{metric}`): {summary}")
+    return lines
+
+
 def render_markdown_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
@@ -864,6 +929,7 @@ def render_markdown_report(
     computer_name: str | None = None,
     strict_ipv4: bool = False,
     fix_verification: dict[str, Any] | None = None,
+    checkpoint_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Render a structured, readable local Markdown diagnostic report (redacted by default)."""
     if redact:
@@ -903,11 +969,22 @@ def render_markdown_report(
             if fix_verification is not None
             else None
         )
+        safe_checkpoint_comparison = (
+            redact_payload(
+                checkpoint_comparison,
+                username=username,
+                computer_name=computer_name,
+                strict_ipv4=True,
+            )
+            if checkpoint_comparison is not None
+            else None
+        )
     else:
         safe_snapshot = snapshot
         analysis_dict = _normalize_analysis(analysis)
         safe_notes = [str(n) for n in notes]
         safe_fix_verification = fix_verification
+        safe_checkpoint_comparison = checkpoint_comparison
 
     collectors_list = safe_snapshot["collectors"]
     has_perm_denied = _has_permission_denied_metrics(collectors_list)
@@ -949,6 +1026,8 @@ def render_markdown_report(
 
     if safe_fix_verification is not None:
         lines.extend(_render_fix_verification_markdown(safe_fix_verification))
+    if safe_checkpoint_comparison is not None:
+        lines.extend(_render_checkpoint_comparison_markdown(safe_checkpoint_comparison))
 
     if analysis_dict is not None:
         health = analysis_dict["health"]
@@ -2791,6 +2870,97 @@ def _render_batch_timings_html(safe_snapshot: dict[str, Any], total_duration_ms:
     )
 
 
+def _render_checkpoint_comparison_html(comparison: dict[str, Any]) -> str:
+    """Render a prominent Checkpoint Comparison banner below the Hero using existing pure-CSS styles."""
+    cp_name = str(comparison.get("checkpoint_name") or "").strip()
+    status = str(comparison.get("status") or "unknown").strip().lower()
+    variant_cls, badge_cls, status_label = _VF_STATUS_STYLES.get(
+        status,
+        ("vf-warn", "badge-warn", status.replace("_", " ").title() or "Compared"),
+    )
+    headline = str(comparison.get("headline") or "").strip()
+    cp_ts = comparison.get("checkpoint_timestamp")
+    curr_ts = comparison.get("current_timestamp")
+    prev_verdict = comparison.get("previous_verdict")
+    curr_verdict = comparison.get("current_verdict")
+    counts = comparison.get("counts") or {}
+
+    parts: list[str] = [
+        f'<section class="card vf-banner {variant_cls}" aria-label="Checkpoint Comparison">',
+        '<div class="vf-head">',
+        f'<h2>Checkpoint Comparison &middot; <code>{_esc(cp_name)}</code></h2>'
+        f'<span class="badge {badge_cls}">{_esc(status_label)}</span>',
+        "</div>",
+    ]
+    if headline:
+        parts.append(f'<p style="margin:0 0 6px 0;font-weight:600;">{_esc(headline)}</p>')
+
+    meta_bits: list[str] = []
+    if cp_ts:
+        meta_bits.append(
+            f"<span>Compared: <strong>{_esc(format_local_short_timestamp(str(cp_ts)))}</strong> "
+            f"&rarr; <strong>{_esc(format_local_short_timestamp(str(curr_ts or '')))}</strong></span>"
+        )
+    if prev_verdict and curr_verdict:
+        if prev_verdict != curr_verdict:
+            meta_bits.append(
+                f"<span>Verdict: <code>{_esc(prev_verdict)}</code> &rarr; <code>{_esc(curr_verdict)}</code></span>"
+            )
+        else:
+            meta_bits.append(f"<span>Verdict: <code>{_esc(curr_verdict)}</code> (unchanged)</span>")
+    if meta_bits:
+        parts.append(f'<div class="vf-meta">{"".join(meta_bits)}</div>')
+
+    c_imp = int(counts.get("improvements") or 0)
+    c_reg = int(counts.get("regressions") or 0)
+    c_unc = int(counts.get("unchanged") or 0)
+    c_inc = int(counts.get("inconclusive") or 0)
+    c_cfg = int(counts.get("config_changes") or 0)
+    parts.append(
+        '<div class="vf-counts">'
+        f'<span class="badge {"badge-ok" if c_imp > 0 else "badge-muted"}">Improved: {c_imp}</span>'
+        f'<span class="badge {"badge-crit" if c_reg > 0 else "badge-muted"}">Regressed: {c_reg}</span>'
+        f'<span class="badge {"badge-warn" if c_unc > 0 else "badge-muted"}">Unchanged: {c_unc}</span>'
+        f'<span class="badge {"badge-warn" if c_inc > 0 else "badge-muted"}">Inconclusive: {c_inc}</span>'
+        f'<span class="badge {"badge-info" if c_cfg > 0 else "badge-muted"}">Config Changes: {c_cfg}</span>'
+        "</div>"
+    )
+
+    for title, items in (
+        ("Regressions", comparison.get("regressions") or ()),
+        ("Improvements", comparison.get("improvements") or ()),
+        ("Unchanged", comparison.get("unchanged") or ()),
+        ("Inconclusive", comparison.get("inconclusive") or ()),
+    ):
+        if not items:
+            continue
+        parts.append(f'<h3>{_esc(title)} ({len(items)})</h3><ul class="vf-list">')
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metric_key = str(item.get("metric_key") or "")
+            label = str(item.get("label") or metric_key)
+            detail = str(item.get("detail") or "").strip()
+            detail_html = f" &mdash; {_esc(detail)}" if detail else ""
+            parts.append(f"<li><strong>{_esc(label)}</strong> (<code>{_esc(metric_key)}</code>){detail_html}</li>")
+        parts.append("</ul>")
+
+    cfg_changes = comparison.get("config_changes") or ()
+    if cfg_changes:
+        parts.append(f'<h3>Configuration Changes ({len(cfg_changes)})</h3><ul class="vf-list">')
+        for d in cfg_changes:
+            if not isinstance(d, dict):
+                continue
+            label = str(d.get("label") or d.get("metric") or "")
+            metric = str(d.get("metric") or "")
+            summary = str(d.get("summary") or "").strip()
+            parts.append(f"<li><strong>{_esc(label)}</strong> (<code>{_esc(metric)}</code>): {_esc(summary)}</li>")
+        parts.append("</ul>")
+
+    parts.append("</section>")
+    return "".join(parts)
+
+
 def render_html_report(
     snapshot: dict[str, Any],
     notes: Sequence[str] = (),
@@ -2802,6 +2972,7 @@ def render_html_report(
     theme: str = "auto",
     fix_verification: dict[str, Any] | None = None,
     history_snapshots: Sequence[dict[str, Any]] | None = None,
+    checkpoint_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Render an offline-first, strictly redacted & HTML-escaped executive HTML report."""
     effective_theme = (
@@ -2844,6 +3015,16 @@ def render_html_report(
             strict_ipv4=strict_ipv4,
         )
         if fix_verification is not None
+        else None
+    )
+    safe_checkpoint_comparison = (
+        redact_payload(
+            checkpoint_comparison,
+            username=username,
+            computer_name=computer_name,
+            strict_ipv4=True,
+        )
+        if checkpoint_comparison is not None
         else None
     )
 
@@ -2934,6 +3115,10 @@ def render_html_report(
     # 1a. Prominent Fix Verification Confirmation Banner (when --verify-fix ran)
     if safe_fix_verification is not None:
         body_parts.append(_render_fix_verification_html(safe_fix_verification))
+
+    # 1a-bis. Prominent Checkpoint Comparison Banner (when --compare-checkpoint ran)
+    if safe_checkpoint_comparison is not None:
+        body_parts.append(_render_checkpoint_comparison_html(safe_checkpoint_comparison))
 
     # 1b. Executive Summary Cards (Health, Stability, Coverage, Drift)
     exec_cards = _build_executive_summary_cards(safe_snapshot, analysis_dict)
