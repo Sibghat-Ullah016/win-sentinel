@@ -26,6 +26,7 @@ __all__ = [
     "SettingsNavTarget",
     "SystemToolTarget",
     "build_startup_bloat_guidance",
+    "build_suspicious_startup_guidance",
     "enrich_alert_with_fix_guide",
     "format_settings_guidance",
     "format_tool_guidance",
@@ -401,6 +402,17 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         blast_radius=BlastRadius.SAFE,
         explanation="Tracking newly added third-party startup entries helps prevent silent login slowdown.",
     ),
+    "startup.suspicious_entries": FixGuide(
+        alert_id="startup.suspicious_entries",
+        title="Suspicious Startup Entry Detected",
+        fix_hint=(
+            f"Review flagged startup apps in {format_settings_guidance('ms-settings:startupapps')} "
+            f"and flagged `Task:` logon tasks in {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+            "manually before disabling anything."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="Entries launching from user-writable temp/public/download paths, script/LOLBin interpreters, or unsigned non-Microsoft executables warrant manual verification.",
+    ),
     "servicing.windows_update_resolved": FixGuide(
         alert_id="servicing.windows_update_resolved",
         title="Windows Update Failure Resolved",
@@ -417,6 +429,120 @@ _EXACT_GUIDES: dict[str, FixGuide] = {
         ),
         blast_radius=BlastRadius.BACKUP_FIRST,
         explanation="Storage reset/retry events alone are not proof of physical SSD failure, but warrant correlation with drive counters.",
+    ),
+    "stability.bsod_crash_correlation": FixGuide(
+        alert_id="stability.bsod_crash_correlation",
+        title="BSOD / Unexpected Shutdown Correlation",
+        fix_hint=(
+            f"Review Event IDs 1001, 41, 6008, 19, and 7045 in "
+            f"{format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+            "around each crash timestamp before rolling back any recent update or driver."
+        ),
+        blast_radius=BlastRadius.MANUAL_REVIEW,
+        explanation="Time-window correlations highlight updates or drivers installed within 48h prior to a crash; they are probable-cause hints, not 100% certainty (binary .dmp files are not parsed).",
+        playbook=FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                        "and filter by Event IDs `1001, 41, 6008` to inspect exact crash timestamps."
+                    ),
+                    command="eventvwr.msc",
+                    language="Win + R",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        "Run this read-only PowerShell command to list recent WER Bugcheck (`1001`) entries "
+                        "alongside newly installed services/drivers (`7045`):"
+                    ),
+                    command=(
+                        "Get-WinEvent -FilterHashtable @{LogName='System'; Id=@(1001,7045); "
+                        "StartTime=(Get-Date).AddDays(-7)} -MaxEvents 20 | Format-List TimeCreated, Id, ProviderName, Message"
+                    ),
+                    language="powershell",
+                ),
+                PlaybookStep(
+                    instruction=(
+                        f"If a crash closely follows a Windows Update, inspect recent updates in "
+                        f"{format_settings_guidance('ms-settings:windowsupdate-history')} before taking any rollback action."
+                    ),
+                ),
+            ),
+            warning="Temporal correlation does not prove causation. Back up important data before uninstalling drivers or updates.",
+            verify="Confirm no new Event ID 1001 bugchecks occur across the next 7 days.",
+        ),
+    ),
+    "stability.wifi_instability_7d": FixGuide(
+        alert_id="stability.wifi_instability_7d",
+        title="Repeated Wi-Fi Disconnects / Failures",
+        fix_hint=(
+            f"Check Wi-Fi settings in {format_settings_guidance('ms-settings:network-wifi')} "
+            f"and inspect your wireless adapter driver and power management in "
+            f"{format_tool_guidance('devmgmt.msc', sub_path='Network adapters')}."
+        ),
+        blast_radius=BlastRadius.SAFE,
+        explanation="Repeated WLAN-AutoConfig failure events (8002, 11002, 11004) or non-user disconnects (8003) indicate unstable Wi-Fi connectivity or driver/power transitions.",
+        playbook=FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_settings_guidance('ms-settings:network-wifi')} to verify signal strength, "
+                        "band selection, and network stability."
+                    ),
+                ),
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_tool_guidance('devmgmt.msc', sub_path='Network adapters')} and check your Wi-Fi "
+                        "adapter driver date/version and Power Management settings."
+                    ),
+                    command="devmgmt.msc",
+                    language="Win + R",
+                ),
+                PlaybookStep(
+                    instruction="Run this read-only PowerShell command to inspect recent WLAN-AutoConfig disconnect/failure IDs:",
+                    command=(
+                        "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; "
+                        "Id=@(8002,8003,11002,11004); StartTime=(Get-Date).AddDays(-7)} -MaxEvents 15 | "
+                        "Format-Table TimeCreated, Id -AutoSize"
+                    ),
+                    language="powershell",
+                ),
+            ),
+            verify="Re-run `python -m src.main --portable-audit` after updating drivers or adjusting adapter settings to confirm drop counts stabilize.",
+        ),
+    ),
+    "storage.hidden_space_hogs": FixGuide(
+        alert_id="storage.hidden_space_hogs",
+        title="Hidden System / Installer Cache Space Usage",
+        fix_hint=(
+            f"Review safe cleanup options in {format_settings_guidance('ms-settings:storagesense', sub_path='Cleanup recommendations')}, "
+            f"or run {format_tool_guidance('cleanmgr')} (copyable Win + R command) to reclaim temporary, "
+            "Windows Update, and previous-installation files manually."
+        ),
+        blast_radius=BlastRadius.SAFE,
+        explanation="Fixed-path caches (Windows Update downloads, minidumps, vendor installer folders, %TEMP%, and hiberfil.sys) can quietly consume gigabytes of disk space.",
+        playbook=FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_settings_guidance('ms-settings:storagesense', sub_path='Cleanup recommendations')} "
+                        "and review Temporary files, Windows Update cleanup, and Delivery Optimization caches."
+                    ),
+                ),
+                PlaybookStep(
+                    instruction=(
+                        f"Run {format_tool_guidance('cleanmgr')} to inspect and manually clean system-managed caches:"
+                    ),
+                    command="cleanmgr",
+                    language="Win + R",
+                ),
+            ),
+            warning="Do not manually delete `hiberfil.sys`; it is managed by Windows Hibernation and Fast Startup. Review vendor installer folders (`C:\\AMD`, `C:\\NVIDIA`, `C:\\Intel`, `C:\\Dell`, `C:\\HP`, `C:\\SWSetup`) before removing anything manually.",
+            verify="Re-run `python -m src.main --portable-audit` to confirm `storage.hidden_hogs.reclaimable_gb` decreased.",
+        ),
     ),
 }
 
@@ -554,6 +680,97 @@ def build_startup_bloat_guidance(items: Sequence[str]) -> tuple[str, FixPlaybook
         ),
         warning=_BROWSER_UPDATER_WARNING,
         verify="Re-run win-sentinel to confirm only expected startup apps and logon tasks remain active.",
+    )
+    return fix_hint, playbook
+
+
+def build_suspicious_startup_guidance(items: Sequence[str]) -> tuple[str, FixPlaybook]:
+    """Build source-aware fix_hint and playbook for startup.suspicious_entries alerts."""
+    cleaned = [str(item).strip() for item in items if str(item).strip()]
+    task_items = [item for item in cleaned if item.lower().startswith("task:")]
+    app_items = [item for item in cleaned if not item.lower().startswith("task:")]
+
+    sig_check_step = PlaybookStep(
+        instruction="Verify file publisher/signature read-only before deciding whether to disable an entry:",
+        command="Get-AuthenticodeSignature -LiteralPath '<path-to-file>' | Format-List Status, SignerCertificate",
+        language="powershell",
+    )
+
+    if task_items and not app_items:
+        fix_hint = (
+            f"Inspect flagged logon scheduled task(s) in "
+            f"{format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+            "before deciding whether to disable them."
+        )
+        playbook = FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} "
+                        "and locate the flagged `Task:` entry to inspect its Actions tab."
+                    ),
+                    command="taskschd.msc",
+                    language="Win + R",
+                ),
+                PlaybookStep(
+                    instruction="List active logon-triggered scheduled tasks read-only:",
+                    command=_LOGON_TASKS_PS_COMMAND,
+                    language="powershell",
+                ),
+                sig_check_step,
+            ),
+            warning="Some legitimate developer tools or updaters run scripts or unsigned binaries. Verify the publisher before disabling.",
+            verify="Re-run `python -m src.main --portable-audit` to confirm resolved entries are no longer flagged.",
+        )
+        return fix_hint, playbook
+
+    if app_items and not task_items:
+        fix_hint = (
+            f"Review flagged startup app(s) in {format_settings_guidance('ms-settings:startupapps')} "
+            "and verify file signatures before disabling anything unexpected."
+        )
+        playbook = FixPlaybook(
+            requires_admin=False,
+            steps=(
+                PlaybookStep(
+                    instruction=(
+                        f"Open {format_settings_guidance('ms-settings:startupapps')} and locate the flagged startup entry."
+                    ),
+                ),
+                sig_check_step,
+            ),
+            warning="Legitimate portable or developer apps may lack Authenticode signatures. Never delete unknown files blindly.",
+            verify="Re-run `python -m src.main --portable-audit` to confirm disabled entries are no longer flagged.",
+        )
+        return fix_hint, playbook
+
+    fix_hint = (
+        f"Review flagged startup apps in {format_settings_guidance('ms-settings:startupapps')} "
+        f"and flagged `Task:` logon scheduled tasks in "
+        f"{format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} manually."
+    )
+    playbook = FixPlaybook(
+        requires_admin=False,
+        steps=(
+            PlaybookStep(
+                instruction=(
+                    f"For Registry or Startup folder entries, open "
+                    f"{format_settings_guidance('ms-settings:startupapps')} and review the flagged items."
+                ),
+            ),
+            PlaybookStep(
+                instruction=(
+                    f"For `Task:` logon tasks, open "
+                    f"{format_tool_guidance('taskschd.msc', sub_path='Task Scheduler Library')} to inspect their Actions:"
+                ),
+                command="taskschd.msc",
+                language="Win + R",
+            ),
+            sig_check_step,
+        ),
+        warning="Verify publisher identity before disabling any startup entry or scheduled task.",
+        verify="Re-run `python -m src.main --portable-audit` to confirm only expected startup items remain active.",
     )
     return fix_hint, playbook
 

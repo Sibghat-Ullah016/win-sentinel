@@ -7,7 +7,7 @@ import stat
 import time
 import winreg
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ from src.config import (
     MIN_FREE_GB,
     MIN_FREE_PERCENT,
     CulpritTarget,
+    _safe_local_dir,
     get_allowlisted_culprit_targets,
     get_system_drive,
 )
@@ -48,6 +49,14 @@ _STORAGE_SENSE_SUBKEY = (
 )
 _EFI_GPT_GUID = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 
+HIDDEN_HOG_MAX_DEPTH: int = 4
+HIDDEN_HOG_MAX_FILES: int = 5_000
+HIDDEN_HOG_TIME_BUDGET_SEC: float = 0.6
+HIDDEN_HOG_VENDOR_DIRS: tuple[str, ...] = ("AMD", "NVIDIA", "Intel", "Dell", "HP", "SWSetup")
+_HIDDEN_HOG_RECLAIMABLE_WARN_BYTES: int = 2 * (1024**3)
+_HIDDEN_HOG_RECLAIMABLE_INFO_BYTES: int = 1 * (1024**3)
+_HIDDEN_HOG_HIBERFIL_INFO_BYTES: int = 4 * (1024**3)
+
 
 @dataclass
 class ScanStats:
@@ -58,6 +67,7 @@ class ScanStats:
     skipped_access_denied: int = 0
     hit_depth_cap: bool = False
     hit_file_cap: bool = False
+    hit_time_cap: bool = False
     root_access_denied: bool = False
     root_is_reparse: bool = False
 
@@ -104,9 +114,13 @@ def scan_directory_bounded(
     max_depth: int = MAX_SCAN_DEPTH,
     max_files: int = MAX_SCAN_FILES,
     match_extensions: tuple[str, ...] = (),
+    deadline: float | None = None,
 ) -> ScanStats:
     """Safely measure a directory tree without following symlinks, junctions, or reparse points."""
     stats = ScanStats()
+    if deadline is not None and time.monotonic() >= deadline:
+        stats.hit_time_cap = True
+        return stats
     if _has_reparse_ancestor(root):
         stats.root_is_reparse = True
         stats.skipped_reparse += 1
@@ -182,6 +196,9 @@ def scan_directory_bounded(
         queue = deque([(root, 0)])
 
     while queue:
+        if deadline is not None and time.monotonic() >= deadline:
+            stats.hit_time_cap = True
+            return stats
         current_dir, depth = queue.popleft()
         try:
             with os.scandir(current_dir) as entries:
@@ -208,6 +225,13 @@ def scan_directory_bounded(
                                 stats.hit_file_cap = True
                                 return stats
                             stats.file_count += 1
+                            if (
+                                deadline is not None
+                                and (stats.file_count & 127) == 0
+                                and time.monotonic() >= deadline
+                            ):
+                                stats.hit_time_cap = True
+                                return stats
                             if not normalized_exts or entry.name.lower().endswith(normalized_exts):
                                 stats.total_bytes += st.st_size
                     except PermissionError:
@@ -370,6 +394,8 @@ def _format_scan_notes(stats: ScanStats, base_note: str = "") -> str:
         notes.append(f"depth capped at {MAX_SCAN_DEPTH}")
     if stats.hit_file_cap:
         notes.append(f"file count capped at {MAX_SCAN_FILES}")
+    if stats.hit_time_cap:
+        notes.append("time budget capped")
     if stats.skipped_reparse:
         notes.append(f"skipped {stats.skipped_reparse} symlink/reparse entries")
     if stats.skipped_access_denied:
@@ -1005,6 +1031,206 @@ def _collect_culprit_targets(targets: Sequence[CulpritTarget]) -> list[Metric]:
     return metrics
 
 
+def _format_size_human(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / _BYTES_PER_GB:.2f} GB"
+    return f"{num_bytes / _BYTES_PER_MB:.1f} MB"
+
+
+def _stat_single_file_safe(path: Path) -> tuple[int | None, str]:
+    """Safely lstat a single regular file without following symlinks or reparse points."""
+    if _has_reparse_ancestor(path):
+        return None, "reparse"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "absent"
+    except PermissionError:
+        return None, "permission_denied"
+    except OSError:
+        return None, "error"
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or _is_reparse_stat(st)
+        or (hasattr(path, "is_junction") and path.is_junction())
+    ):
+        return None, "reparse"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_file"
+    return int(st.st_size), ""
+
+
+def _resolve_user_temp_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    source_env = os.environ if env is None else env
+    for key in ("TEMP", "TMP"):
+        candidate = _safe_local_dir(source_env.get(key))
+        if candidate is not None:
+            return candidate
+    local_app_data = _safe_local_dir(source_env.get("LOCALAPPDATA"))
+    if local_app_data is not None:
+        return local_app_data / "Temp"
+    return None
+
+
+def _dir_present_non_reparse(path: Path) -> bool:
+    if _has_reparse_ancestor(path):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or _is_reparse_stat(st)
+        or (hasattr(path, "is_junction") and path.is_junction())
+    ):
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _collect_hidden_space_hogs(
+    *,
+    system_drive: str | None = None,
+    env: Mapping[str, str] | None = None,
+    windows_old_bytes: int | None = None,
+    temp_bytes: int | None = None,
+    time_budget_sec: float = HIDDEN_HOG_TIME_BUDGET_SEC,
+    max_depth: int = HIDDEN_HOG_MAX_DEPTH,
+    max_files: int = HIDDEN_HOG_MAX_FILES,
+) -> tuple[list[Metric], list[Alert]]:
+    """Inspect a strict fixed allowlist of known hidden space hogs under bounded time/depth/file caps."""
+    drive = (system_drive or get_system_drive(env)).rstrip("\\/")
+    root = Path(f"{drive}\\")
+    deadline = time.monotonic() + max(0.05, float(time_budget_sec))
+
+    items: list[tuple[str, int]] = []
+    notes: list[str] = []
+    hit_any_cap = False
+    hiberfil_bytes = 0
+
+    def _scan_dir_item(label: str, path: Path) -> None:
+        nonlocal hit_any_cap
+        if not _dir_present_non_reparse(path):
+            return
+        if time.monotonic() >= deadline:
+            hit_any_cap = True
+            return
+        stats = scan_directory_bounded(
+            path,
+            max_depth=max_depth,
+            max_files=max_files,
+            deadline=deadline,
+        )
+        if stats.hit_depth_cap or stats.hit_file_cap or stats.hit_time_cap:
+            hit_any_cap = True
+        if stats.exists and not stats.root_access_denied and not stats.root_is_reparse and stats.total_bytes > 0:
+            items.append((label, stats.total_bytes))
+
+    # 1. Windows Update download cache
+    _scan_dir_item("Windows Update Cache", root / "Windows" / "SoftwareDistribution" / "Download")
+
+    # 2. Minidump crash dumps
+    _scan_dir_item("Minidump Crash Dumps", root / "Windows" / "Minidump")
+
+    # 3. hiberfil.sys (single lstat ONLY; never walked)
+    hf_size, hf_note = _stat_single_file_safe(root / "hiberfil.sys")
+    if hf_size is not None and hf_size > 0:
+        hiberfil_bytes = hf_size
+        items.append(("hiberfil.sys (Hibernation/Fast Startup)", hf_size))
+    elif hf_note in ("permission_denied", "reparse"):
+        notes.append(f"hiberfil.sys skipped ({hf_note})")
+
+    # 4. Windows.old (only if present; reuse already-measured bytes when supplied)
+    if windows_old_bytes is not None:
+        if windows_old_bytes > 0:
+            items.append(("Windows.old", windows_old_bytes))
+    else:
+        _scan_dir_item("Windows.old", root / "Windows.old")
+
+    # 5. Vendor installer caches (strictly fixed allowlist; only if present)
+    for vendor in HIDDEN_HOG_VENDOR_DIRS:
+        _scan_dir_item(f"Vendor Cache ({vendor})", root / vendor)
+
+    # 6. Current user %TEMP% (reuse already-measured bytes when supplied; never embed raw username)
+    if temp_bytes is not None:
+        if temp_bytes > 0:
+            items.append(("User %TEMP%", temp_bytes))
+    else:
+        temp_dir = _resolve_user_temp_dir(env)
+        if temp_dir is not None:
+            _scan_dir_item("User %TEMP%", temp_dir)
+
+    total_bytes = sum(sz for _lbl, sz in items)
+    reclaimable_bytes = max(0, total_bytes - hiberfil_bytes)
+    total_gb = round(total_bytes / _BYTES_PER_GB, 2)
+    reclaimable_gb = round(reclaimable_bytes / _BYTES_PER_GB, 2)
+
+    sorted_items = sorted(items, key=lambda pair: (-pair[1], pair[0]))
+    breakdown = (
+        "; ".join(f"{lbl}: {_format_size_human(sz)}" for lbl, sz in sorted_items)
+        if sorted_items
+        else "None detected"
+    )
+
+    if hit_any_cap:
+        notes.append("bounded estimate (depth/file/time cap reached)")
+    reason_note = "; ".join(notes)
+
+    warn_reclaimable = reclaimable_bytes >= _HIDDEN_HOG_RECLAIMABLE_WARN_BYTES
+    info_reclaimable = reclaimable_bytes >= _HIDDEN_HOG_RECLAIMABLE_INFO_BYTES
+    info_hiberfil = hiberfil_bytes >= _HIDDEN_HOG_HIBERFIL_INFO_BYTES
+    metric_status = MetricStatus.WARNING if warn_reclaimable else MetricStatus.HEALTHY
+
+    metrics = [
+        Metric(
+            name="storage.hidden_hogs.total_gb",
+            value=total_gb,
+            unit="GB",
+            status=metric_status,
+            source="filesystem:allowlist",
+            reason=reason_note or f"Fixed-path allowlist total ({_format_size_human(total_bytes)})",
+        ),
+        Metric(
+            name="storage.hidden_hogs.reclaimable_gb",
+            value=reclaimable_gb,
+            unit="GB",
+            status=metric_status,
+            source="filesystem:allowlist",
+            reason=reason_note or f"Excludes hiberfil.sys ({_format_size_human(reclaimable_bytes)})",
+        ),
+        Metric(
+            name="storage.hidden_hogs.breakdown",
+            value=breakdown,
+            unit="summary",
+            status=metric_status,
+            source="filesystem:allowlist",
+            reason=reason_note,
+        ),
+    ]
+
+    alerts: list[Alert] = []
+    if warn_reclaimable or info_reclaimable or info_hiberfil:
+        severity = AlertSeverity.WARNING if warn_reclaimable else AlertSeverity.INFO
+        if warn_reclaimable or info_reclaimable:
+            summary = f"Hidden space hogs total {total_gb:.2f} GB (~{reclaimable_gb:.2f} GB potentially reclaimable)"
+        else:
+            summary = f"Large hiberfil.sys detected ({_format_size_human(hiberfil_bytes)})"
+        alerts.append(
+            Alert(
+                alert_id="storage.hidden_space_hogs",
+                category=AlertCategory.CONFIG,
+                severity=severity,
+                summary=summary,
+                evidence=f"filesystem:allowlist breakdown: {breakdown}",
+                confidence="medium" if hit_any_cap else "high",
+                fix_hint=get_fix_guide("storage.hidden_space_hogs", category=AlertCategory.CONFIG).fix_hint,
+                blast_radius=BlastRadius.SAFE,
+                dedup_key="storage.hidden_space_hogs",
+            )
+        )
+    return metrics, alerts
+
+
 def collect_storage_hygiene(
     batch_context: PowerShellBatchContext | None = None,
 ) -> CheckResult:
@@ -1036,7 +1262,26 @@ def collect_storage_hygiene(
     culprit_targets = [
         target for target in get_allowlisted_culprit_targets() if target.key != "windows_old"
     ]
-    metrics.extend(_collect_culprit_targets(culprit_targets))
+    culprit_metrics = _collect_culprit_targets(culprit_targets)
+    metrics.extend(culprit_metrics)
+
+    # Reuse already-measured Windows.old and %TEMP% bytes to avoid double directory walks
+    win_old_gb = next(
+        (m.value for m in win_old_metrics if m.name == "storage.windows_old.size_gb"),
+        None,
+    )
+    temp_gb = next(
+        (m.value for m in culprit_metrics if m.name == "storage.culprit.temp.size_gb"),
+        None,
+    )
+    win_old_bytes = int(win_old_gb * _BYTES_PER_GB) if isinstance(win_old_gb, (int, float)) else None
+    temp_bytes = int(temp_gb * _BYTES_PER_GB) if isinstance(temp_gb, (int, float)) else None
+    hog_metrics, hog_alerts = _collect_hidden_space_hogs(
+        windows_old_bytes=win_old_bytes,
+        temp_bytes=temp_bytes,
+    )
+    metrics.extend(hog_metrics)
+    alerts.extend(hog_alerts)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
 

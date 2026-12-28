@@ -10,7 +10,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.config import MAX_HISTORY_RUNS
-from src.fix_guides import build_startup_bloat_guidance, enrich_alert_with_fix_guide
+from src.fix_guides import (
+    build_startup_bloat_guidance,
+    build_suspicious_startup_guidance,
+    enrich_alert_with_fix_guide,
+)
 from src.models import SCHEMA_VERSION, utc_now_iso
 from src.utils import index_snapshot_metrics, parse_iso_utc
 
@@ -49,6 +53,7 @@ _DRIFT_METRICS: tuple[tuple[str, str], ...] = (
     ("startup.folder_common.count", "Common Startup Folder Entries"),
     ("startup.logon_tasks.count", "Logon Scheduled Tasks"),
     ("startup.uwp_tasks.count", "UWP Startup Tasks"),
+    ("startup.suspicious.count", "Suspicious Startup Entries"),
     ("hardware.bios.version", "BIOS Version"),
     ("hardware.driver.gpu.version", "GPU Driver Version"),
     ("hardware.driver.wifi.version", "Wi-Fi Driver Version"),
@@ -393,6 +398,25 @@ def _assess_stability(metrics: dict[str, dict[str, Any]]) -> DomainAssessment:
                 pts = min(count * per_event, cap)
                 penalty_points += pts
                 reasons.append(f"{count} {label} (+{pts} capped/{cap})")
+
+    # Optional supplementary v1.6.0 stability signals (do not degrade legacy snapshots)
+    bsod_val = _as_number(metrics.get("stability.bsod_bugchecks.7d"))
+    if bsod_val is not None and int(bsod_val) > 0:
+        bsod_count = int(bsod_val)
+        pts = min(bsod_count * 15, 30)
+        penalty_points += pts
+        reasons.append(f"{bsod_count} BSOD/bugcheck event(s) in last 7 days (+{pts} capped/30)")
+
+    wifi_obj = metrics.get("stability.wifi_disconnects.7d")
+    wifi_status = str(wifi_obj.get("status") or "") if isinstance(wifi_obj, dict) else ""
+    wifi_val = _as_number(wifi_obj)
+    if wifi_val is not None and int(wifi_val) > 0 and wifi_status in ("warning", "critical"):
+        wifi_count = int(wifi_val)
+        pts = 10 if wifi_status == "critical" else 5
+        penalty_points += pts
+        reasons.append(
+            f"{wifi_count} actionable Wi-Fi failure/disconnect event(s) in last 7 days (+{pts} capped/10)"
+        )
 
     if penalty_points >= 30:
         return DomainAssessment(status="unstable", reasons=reasons, penalty_points=penalty_points)
@@ -777,6 +801,22 @@ def _apply_alert_cooldown(
         if not key:
             continue
         enriched = enrich_alert_with_fix_guide(raw_alert)
+        if (
+            str(enriched.get("alert_id") or "") == "startup.suspicious_entries"
+            and not enriched.get("fix_playbook")
+        ):
+            snap_metrics = _index_metrics(snapshot)
+            items_metric = snap_metrics.get("startup.suspicious.items")
+            raw_items_str = (
+                str(items_metric.get("value") or "")
+                if _is_available(items_metric)
+                else str(enriched.get("evidence") or "")
+            )
+            parsed_labels = [part.strip() for part in raw_items_str.split(";") if part.strip()]
+            s_hint, s_playbook = build_suspicious_startup_guidance(parsed_labels)
+            if not str(raw_alert.get("fix_hint") or "").strip():
+                enriched["fix_hint"] = s_hint
+            enriched["fix_playbook"] = s_playbook.to_dict()
         if (
             str(enriched.get("alert_id") or "") == "servicing.windows_update_resolved"
             or bool(enriched.get("resolved"))

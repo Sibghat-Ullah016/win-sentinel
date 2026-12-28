@@ -67,6 +67,12 @@ SETTINGS_NAV_REGISTRY: dict[str, SettingsNavTarget] = {
         menu_path="Settings -> System -> Sound",
         run_command="ms-settings:sound",
     ),
+    "ms-settings:network-wifi": SettingsNavTarget(
+        uri="ms-settings:network-wifi",
+        label="Open Wi-Fi Settings",
+        menu_path="Settings -> Network & internet -> Wi-Fi",
+        run_command="ms-settings:network-wifi",
+    ),
     "ms-settings:home": SettingsNavTarget(
         uri="ms-settings:home",
         label="Open Windows Settings",

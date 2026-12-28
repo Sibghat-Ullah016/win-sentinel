@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import time
 import winreg
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ import psutil
 
 from src.collector_runner import is_access_denied_error, run_powershell_json
 from src.collectors.powershell_batch import PowerShellBatchContext
+from src.fix_guides import build_suspicious_startup_guidance
 from src.models import (
     Alert,
     AlertCategory,
@@ -52,6 +54,40 @@ _STARTUP_FOLDER_PATH_MARKER = "\\microsoft\\windows\\start menu\\programs\\start
 _LNK_UTF16_PATH_RE = re.compile(r"([A-Za-z]:\\[^\x00\"*?<>|\r\n]{3,260}\.(?:exe|com|bat|cmd|ps1|vbs|msc))", re.IGNORECASE)
 _LNK_ASCII_PATH_RE = re.compile(rb"([A-Za-z]:\\[^\x00\"*?<>|\r\n]{3,260}\.(?:exe|com|bat|cmd|ps1|vbs|msc))", re.IGNORECASE)
 _MAX_LNK_BYTES = 131_072
+_MAX_SIGNATURE_CHECKS: int = 20
+_ENV_VAR_RE = re.compile(r"%([^%]+)%")
+_CMD_EXEC_FLAG_RE = re.compile(r"(?:^|\s)/[ck](?:\s|$)", re.IGNORECASE)
+_HIGH_RISK_PATH_MARKERS: tuple[str, ...] = (
+    "\\appdata\\local\\temp\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "%temp%",
+    "%tmp%",
+)
+_SYSTEM_EXCLUSION_MARKERS: tuple[str, ...] = (
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "\\windows\\winsxs\\",
+    "\\windows\\systemapps\\",
+    "\\microsoft\\windowsapps\\",
+)
+_LOLBIN_BASENAMES: frozenset[str] = frozenset(
+    {
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wscript",
+        "wscript.exe",
+        "cscript",
+        "cscript.exe",
+        "mshta",
+        "mshta.exe",
+    }
+)
+_FLAGGED_SIGNATURE_STATUSES: frozenset[str] = frozenset(
+    {"notsigned", "hashmismatch", "nottrusted"}
+)
 
 
 def _resolve_lnk_target(lnk_path: Path) -> str:
@@ -376,6 +412,221 @@ def _read_onedrive_startup_approved(
     return True, MetricStatus.HEALTHY, "Registered in HKCU Run"
 
 
+def _expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    lookup = {k.upper(): v for k, v in source.items()}
+    return _ENV_VAR_RE.sub(lambda m: lookup.get(m.group(1).upper(), m.group(0)), raw)
+
+
+def _parse_startup_command(
+    raw_command: str,
+    raw_arguments: str = "",
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return `(executable_path, combined_arguments)` after expanding Windows %VAR% references."""
+    expanded = _expand_env_vars(str(raw_command or "").strip(), env=env)
+    extra_args = _expand_env_vars(str(raw_arguments or "").strip(), env=env)
+    if not expanded:
+        return "", extra_args
+
+    if expanded.startswith('"'):
+        end_quote = expanded.find('"', 1)
+        if end_quote != -1:
+            exe = expanded[1:end_quote].strip()
+            inline_args = expanded[end_quote + 1 :].strip()
+            combined = f"{inline_args} {extra_args}".strip()
+            return exe, combined
+        return expanded.strip('"').strip(), extra_args
+
+    lowered = expanded.lower()
+    for ext in (".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".msc", ".dll"):
+        idx = lowered.find(ext)
+        if idx != -1:
+            after = idx + len(ext)
+            if after == len(expanded) or expanded[after].isspace():
+                exe = expanded[:after].strip()
+                inline_args = expanded[after:].strip()
+                combined = f"{inline_args} {extra_args}".strip()
+                return exe, combined
+
+    parts = expanded.split(None, 1)
+    exe = parts[0].strip()
+    inline_args = parts[1].strip() if len(parts) > 1 else ""
+    return exe, f"{inline_args} {extra_args}".strip()
+
+
+def _is_system_or_windowsapps_path(path_str: str) -> bool:
+    low = str(path_str or "").strip().lower().replace("/", "\\")
+    return any(marker in low for marker in _SYSTEM_EXCLUSION_MARKERS)
+
+
+def _detect_high_risk_path(raw_command: str, exe_path: str, args: str) -> bool:
+    for text in (raw_command, exe_path, args):
+        low = str(text or "").strip().lower().replace("/", "\\")
+        if any(marker in low for marker in _HIGH_RISK_PATH_MARKERS):
+            return True
+    return False
+
+
+def _detect_lolbin_launcher(
+    exe_path: str,
+    args: str,
+    *,
+    is_ms_windows_task: bool = False,
+) -> bool:
+    if is_ms_windows_task:
+        return False
+    cleaned = str(exe_path or "").strip().strip('"').replace("/", "\\")
+    if not cleaned:
+        return False
+    base = cleaned.rsplit("\\", 1)[-1].lower()
+    if base in _LOLBIN_BASENAMES:
+        return True
+    if base in ("cmd", "cmd.exe"):
+        return bool(_CMD_EXEC_FLAG_RE.search(str(args or "")))
+    return False
+
+
+def _collect_authenticode_signatures(
+    candidate_paths: Sequence[str],
+    batch_context: PowerShellBatchContext | None = None,
+) -> tuple[dict[str, tuple[str, str]], int]:
+    """Return `({lower_path: (status, signer)}, checked_count)` capped at 20 unique non-system executables."""
+    if batch_context is not None and batch_context.has("memory_startup_signatures"):
+        if not batch_context.is_ok("memory_startup_signatures"):
+            return {}, 0
+        rows = batch_context.get("memory_startup_signatures", expect_list=True) or []
+        sig_map: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_path = str(row.get("Path") or "").strip()
+            if not raw_path or _is_system_or_windowsapps_path(raw_path):
+                continue
+            key = raw_path.lower()
+            if key in sig_map:
+                continue
+            if len(sig_map) >= _MAX_SIGNATURE_CHECKS:
+                break
+            status = str(row.get("Status") or "").strip()
+            signer = str(row.get("Signer") or "").strip()
+            sig_map[key] = (status, signer)
+        return sig_map, len(sig_map)
+
+    # Standalone fallback: strictly cap at 20 existing non-empty, non-system local files
+    unique_paths: list[str] = []
+    seen: set[str] = set()
+    for raw_path in candidate_paths:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned or cleaned.startswith("\\\\") or _is_system_or_windowsapps_path(cleaned):
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        try:
+            if not os.path.isfile(cleaned) or os.path.getsize(cleaned) <= 0:
+                continue
+        except OSError:
+            continue
+        seen.add(key)
+        unique_paths.append(cleaned)
+        if len(unique_paths) >= _MAX_SIGNATURE_CHECKS:
+            break
+
+    if not unique_paths:
+        return {}, 0
+
+    escaped_literals = ", ".join("'" + p.replace("'", "''") + "'" for p in unique_paths)
+    ps_cmd = (
+        f"$paths = @({escaped_literals}); "
+        "$rows = @($paths | ForEach-Object { "
+        "$p = $_; $status = 'UnknownError'; $signer = ''; "
+        "try { $sig = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop; "
+        "$status = [string]$sig.Status; "
+        "if ($sig.SignerCertificate -and $sig.SignerCertificate.Subject) { "
+        "$subj = [string]$sig.SignerCertificate.Subject; "
+        "$signer = if ($subj.Length -gt 120) { $subj.Substring(0, 120) } else { $subj } } "
+        "} catch { $status = 'Error' }; "
+        "[PSCustomObject]@{ Path=$p; Status=$status; Signer=$signer } }); "
+        "$rows | ConvertTo-Json -Compress"
+    )
+    rows, err = run_powershell_json(ps_cmd, expect_list=True)
+    if err is not None or not rows:
+        return {}, 0
+    sig_map = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_path = str(row.get("Path") or "").strip()
+        if not raw_path:
+            continue
+        key = raw_path.lower()
+        if key not in sig_map and len(sig_map) < _MAX_SIGNATURE_CHECKS:
+            sig_map[key] = (
+                str(row.get("Status") or "").strip(),
+                str(row.get("Signer") or "").strip(),
+            )
+    return sig_map, len(sig_map)
+
+
+def _evaluate_suspicious_startup_entries(
+    entries: Sequence[dict[str, Any]],
+    signatures: Mapping[str, tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Flag startup entries matching high-risk paths, LOLBin launchers, or unsigned/invalid non-MS binaries."""
+    from src.reporter import redact_text
+
+    flagged: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for entry in entries:
+        raw_name = str(entry.get("name") or "").strip()
+        source = str(entry.get("source") or "")
+        category = str(entry.get("category") or "unknown")
+        exe_path = str(entry.get("exe_path") or "")
+        args = str(entry.get("args") or "")
+        raw_cmd = str(entry.get("raw_command") or "")
+        is_ms_win_task = bool(entry.get("is_ms_windows_task", False))
+
+        reasons: list[str] = []
+        if _detect_high_risk_path(raw_cmd, exe_path, args):
+            reasons.append("high_risk_path")
+        if _detect_lolbin_launcher(exe_path, args, is_ms_windows_task=is_ms_win_task):
+            reasons.append("lolbin_launcher")
+
+        if category != "microsoft" and exe_path and not _is_system_or_windowsapps_path(exe_path):
+            sig_entry = signatures.get(exe_path.lower())
+            if sig_entry is not None:
+                sig_status = sig_entry[0].strip().lower()
+                if sig_status in _FLAGGED_SIGNATURE_STATUSES:
+                    reasons.append(f"signature_{sig_status}")
+
+        if not reasons:
+            continue
+
+        is_task = source == "logon_tasks"
+        raw_label = f"Task:{raw_name}" if is_task and raw_name else (raw_name or exe_path or "Unknown")
+        safe_label = redact_text(raw_label)
+        safe_exe = redact_text(exe_path) if exe_path else ""
+        dedup_key = f"{source}:{safe_label.lower()}"
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        flagged.append(
+            {
+                "label": safe_label,
+                "source": source,
+                "exe_path": safe_exe,
+                "reasons": reasons,
+                "display": f"{safe_label} [{', '.join(reasons)}]",
+            }
+        )
+
+    flagged.sort(key=lambda item: item["label"].lower())
+    return flagged
+
+
 def collect_memory_startup(
     batch_context: PowerShellBatchContext | None = None,
 ) -> CheckResult:
@@ -481,6 +732,8 @@ def collect_memory_startup(
     # 2. Startup sources categorized by source + conservative publisher bucket
     category_counts: Counter[str] = Counter()
     user_installed_names: set[str] = set()
+    watchdog_entries: list[dict[str, Any]] = []
+    signature_candidates: list[str] = []
 
     hkcu_items_raw, hkcu_status, hkcu_reason = _read_run_key(winreg.HKEY_CURRENT_USER, _RUN_SUBKEY)
     hklm_items_raw, hklm_status, hklm_reason = _read_run_key(winreg.HKEY_LOCAL_MACHINE, _RUN_SUBKEY)
@@ -526,15 +779,29 @@ def collect_memory_startup(
             category_counts[cat] += 1
             if cat == "user_installed" and item_name.strip():
                 user_installed_names.add(item_name.strip())
+            exe_path, parsed_args = _parse_startup_command(item_cmd)
+            watchdog_entries.append(
+                {
+                    "name": item_name.strip(),
+                    "source": source_name,
+                    "category": cat,
+                    "raw_command": item_cmd,
+                    "exe_path": exe_path,
+                    "args": parsed_args,
+                    "is_ms_windows_task": False,
+                }
+            )
+            if exe_path and not _is_system_or_windowsapps_path(exe_path):
+                signature_candidates.append(exe_path)
 
     logon_cmd = (
         "Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' -and "
         "($_.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }) } "
         "| ForEach-Object { "
-        "$exec = ''; "
+        "$exec = ''; $argsStr = ''; "
         "if ($_.Actions) { $a = $_.Actions | Where-Object { $_.Execute } | Select-Object -First 1; "
-        "if ($a) { $exec = [string]$a.Execute } }; "
-        "[PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; Author=$_.Author; State=$_.State.ToString(); Execute=$exec } "
+        "if ($a) { $exec = [string]$a.Execute; if ($a.Arguments) { $argsStr = [string]$a.Arguments } } }; "
+        "[PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; Author=$_.Author; State=$_.State.ToString(); Execute=$exec; Arguments=$argsStr } "
         "} | ConvertTo-Json -Compress"
     )
     if batch_context is not None and batch_context.has("memory_logon_tasks"):
@@ -562,13 +829,30 @@ def collect_memory_startup(
         logon_reason = ""
         for task in logon_list:
             t_name = str(task.get("TaskName") or "")
-            t_author = str(task.get("Author") or task.get("TaskPath") or "")
+            t_path = str(task.get("TaskPath") or "")
+            t_author = str(task.get("Author") or t_path or "")
             t_exec = str(task.get("Execute") or "")
+            t_args = str(task.get("Arguments") or "")
             combined_meta = f"{t_author} {t_exec}".strip()
             cat = categorize_startup_item(t_name, combined_meta, "logon_tasks")
             category_counts[cat] += 1
             if cat == "user_installed" and t_name.strip():
                 user_installed_names.add(f"Task:{t_name.strip()}")
+            exe_path, parsed_args = _parse_startup_command(t_exec, t_args)
+            is_ms_win_task = t_path.lower().startswith("\\microsoft\\windows\\")
+            watchdog_entries.append(
+                {
+                    "name": t_name.strip(),
+                    "source": "logon_tasks",
+                    "category": cat,
+                    "raw_command": f"{t_exec} {t_args}".strip(),
+                    "exe_path": exe_path,
+                    "args": parsed_args,
+                    "is_ms_windows_task": is_ms_win_task,
+                }
+            )
+            if exe_path and not is_ms_win_task and not _is_system_or_windowsapps_path(exe_path):
+                signature_candidates.append(exe_path)
 
     uwp_items, uwp_status, uwp_reason = _collect_uwp_startup_tasks()
     for pkg_name, cmd_meta in uwp_items:
@@ -686,6 +970,75 @@ def collect_memory_startup(
             od_reason,
         )
     )
+
+    # 5. Suspicious unsigned / temp-path / LOLBin startup watchdog (capped at 20 signature checks)
+    signatures, checked_count = _collect_authenticode_signatures(
+        signature_candidates,
+        batch_context=batch_context,
+    )
+    flagged_entries = _evaluate_suspicious_startup_entries(watchdog_entries, signatures)
+    flagged_count = len(flagged_entries)
+    flagged_display = "; ".join(item["display"] for item in flagged_entries)
+    susp_status = MetricStatus.WARNING if flagged_count > 0 else MetricStatus.HEALTHY
+
+    metrics.extend(
+        [
+            Metric(
+                "startup.signatures_checked.count",
+                checked_count,
+                "count",
+                MetricStatus.HEALTHY,
+                "powershell:Get-AuthenticodeSignature",
+                f"Capped read-only signature checks (max {_MAX_SIGNATURE_CHECKS} non-system executables)",
+            ),
+            Metric(
+                "startup.suspicious.count",
+                flagged_count,
+                "count",
+                susp_status,
+                "aggregated",
+                f"{flagged_count} startup entry/entries flagged for manual review"
+                if flagged_count
+                else "",
+            ),
+            Metric(
+                "startup.suspicious.items",
+                flagged_display,
+                "list",
+                susp_status,
+                "aggregated",
+                f"{flagged_count} flagged item(s) (redaction-safe)" if flagged_count else "",
+            ),
+        ]
+    )
+
+    if flagged_count > 0:
+        from src.reporter import redact_text
+
+        routing_labels = [item["label"] for item in flagged_entries]
+        fix_hint, _playbook = build_suspicious_startup_guidance(routing_labels)
+        digest = hashlib.sha256(
+            "\n".join(sorted(item["display"].lower() for item in flagged_entries)).encode("utf-8")
+        ).hexdigest()[:8]
+        evidence_parts = [
+            f"{item['display']} ({item['exe_path']})" if item["exe_path"] else item["display"]
+            for item in flagged_entries[:5]
+        ]
+        alerts.append(
+            Alert(
+                alert_id="startup.suspicious_entries",
+                category=AlertCategory.CONFIG,
+                severity=AlertSeverity.WARNING,
+                summary=redact_text(
+                    f"{flagged_count} suspicious startup entry/entries flagged for manual review"
+                ),
+                evidence=redact_text("Flagged startup entries: " + "; ".join(evidence_parts)),
+                confidence="medium",
+                fix_hint=fix_hint,
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key=f"startup.suspicious_entries:{digest}",
+            )
+        )
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     if errors and not metrics:

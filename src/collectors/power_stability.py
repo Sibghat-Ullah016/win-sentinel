@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import re
 import time
 import winreg
+from pathlib import PureWindowsPath
 from typing import Any
 
 import psutil
 
-from src.collector_runner import is_access_denied_error, run_command_text, run_powershell_json
+from src.collector_runner import is_access_denied_error, run_powershell_json, run_command_text
 from src.collectors.powershell_batch import PowerShellBatchContext
 from src.models import (
     Alert,
@@ -20,7 +22,7 @@ from src.models import (
     ModuleStatus,
     utc_now_iso,
 )
-from src.utils import get_powercfg_exe
+from src.utils import get_powercfg_exe, parse_iso_utc
 from src.win_nav import format_settings_guidance, format_tool_guidance
 
 _FAST_STARTUP_SUBKEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
@@ -43,6 +45,20 @@ _BOOT_TYPE_LABELS: dict[int, str] = {
     1: "hybrid_fast_startup",
     2: "resume",
 }
+_WIFI_HARD_FAILURE_IDS: frozenset[int] = frozenset({8002, 11002, 11004})
+_WIFI_WARNING_TOTAL: int = 5
+_WIFI_WARNING_HARD: int = 3
+_WIFI_CRITICAL_TOTAL: int = 15
+_WIFI_CRITICAL_HARD: int = 10
+_WIFI_USER_DISCONNECT_MARKERS: tuple[str, ...] = (
+    "user initiated",
+    "disconnected by the user",
+    "disconnected by user",
+)
+_BUGCHECK_HEX_RE = re.compile(r"0x[0-9a-fA-F]{1,8}")
+_BSOD_UNCERTAINTY_NOTE = (
+    "Possible correlation only (not 100% certain; binary .dmp crash dumps are not parsed)."
+)
 
 
 def _read_fast_startup() -> tuple[bool | None, MetricStatus, str]:
@@ -191,13 +207,7 @@ def _collect_power_config() -> tuple[list[Metric], list[Alert], list[str]]:
     return metrics, alerts, errors
 
 
-def _collect_stability_events(
-    batch_context: PowerShellBatchContext | None = None,
-) -> tuple[list[Metric], list[Alert], list[str]]:
-    metrics: list[Metric] = []
-    alerts: list[Alert] = []
-    errors: list[str] = []
-
+def _build_power_stability_event_cmd() -> str:
     target_providers = (
         "'Microsoft-Windows-WHEA-Logger',"
         "'Display','amdwddmg','nvlddmkm','igfx','igfxn','amdkmdag',"
@@ -207,9 +217,11 @@ def _collect_stability_events(
     # Never pass unverified vendor provider names in FilterHashtable (Windows throws if a provider
     # such as nvlddmkm is absent on an AMD/Intel machine). Filter by System + Level 1..3 first,
     # group by provider with per-provider -First 50 cap (preventing noisy audio/storage events from
-    # starving Kernel-Power 41 or WHEA), and also capture Kernel-Boot Event ID 27 boot type.
-    event_cmd = (
+    # starving Kernel-Power 41 or WHEA), and also capture Kernel-Boot Event ID 27 boot type plus
+    # bounded BSOD/update/service correlation and WLAN-AutoConfig disconnect metadata.
+    return (
         "$since = (Get-Date).AddDays(-7); "
+        "$corrSince = (Get-Date).AddDays(-9); "
         f"$targets = @({target_providers}); "
         "$filter = @{ LogName='System'; Level=@(1,2,3); StartTime=$since }; "
         "$eventsOut = @(); "
@@ -233,17 +245,507 @@ def _collect_stability_events(
         "if ($bootEv -and $bootEv.Properties -and $bootEv.Properties.Count -gt 0 -and $null -ne $bootEv.Properties[0].Value) { "
         "$bootType = $bootEv.Properties[0].Value } "
         "} catch {}; "
-        "[PSCustomObject]@{ Events=$eventsOut; LastBootType=$bootType } | ConvertTo-Json -Depth 4 -Compress"
+        "$crashEvents = @(); "
+        "try { "
+        "$crashRaw = @(Get-WinEvent -FilterHashtable @{ LogName='System'; Id=@(1001,41,6008); StartTime=$since } -MaxEvents 120 -ErrorAction Stop "
+        "| Where-Object { "
+        "($_.Id -eq 1001 -and ($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -or $_.ProviderName -eq 'BugCheck')) "
+        "-or ($_.Id -eq 41 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power') "
+        "-or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') "
+        "} | Sort-Object TimeCreated -Descending | Select-Object -First 50); "
+        "$crashEvents = @($crashRaw | ForEach-Object { "
+        "$bc = ''; $detail = ''; "
+        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { "
+        "$bcStr = [string]$_.Properties[0].Value; "
+        "$bc = if ($bcStr.Length -gt 200) { $bcStr.Substring(0, 200) } else { $bcStr } }; "
+        "if ($_.Id -in @(1001,6008) -and $_.Message) { "
+        "$firstLine = ([string]$_.Message -split '[\\r\\n]+')[0].Trim(); "
+        "$detail = if ($firstLine.Length -gt 200) { $firstLine.Substring(0, 200) } else { $firstLine } }; "
+        "[PSCustomObject]@{ Provider=$_.ProviderName; Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); BugcheckCode=$bc; Detail=$detail } "
+        "}) "
+        "} catch { "
+        "if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { } }; "
+        "$recentUpdates = @(); "
+        "$updLogs = @('Microsoft-Windows-WindowsUpdateClient/Operational', 'System'); "
+        "$updRaw = @(); "
+        "foreach ($uLog in $updLogs) { "
+        "try { "
+        "$updRaw += @(Get-WinEvent -FilterHashtable @{ LogName=$uLog; Id=19; StartTime=$corrSince } -MaxEvents 40 -ErrorAction Stop "
+        "| Where-Object { $_.ProviderName -eq 'Microsoft-Windows-WindowsUpdateClient' }) "
+        "} catch { "
+        "$uFqid = $_.FullyQualifiedErrorId; "
+        "if ($uFqid -like 'NoMatchingEventsFound,*' -or $uFqid -like 'EventLogNotFoundException,*') { continue } } }; "
+        "if ($updRaw.Count -gt 0) { "
+        "$recentUpdates = @($updRaw | Sort-Object TimeCreated -Descending | Select-Object -First 40 | ForEach-Object { "
+        "$uTitle = ''; "
+        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { "
+        "$tStr = [string]$_.Properties[0].Value; "
+        "$uTitle = if ($tStr.Length -gt 180) { $tStr.Substring(0, 180) } else { $tStr } }; "
+        "[PSCustomObject]@{ TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); Title=$uTitle } "
+        "}) }; "
+        "$recentServices = @(); "
+        "try { "
+        "$svcRaw = @(Get-WinEvent -FilterHashtable @{ LogName='System'; Id=7045; StartTime=$corrSince } -MaxEvents 60 -ErrorAction Stop "
+        "| Where-Object { $_.ProviderName -eq 'Service Control Manager' } "
+        "| Sort-Object TimeCreated -Descending | Select-Object -First 40); "
+        "$recentServices = @($svcRaw | ForEach-Object { "
+        "$sn = ''; $ip = ''; $st = ''; "
+        "if ($_.Properties -and $_.Properties.Count -gt 0 -and $null -ne $_.Properties[0].Value) { $sn = [string]$_.Properties[0].Value }; "
+        "if ($_.Properties -and $_.Properties.Count -gt 1 -and $null -ne $_.Properties[1].Value) { $ip = [string]$_.Properties[1].Value }; "
+        "if ($_.Properties -and $_.Properties.Count -gt 2 -and $null -ne $_.Properties[2].Value) { $st = [string]$_.Properties[2].Value }; "
+        "[PSCustomObject]@{ TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); ServiceName=$sn; ImagePath=$ip; ServiceType=$st } "
+        "}) "
+        "} catch { "
+        "if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { } }; "
+        "$wifiEvents = @(); $wifiErr = $null; "
+        "try { "
+        "$wRaw = @(Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-WLAN-AutoConfig/Operational'; Id=@(8002,8003,11002,11004); StartTime=$since } -MaxEvents 100 -ErrorAction Stop "
+        "| Sort-Object TimeCreated -Descending); "
+        "$wifiEvents = @($wRaw | ForEach-Object { "
+        "$rc = ''; $rt = ''; "
+        "try { "
+        "$xml = [xml]$_.ToXml(); "
+        "foreach ($nd in $xml.Event.EventData.Data) { "
+        "if ($nd.Name -eq 'ReasonCode' -and $nd.'#text') { $rc = [string]$nd.'#text' } "
+        "elseif (($nd.Name -eq 'FailureReason' -or $nd.Name -eq 'Reason') -and $nd.'#text' -and -not $rt) { "
+        "$rStr = [string]$nd.'#text'; "
+        "$rt = if ($rStr.Length -gt 160) { $rStr.Substring(0, 160) } else { $rStr } } } "
+        "} catch {}; "
+        "[PSCustomObject]@{ Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime().ToString('o'); ReasonCode=$rc; ReasonText=$rt } "
+        "}) "
+        "} catch { "
+        "$wFqid = [string]$_.FullyQualifiedErrorId; "
+        "$wMsg = [string]$_.Exception.Message; "
+        "if ($wFqid -like 'NoMatchingEventsFound,*') { $wifiEvents = @() } "
+        "elseif ($wFqid -match 'UnauthorizedAccess|PermissionDenied' -or $wMsg -match 'unauthorized|access is denied') { $wifiErr = 'permission_denied' } "
+        "else { $wifiErr = 'log_unavailable' } }; "
+        "[PSCustomObject]@{ Events=$eventsOut; LastBootType=$bootType; CrashEvents=$crashEvents; RecentUpdates=$recentUpdates; RecentServices=$recentServices; WifiEvents=$wifiEvents; WifiError=$wifiErr } "
+        "| ConvertTo-Json -Depth 4 -Compress"
     )
+
+
+def _fetch_power_stability_payload(
+    batch_context: PowerShellBatchContext | None = None,
+) -> tuple[Any, str | None]:
     if batch_context is not None and batch_context.has("power_stability_events"):
         if batch_context.is_ok("power_stability_events"):
-            raw_payload = batch_context.get("power_stability_events", expect_list=False)
-            err = None
-        else:
-            raw_payload = None
-            err = batch_context.error("power_stability_events")
+            return batch_context.get("power_stability_events", expect_list=False), None
+        return None, batch_context.error("power_stability_events")
+    return run_powershell_json(_build_power_stability_event_cmd(), expect_list=False)
+
+
+def _as_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def _format_bugcheck_code(raw_code: Any) -> str:
+    if raw_code is None or isinstance(raw_code, bool):
+        return ""
+    if isinstance(raw_code, int):
+        if raw_code == 0:
+            return ""
+        return f"0x{raw_code & 0xFFFFFFFF:08x}"
+    text = str(raw_code).strip()
+    if not text:
+        return ""
+    m = _BUGCHECK_HEX_RE.search(text)
+    if m:
+        return m.group(0).lower()
+    if text.isdigit():
+        val = int(text)
+        if val == 0:
+            return ""
+        return f"0x{val & 0xFFFFFFFF:08x}"
+    return text[:80]
+
+
+def _safe_basename(raw_path: str) -> str:
+    cleaned = str(raw_path or "").strip().strip('"')
+    if not cleaned:
+        return ""
+    # Strip trailing arguments only when an exe/sys extension appears
+    lowered = cleaned.lower()
+    for ext in (".sys", ".exe", ".dll"):
+        idx = lowered.find(ext)
+        if idx != -1:
+            cleaned = cleaned[: idx + len(ext)]
+            break
+    return PureWindowsPath(cleaned).name
+
+
+def correlate_bsod_events(
+    crash_events: list[dict[str, Any]],
+    recent_updates: list[dict[str, Any]],
+    recent_services: list[dict[str, Any]],
+    *,
+    window_hours: int = 48,
+) -> dict[str, Any]:
+    """Correlate BSOD/unexpected-shutdown events with prior updates or driver/service installs.
+
+    Never parses binary .dmp files and never claims 100% certainty.
+    """
+    from src.reporter import redact_text
+
+    window = timedelta(hours=max(1, window_hours))
+    bugchecks: list[str] = []
+    crash_timestamps = []
+    unexpected_6008_count = 0
+
+    for ev in crash_events:
+        if not isinstance(ev, dict):
+            continue
+        ev_id = ev.get("Id")
+        prov = str(ev.get("Provider") or "").strip().lower()
+        ev_dt = parse_iso_utc(ev.get("TimeUtc"))
+        if ev_dt is not None and (ev_id in (1001, 41, 6008)):
+            crash_timestamps.append(ev_dt)
+
+        if ev_id == 1001 and ("wer-systemerrorreporting" in prov or prov == "bugcheck"):
+            code = _format_bugcheck_code(ev.get("BugcheckCode"))
+            detail = redact_text(str(ev.get("Detail") or "").strip()[:180])
+            label_parts = [p for p in (code, detail) if p and (not code or p == code or code not in p.lower())]
+            label = " ".join(label_parts).strip() or "Bugcheck Event 1001"
+            ts_label = ev.get("TimeUtc") or "unknown"
+            bugchecks.append(redact_text(f"{label} at {ts_label}"))
+        elif ev_id == 6008:
+            unexpected_6008_count += 1
+
+    correlated_updates: list[str] = []
+    seen_updates: set[str] = set()
+    for upd in recent_updates:
+        if not isinstance(upd, dict):
+            continue
+        upd_dt = parse_iso_utc(upd.get("TimeUtc"))
+        if upd_dt is None or not crash_timestamps:
+            continue
+        min_delta: timedelta | None = None
+        for c_dt in crash_timestamps:
+            delta = c_dt - upd_dt
+            if timedelta(0) <= delta <= window:
+                if min_delta is None or delta < min_delta:
+                    min_delta = delta
+        if min_delta is not None:
+            title = redact_text(str(upd.get("Title") or "Windows Update").strip()[:120])
+            dedup = title.lower()
+            if dedup not in seen_updates:
+                seen_updates.add(dedup)
+                hrs = max(0.1, round(min_delta.total_seconds() / 3600.0, 1))
+                correlated_updates.append(f"Update '{title}' installed ~{hrs}h before crash")
+
+    correlated_services: list[str] = []
+    seen_services: set[str] = set()
+    for svc in recent_services:
+        if not isinstance(svc, dict):
+            continue
+        svc_dt = parse_iso_utc(svc.get("TimeUtc"))
+        if svc_dt is None or not crash_timestamps:
+            continue
+        min_delta = None
+        for c_dt in crash_timestamps:
+            delta = c_dt - svc_dt
+            if timedelta(0) <= delta <= window:
+                if min_delta is None or delta < min_delta:
+                    min_delta = delta
+        if min_delta is not None:
+            svc_name = redact_text(str(svc.get("ServiceName") or "Unnamed service").strip()[:80])
+            img_base = redact_text(_safe_basename(str(svc.get("ImagePath") or "")))
+            svc_type = str(svc.get("ServiceType") or "").strip().lower()
+            kind = "driver" if "driver" in svc_type else "service"
+            dedup = svc_name.lower()
+            if dedup not in seen_services:
+                seen_services.add(dedup)
+                hrs = max(0.1, round(min_delta.total_seconds() / 3600.0, 1))
+                detail_img = f" ({img_base})" if img_base else ""
+                correlated_services.append(f"New {kind} '{svc_name}'{detail_img} installed ~{hrs}h before crash")
+
+    hints = correlated_updates + correlated_services
+    return {
+        "bsod_count": len(bugchecks),
+        "unexpected_6008_count": unexpected_6008_count,
+        "correlated_changes_count": len(hints),
+        "bugchecks": bugchecks[:5],
+        "hints": hints[:6],
+        "uncertainty_note": _BSOD_UNCERTAINTY_NOTE,
+    }
+
+
+def _collect_bsod_correlation(
+    raw_payload: Any,
+    err: str | None = None,
+) -> tuple[list[Metric], list[Alert]]:
+    if err is not None:
+        status = (
+            MetricStatus.PERMISSION_DENIED
+            if is_access_denied_error(err)
+            else MetricStatus.UNAVAILABLE
+        )
+        return (
+            [
+                Metric("stability.bsod_bugchecks.7d", None, "events", status, "eventlog:System", f"Unable to read crash events: {err}"),
+                Metric("stability.unexpected_shutdown_6008.7d", None, "events", status, "eventlog:System", f"Unable to read Event 6008: {err}"),
+                Metric("stability.crash_correlated_changes.7d", None, "events", status, "eventlog:System", f"Unable to correlate changes: {err}"),
+            ],
+            [],
+        )
+
+    if isinstance(raw_payload, dict):
+        crash_events = _as_dict_list(raw_payload.get("CrashEvents"))
+        recent_updates = _as_dict_list(raw_payload.get("RecentUpdates"))
+        recent_services = _as_dict_list(raw_payload.get("RecentServices"))
     else:
-        raw_payload, err = run_powershell_json(event_cmd, expect_list=False)
+        crash_events = []
+        recent_updates = []
+        recent_services = []
+
+    corr = correlate_bsod_events(crash_events, recent_updates, recent_services, window_hours=48)
+    bsod_count = corr["bsod_count"]
+    ev6008_count = corr["unexpected_6008_count"]
+    corr_count = corr["correlated_changes_count"]
+
+    bsod_status = (
+        MetricStatus.CRITICAL
+        if bsod_count >= 3
+        else (MetricStatus.WARNING if bsod_count > 0 else MetricStatus.HEALTHY)
+    )
+    ev6008_status = MetricStatus.WARNING if ev6008_count > 0 else MetricStatus.HEALTHY
+    corr_status = MetricStatus.WARNING if corr_count > 0 else MetricStatus.HEALTHY
+
+    metrics = [
+        Metric(
+            "stability.bsod_bugchecks.7d",
+            bsod_count,
+            "events",
+            bsod_status,
+            "eventlog:System",
+            f"{bsod_count} bugcheck event(s) (WER 1001) in last 7 days; {_BSOD_UNCERTAINTY_NOTE}"
+            if bsod_count
+            else "",
+        ),
+        Metric(
+            "stability.unexpected_shutdown_6008.7d",
+            ev6008_count,
+            "events",
+            ev6008_status,
+            "eventlog:System",
+            f"{ev6008_count} unexpected shutdown record(s) (EventLog 6008) in last 7 days"
+            if ev6008_count
+            else "",
+        ),
+        Metric(
+            "stability.crash_correlated_changes.7d",
+            corr_count,
+            "events",
+            corr_status,
+            "eventlog:System",
+            f"{corr_count} update/driver install(s) within 48h prior to crash"
+            if corr_count
+            else "",
+        ),
+    ]
+
+    alerts: list[Alert] = []
+    if bsod_count > 0 or corr_count > 0:
+        from src.reporter import redact_text
+
+        severity = AlertSeverity.CRITICAL if bsod_count >= 3 else AlertSeverity.WARNING
+        ev_parts: list[str] = []
+        if corr["bugchecks"]:
+            ev_parts.append("Bugchecks: " + "; ".join(corr["bugchecks"][:3]))
+        if corr["hints"]:
+            ev_parts.append("48h prior changes: " + "; ".join(corr["hints"][:4]))
+        ev_parts.append(_BSOD_UNCERTAINTY_NOTE)
+        evidence_text = redact_text(" | ".join(ev_parts))
+        summary = (
+            f"{bsod_count} BSOD/bugcheck event(s) in last 7 days"
+            + (f" ({corr_count} correlated change(s) within 48h prior)" if corr_count else "")
+        )
+        alerts.append(
+            Alert(
+                alert_id="stability.bsod_crash_correlation",
+                category=AlertCategory.STABILITY,
+                severity=severity,
+                summary=redact_text(summary),
+                evidence=evidence_text,
+                confidence="medium",
+                fix_hint=(
+                    f"Inspect Event IDs 1001, 41, 6008, 19, and 7045 in "
+                    f"{format_tool_guidance('eventvwr.msc', sub_path='Windows Logs -> System')} "
+                    "to review timestamps before rolling back any update or driver."
+                ),
+                blast_radius=BlastRadius.MANUAL_REVIEW,
+                dedup_key="stability.bsod_crash_correlation",
+            )
+        )
+    return metrics, alerts
+
+
+def _collect_wifi_instability(
+    raw_payload: Any,
+    err: str | None = None,
+) -> tuple[list[Metric], list[Alert]]:
+    if err is not None:
+        status = (
+            MetricStatus.PERMISSION_DENIED
+            if is_access_denied_error(err)
+            else MetricStatus.UNAVAILABLE
+        )
+        return (
+            [
+                Metric(
+                    "stability.wifi_disconnects.7d",
+                    None,
+                    "events",
+                    status,
+                    "eventlog:WLAN-AutoConfig",
+                    f"Unable to read WLAN-AutoConfig events: {err}",
+                )
+            ],
+            [],
+        )
+
+    if not isinstance(raw_payload, dict):
+        return (
+            [
+                Metric(
+                    "stability.wifi_disconnects.7d",
+                    0,
+                    "events",
+                    MetricStatus.HEALTHY,
+                    "eventlog:WLAN-AutoConfig",
+                    "",
+                )
+            ],
+            [],
+        )
+
+    wifi_err = str(raw_payload.get("WifiError") or "").strip().lower()
+    if wifi_err == "permission_denied":
+        return (
+            [
+                Metric(
+                    "stability.wifi_disconnects.7d",
+                    None,
+                    "events",
+                    MetricStatus.PERMISSION_DENIED,
+                    "eventlog:WLAN-AutoConfig",
+                    "Access denied reading WLAN-AutoConfig/Operational event log",
+                )
+            ],
+            [],
+        )
+    if wifi_err == "log_unavailable":
+        return (
+            [
+                Metric(
+                    "stability.wifi_disconnects.7d",
+                    None,
+                    "events",
+                    MetricStatus.UNAVAILABLE,
+                    "eventlog:WLAN-AutoConfig",
+                    "WLAN-AutoConfig/Operational log unavailable on this system",
+                )
+            ],
+            [],
+        )
+
+    raw_wifi = _as_dict_list(raw_payload.get("WifiEvents"))
+    actionable: list[dict[str, Any]] = []
+    hard_failure_count = 0
+    reason_counts: dict[str, int] = {}
+
+    for ev in raw_wifi:
+        ev_id = ev.get("Id")
+        if ev_id not in (8002, 8003, 11002, 11004):
+            continue
+        reason_code = str(ev.get("ReasonCode") or "").strip()
+        reason_text = str(ev.get("ReasonText") or "").strip()
+        rt_low = reason_text.lower()
+        # Filter benign user-initiated disconnects on 8003 to prevent false positives
+        if ev_id == 8003 and (
+            any(marker in rt_low for marker in _WIFI_USER_DISCONNECT_MARKERS)
+            or reason_code in ("0", "0x0", "0x00000000")
+        ):
+            continue
+        actionable.append(ev)
+        if ev_id in _WIFI_HARD_FAILURE_IDS:
+            hard_failure_count += 1
+        code_key = reason_code or f"event_{ev_id}"
+        reason_counts[code_key] = reason_counts.get(code_key, 0) + 1
+
+    total_actionable = len(actionable)
+    if total_actionable >= _WIFI_CRITICAL_TOTAL or hard_failure_count >= _WIFI_CRITICAL_HARD:
+        status = MetricStatus.CRITICAL
+        severity = AlertSeverity.CRITICAL
+    elif total_actionable >= _WIFI_WARNING_TOTAL or hard_failure_count >= _WIFI_WARNING_HARD:
+        status = MetricStatus.WARNING
+        severity = AlertSeverity.WARNING
+    else:
+        status = MetricStatus.HEALTHY
+        severity = None
+
+    reason_note = (
+        f"{total_actionable} actionable Wi-Fi failure/disconnect event(s) ({hard_failure_count} hard failure(s)) in last 7 days"
+        if total_actionable
+        else ""
+    )
+    metrics = [
+        Metric(
+            "stability.wifi_disconnects.7d",
+            total_actionable,
+            "events",
+            status,
+            "eventlog:WLAN-AutoConfig",
+            reason_note,
+        )
+    ]
+
+    alerts: list[Alert] = []
+    if severity is not None:
+        from src.reporter import redact_text
+
+        top_reasons = ", ".join(
+            f"{code} (x{cnt})"
+            for code, cnt in sorted(reason_counts.items(), key=lambda item: (-item[1], item[0]))[:4]
+        )
+        alerts.append(
+            Alert(
+                alert_id="stability.wifi_instability_7d",
+                category=AlertCategory.STABILITY,
+                severity=severity,
+                summary=f"Repeated Wi-Fi instability detected ({total_actionable} drop/failure event(s) in 7 days)",
+                evidence=redact_text(
+                    f"eventlog:WLAN-AutoConfig/Operational count={total_actionable} "
+                    f"hard_failures={hard_failure_count} top_reasons={top_reasons}"
+                ),
+                confidence="medium",
+                fix_hint=(
+                    f"Check connection settings in {format_settings_guidance('ms-settings:network-wifi')} "
+                    f"and review your wireless adapter driver/power management in "
+                    f"{format_tool_guidance('devmgmt.msc', sub_path='Network adapters')}."
+                ),
+                blast_radius=BlastRadius.SAFE,
+                dedup_key="stability.wifi_instability_7d",
+            )
+        )
+    return metrics, alerts
+
+
+def _collect_stability_events(
+    batch_context: PowerShellBatchContext | None = None,
+    preloaded: tuple[Any, str | None] | None = None,
+) -> tuple[list[Metric], list[Alert], list[str]]:
+    metrics: list[Metric] = []
+    alerts: list[Alert] = []
+    errors: list[str] = []
+
+    if preloaded is not None:
+        raw_payload, err = preloaded
+    else:
+        raw_payload, err = _fetch_power_stability_payload(batch_context=batch_context)
     if err is not None:
         status = (
             MetricStatus.PERMISSION_DENIED
@@ -519,10 +1021,22 @@ def collect_power_stability(
     alerts.extend(cfg_alerts)
     errors.extend(cfg_errors)
 
-    ev_metrics, ev_alerts, ev_errors = _collect_stability_events(batch_context=batch_context)
+    preloaded = _fetch_power_stability_payload(batch_context=batch_context)
+    ev_metrics, ev_alerts, ev_errors = _collect_stability_events(
+        batch_context=batch_context,
+        preloaded=preloaded,
+    )
     metrics.extend(ev_metrics)
     alerts.extend(ev_alerts)
     errors.extend(ev_errors)
+
+    bsod_metrics, bsod_alerts = _collect_bsod_correlation(preloaded[0], err=preloaded[1])
+    metrics.extend(bsod_metrics)
+    alerts.extend(bsod_alerts)
+
+    wifi_metrics, wifi_alerts = _collect_wifi_instability(preloaded[0], err=preloaded[1])
+    metrics.extend(wifi_metrics)
+    alerts.extend(wifi_alerts)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     if errors and not metrics:
