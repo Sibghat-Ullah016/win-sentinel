@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import stat
 import subprocess
 import tomllib
@@ -651,9 +652,16 @@ class TestMenuSettingsIntegration:
         assert '"--config", "show"' in text
         assert '"--config", "set"' in text
         assert '"--config", "reset"' in text
-        # No duplicated JSON parsing/writing logic in PowerShell
-        assert "ConvertFrom-Json" not in text
+        # No duplicated JSON config parsing/writing logic in PowerShell settings helpers
         assert "ConvertTo-Json" not in text
+        config_start = text.index("function Get-SentinelConfig")
+        config_end = text.index("function ", config_start + 1)
+        settings_start = text.index("function Show-SettingsMenu")
+        settings_end = text.find("function ", settings_start + 1)
+        if settings_end == -1:
+            settings_end = len(text)
+        assert "ConvertFrom-Json" not in text[config_start:config_end]
+        assert "ConvertFrom-Json" not in text[settings_start:settings_end]
 
         ps_cmd = (
             "$tokens = $null; $errors = $null; "
@@ -676,10 +684,13 @@ class TestMenuSettingsIntegration:
         menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
         menu_text = menu_path.read_text(encoding="utf-8")
 
-        # Menu reads effective config via CLI helper (no ConvertFrom-Json) and gates auto-open
+        # Menu reads effective config via CLI helper (no ConvertFrom-Json in Get-SentinelConfig) and gates auto-open
         assert "Get-SentinelConfig" in menu_text
         assert "auto_open" in menu_text
-        assert "ConvertFrom-Json" not in menu_text
+        assert "ConvertTo-Json" not in menu_text
+        config_start = menu_text.index("function Get-SentinelConfig")
+        config_end = menu_text.index("function ", config_start + 1)
+        assert "ConvertFrom-Json" not in menu_text[config_start:config_end]
 
         # Load function definitions from win_sentinel_menu.ps1 into PowerShell and mock Start-Process
         fake_repo = tmp_path / "repo"
@@ -916,13 +927,14 @@ class TestMenuSettingsIntegration:
         assert '"--checkpoint"' in text
         assert '"--compare-checkpoint"' in text
         assert '"--list-checkpoints"' in text
-        assert "ConvertFrom-Json" not in text
+        assert '"--json"' in text
+        assert "ConvertFrom-Json" in text
         assert "ConvertTo-Json" not in text
 
         # Zero raw CLI flags in Write-Host display text
         for line in text.splitlines():
             if "Write-Host" in line:
-                for raw_flag in ("--checkpoint", "--compare-checkpoint", "--list-checkpoints"):
+                for raw_flag in ("--checkpoint", "--compare-checkpoint", "--list-checkpoints", "--json"):
                     assert raw_flag not in line, f"Raw CLI flag {raw_flag!r} found in menu display: {line}"
 
         # Test Test-ValidCheckpointName via PowerShell AST loader
@@ -947,6 +959,162 @@ class TestMenuSettingsIntegration:
         )
         assert completed.returncode == 0, completed.stderr or completed.stdout
         assert "CP_VALIDATE_OK" in completed.stdout
+
+    def test_menu_save_checkpoint_blank_generates_timestamp_and_validates_custom_names(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$script:Calls = New-Object System.Collections.Generic.List[string]; "
+            "$script:Logs = New-Object System.Collections.Generic.List[string]; "
+            "$script:Inputs = New-Object System.Collections.Generic.Queue[object]; "
+            "function Write-Host { param([object]$Object, [string]$ForegroundColor, [switch]$NoNewline) $script:Logs.Add([string]$Object) }; "
+            "function Read-MenuInput { param([string]$Prompt) if ($script:Inputs.Count -gt 0) { return $script:Inputs.Dequeue() } return $null }; "
+            "function Invoke-Sentinel { param([string[]]$Arguments) $script:Calls.Add(($Arguments -join ' ')) }; "
+            "$script:Inputs.Enqueue(''); Invoke-SaveCheckpointMenu; "
+            "$script:Inputs.Enqueue('   '); Invoke-SaveCheckpointMenu; "
+            "$script:Inputs.Enqueue('pre_update'); Invoke-SaveCheckpointMenu; "
+            "$script:Inputs.Enqueue('../evil'); Invoke-SaveCheckpointMenu; "
+            "$script:Inputs.Enqueue($null); Invoke-SaveCheckpointMenu; "
+            "$script:Calls | ForEach-Object { Write-Output ('CALL=' + $_) }; "
+            "$script:Logs | ForEach-Object { Write-Output ('LOG=' + $_) }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+        calls = [line.removeprefix("CALL=") for line in lines if line.startswith("CALL=")]
+        logs = [line.removeprefix("LOG=") for line in lines if line.startswith("LOG=")]
+        assert len(calls) == 3, completed.stdout
+        assert re.fullmatch(r"--checkpoint cp_\d{8}_\d{6}", calls[0]), calls[0]
+        assert re.fullmatch(r"--checkpoint cp_\d{8}_\d{6}", calls[1]), calls[1]
+        assert calls[2] == "--checkpoint pre_update", calls[2]
+        assert any("Invalid checkpoint name '../evil'" in line for line in logs), logs
+        assert any("Checkpoint save cancelled." in line for line in logs), logs
+
+    def test_menu_compare_checkpoint_numbered_picker_sorting_and_single_item_ps51(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$script:Calls = New-Object System.Collections.Generic.List[string]; "
+            "$script:Logs = New-Object System.Collections.Generic.List[string]; "
+            "$script:Inputs = New-Object System.Collections.Generic.Queue[object]; "
+            "$script:Prompts = 0; "
+            "$script:MockJson = ''; "
+            "function Write-Host { param([object]$Object, [string]$ForegroundColor, [switch]$NoNewline) $script:Logs.Add([string]$Object) }; "
+            "function Read-MenuInput { param([string]$Prompt) $script:Prompts++; if ($script:Inputs.Count -gt 0) { return $script:Inputs.Dequeue() } return $null }; "
+            "function Get-SentinelConfig { return @{ auto_open = $true; report_format = 'both' } }; "
+            "function Invoke-Sentinel { param([string[]]$Arguments) $script:Calls.Add(($Arguments -join ' ')) }; "
+            "function Invoke-SentinelListCheckpointsJson { return @{ ExitCode = 0; Output = @($script:MockJson) } }; "
+            # Case 1: Empty list
+            "$script:MockJson = '{\"checkpoints\": []}'; "
+            "Invoke-CompareCheckpointMenu; "
+            "$emptyPrompts = $script:Prompts; "
+            # Case 2: Single item (PS 5.1 @(...) trap check)
+            "$script:MockJson = '{\"checkpoints\": [{\"name\": \"only_cp\", \"saved_at\": \"2026-12-28T10:00:00Z\", \"valid\": true}]}'; "
+            "$script:Inputs.Enqueue(''); "
+            "Invoke-CompareCheckpointMenu; "
+            # Case 3: Multiple items given oldest-first -> must sort newest-first
+            "$script:MockJson = '{\"checkpoints\": [{\"name\": \"old_cp\", \"saved_at\": \"2026-12-01T08:00:00Z\", \"valid\": true}, {\"name\": \"new_cp\", \"saved_at\": \"2026-12-28T11:00:00Z\", \"valid\": true}]}'; "
+            "$script:Inputs.Enqueue(''); "
+            "Invoke-CompareCheckpointMenu; "
+            "$script:Inputs.Enqueue('2'); "
+            "Invoke-CompareCheckpointMenu; "
+            "Write-Output ('EMPTY_PROMPTS=' + $emptyPrompts); "
+            "$script:Calls | ForEach-Object { Write-Output ('CALL=' + $_) }; "
+            "$script:Logs | ForEach-Object { Write-Output ('LOG=' + $_) }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+        assert "EMPTY_PROMPTS=0" in lines, completed.stdout
+        calls = [line.removeprefix("CALL=") for line in lines if line.startswith("CALL=")]
+        logs = [line.removeprefix("LOG=") for line in lines if line.startswith("LOG=")]
+        assert "No saved checkpoints yet. Use option [12] first." in logs, logs
+        assert any("[1]" in line and "only_cp" in line for line in logs), logs
+        assert calls == [
+            "--compare-checkpoint only_cp --open",
+            "--compare-checkpoint new_cp --open",
+            "--compare-checkpoint old_cp --open",
+        ], completed.stdout
+        # Verify explicit newest-first numbering in the last listing
+        new_lines = [i for i, line in enumerate(logs) if "[1]" in line and "new_cp" in line]
+        old_lines = [i for i, line in enumerate(logs) if "[2]" in line and "old_cp" in line]
+        assert new_lines and old_lines and new_lines[-1] < old_lines[-1], logs
+
+    def test_menu_compare_checkpoint_handles_invalid_selection_bad_names_and_json_errors(self) -> None:
+        menu_path = Path(__file__).resolve().parent.parent / "scripts" / "win_sentinel_menu.ps1"
+        ps_harness = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{menu_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 2 }; "
+            "$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true); "
+            "foreach ($fn in $fns) { Invoke-Expression $fn.Extent.Text }; "
+            "$script:Calls = New-Object System.Collections.Generic.List[string]; "
+            "$script:Logs = New-Object System.Collections.Generic.List[string]; "
+            "$script:Inputs = New-Object System.Collections.Generic.Queue[object]; "
+            "$script:MockRc = 0; "
+            "$script:MockOut = @(); "
+            "function Write-Host { param([object]$Object, [string]$ForegroundColor, [switch]$NoNewline) $script:Logs.Add([string]$Object) }; "
+            "function Read-MenuInput { param([string]$Prompt) if ($script:Inputs.Count -gt 0) { return $script:Inputs.Dequeue() } return $null }; "
+            "function Get-SentinelConfig { return @{ auto_open = $true; report_format = 'both' } }; "
+            "function Invoke-Sentinel { param([string[]]$Arguments) $script:Calls.Add(($Arguments -join ' ')) }; "
+            "function Invoke-SentinelListCheckpointsJson { return @{ ExitCode = $script:MockRc; Output = $script:MockOut } }; "
+            # Invalid selections
+            "$script:MockRc = 0; "
+            "$script:MockOut = @('{\"checkpoints\": [{\"name\": \"good_cp\", \"saved_at\": \"2026-12-28T10:00:00Z\", \"valid\": true}]}'); "
+            "foreach ($badPick in @('0', '9', 'abc', '99999999999999999999')) { $script:Inputs.Enqueue($badPick); Invoke-CompareCheckpointMenu }; "
+            # Malicious checkpoint name in JSON
+            "$script:MockOut = @('{\"checkpoints\": [{\"name\": \"../evil\", \"saved_at\": \"2026-12-28T10:00:00Z\", \"valid\": true}]}'); "
+            "$script:Inputs.Enqueue(''); Invoke-CompareCheckpointMenu; "
+            # Non-zero exit code
+            "$script:MockRc = 1; $script:MockOut = @(); Invoke-CompareCheckpointMenu; "
+            # Malformed JSON
+            "$script:MockRc = 0; $script:MockOut = @('{not-json'); Invoke-CompareCheckpointMenu; "
+            # Empty output
+            "$script:MockOut = @(''); Invoke-CompareCheckpointMenu; "
+            # Missing checkpoints property
+            "$script:MockOut = @('{}'); Invoke-CompareCheckpointMenu; "
+            # Null checkpoints property
+            "$script:MockOut = @('{\"checkpoints\": null}'); Invoke-CompareCheckpointMenu; "
+            "Write-Output ('CALL_COUNT=' + $script:Calls.Count); "
+            "$script:Logs | ForEach-Object { Write-Output ('LOG=' + $_) }"
+        )
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+        assert "CALL_COUNT=0" in lines, completed.stdout
+        logs = [line.removeprefix("LOG=") for line in lines if line.startswith("LOG=")]
+        assert sum("Invalid selection" in line for line in logs) == 4, logs
+        assert any("Invalid checkpoint name '../evil'" in line for line in logs), logs
+        assert any("Could not load saved checkpoints." in line for line in logs), logs
+        assert any("Could not parse saved checkpoints list." in line for line in logs), logs
+        assert any("Saved checkpoints output was empty." in line for line in logs), logs
+        assert sum("Saved checkpoints response was malformed." in line for line in logs) == 2, logs
 
 
 

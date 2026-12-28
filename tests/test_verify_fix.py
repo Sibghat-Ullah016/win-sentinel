@@ -720,7 +720,7 @@ class TestVerifyFixCliReporterAndMenu:
         text = raw.decode("utf-8")
         assert "--verify-fix" in text
         assert "[4] Check If a Fix Worked" in text
-        assert "ConvertFrom-Json" not in text
+        assert "ConvertTo-Json" not in text
 
         ps_cmd = (
             "$tokens = $null; $errors = $null; "

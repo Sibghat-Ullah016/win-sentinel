@@ -249,6 +249,151 @@ function Invoke-Sentinel {
     }
 }
 
+function Invoke-SentinelListCheckpointsJson {
+    Push-Location $RepoRoot
+    try {
+        $listArgs = @("--list-checkpoints", "--json")
+        $rawLines = & $PythonExe -m src.main @listArgs 2>$null
+        $rc = $LASTEXITCODE
+        $outArr = @()
+        if ($null -ne $rawLines) {
+            $outArr = @($rawLines)
+        }
+        return @{ ExitCode = $rc; Output = $outArr }
+    } finally {
+        Pop-Location
+    }
+}
+
+function Get-SavedCheckpoints {
+    try {
+        $res = Invoke-SentinelListCheckpointsJson
+    } catch {
+        return @{ Ok = $false; Checkpoints = @(); Error = "Could not load saved checkpoints." }
+    }
+    if ($null -eq $res -or $res.ExitCode -ne 0) {
+        return @{ Ok = $false; Checkpoints = @(); Error = "Could not load saved checkpoints." }
+    }
+    $outLines = @()
+    if ($null -ne $res.Output) {
+        $outLines = @($res.Output | Where-Object { $null -ne $_ })
+    }
+    $jsonText = ($outLines | ForEach-Object { [string]$_ }) -join "`n"
+    if ([string]::IsNullOrWhiteSpace($jsonText)) {
+        return @{ Ok = $false; Checkpoints = @(); Error = "Saved checkpoints output was empty." }
+    }
+    try {
+        $parsed = $jsonText | ConvertFrom-Json
+    } catch {
+        return @{ Ok = $false; Checkpoints = @(); Error = "Could not parse saved checkpoints list." }
+    }
+    if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties["checkpoints"] -or $null -eq $parsed.checkpoints) {
+        return @{ Ok = $false; Checkpoints = @(); Error = "Saved checkpoints response was malformed." }
+    }
+    $items = @($parsed.checkpoints | Where-Object { $null -ne $_ })
+    if ($items.Count -gt 1) {
+        $items = @(
+            $items | Sort-Object -Descending -Property @{
+                Expression = {
+                    if ($null -ne $_.saved_at -and -not [string]::IsNullOrWhiteSpace([string]$_.saved_at)) {
+                        [string]$_.saved_at
+                    } elseif ($null -ne $_.collected_at -and -not [string]::IsNullOrWhiteSpace([string]$_.collected_at)) {
+                        [string]$_.collected_at
+                    } else {
+                        ""
+                    }
+                }
+            }
+        )
+    }
+    return @{ Ok = $true; Checkpoints = $items; Error = "" }
+}
+
+function Invoke-SaveCheckpointMenu {
+    $rawCp = Read-MenuInput -Prompt "Enter checkpoint name (press Enter for automatic timestamp)"
+    if ($null -eq $rawCp) {
+        Write-Host "Checkpoint save cancelled." -ForegroundColor DarkGray
+        return
+    }
+    $cpName = ([string]$rawCp).Trim()
+    if ([string]::IsNullOrWhiteSpace($cpName)) {
+        $cpName = "cp_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss")
+    }
+    if (-not (Test-ValidCheckpointName -Name $cpName)) {
+        Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
+        return
+    }
+    Write-Host "Saving named checkpoint '$cpName'..." -ForegroundColor Cyan
+    Invoke-Sentinel -Arguments @("--checkpoint", $cpName)
+}
+
+function Invoke-CompareCheckpointMenu {
+    $listResult = Get-SavedCheckpoints
+    if (-not $listResult.Ok) {
+        Write-Host $listResult.Error -ForegroundColor Red
+        return
+    }
+    $checkpoints = @()
+    if ($null -ne $listResult.Checkpoints) {
+        $checkpoints = @($listResult.Checkpoints | Where-Object { $null -ne $_ })
+    }
+    if ($checkpoints.Count -eq 0) {
+        Write-Host "No saved checkpoints yet. Use option [12] first." -ForegroundColor Yellow
+        return
+    }
+    Write-Host "Saved checkpoints:" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $checkpoints.Count; $i++) {
+        $cp = $checkpoints[$i]
+        $entryName = if ($null -ne $cp.name) { [string]$cp.name } else { "" }
+        $entryTs = if ($null -ne $cp.saved_at -and -not [string]::IsNullOrWhiteSpace([string]$cp.saved_at)) {
+            [string]$cp.saved_at
+        } elseif ($null -ne $cp.collected_at -and -not [string]::IsNullOrWhiteSpace([string]$cp.collected_at)) {
+            [string]$cp.collected_at
+        } else {
+            "unknown"
+        }
+        $latestTag = if ($i -eq 0) { " (latest)" } else { "" }
+        $corruptTag = if ($null -ne $cp.PSObject.Properties["valid"] -and $cp.valid -eq $false) { " [corrupt]" } else { "" }
+        Write-Host ("  [{0}] {1}  ({2}){3}{4}" -f ($i + 1), $entryName, $entryTs, $latestTag, $corruptTag) -ForegroundColor White
+    }
+    $rawPick = Read-MenuInput -Prompt ("Select checkpoint number (1-{0}, Enter for [1] latest)" -f $checkpoints.Count)
+    if ($null -eq $rawPick) {
+        Write-Host "Checkpoint comparison cancelled." -ForegroundColor DarkGray
+        return
+    }
+    $pickText = ([string]$rawPick).Trim()
+    $parsedNum = 0
+    if ([string]::IsNullOrWhiteSpace($pickText)) {
+        $selectedIndex = 1
+    } elseif ($pickText -match '^\d+$' -and [int]::TryParse($pickText, [ref]$parsedNum) -and $parsedNum -ge 1 -and $parsedNum -le $checkpoints.Count) {
+        $selectedIndex = $parsedNum
+    } else {
+        Write-Host "Invalid selection '$pickText'. Enter a number from 1 to $($checkpoints.Count)." -ForegroundColor Red
+        return
+    }
+    $selectedCp = $checkpoints[$selectedIndex - 1]
+    $cpName = if ($null -ne $selectedCp.name) { ([string]$selectedCp.name).Trim() } else { "" }
+    if (-not (Test-ValidCheckpointName -Name $cpName)) {
+        Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
+        return
+    }
+    Write-Host "Comparing current PC state against checkpoint '$cpName'..." -ForegroundColor Cyan
+    $cfg = Get-SentinelConfig
+    $runStartedAt = Get-Date
+    if ($cfg.auto_open) {
+        if ($cfg.report_format -eq "md") {
+            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
+            if ($LASTEXITCODE -eq 0) {
+                Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat "md"
+            }
+        } else {
+            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName, "--open")
+        }
+    } else {
+        Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
+    }
+}
+
 function Invoke-SentinelElevated {
     param([string[]]$Arguments)
     $system32Dir = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
@@ -526,47 +671,10 @@ while ($true) {
             Show-SettingsMenu
         }
         "12" {
-            $rawCp = Read-MenuInput -Prompt "Enter checkpoint name (letters, digits, _, -; max 48 chars)"
-            if ($null -eq $rawCp) {
-                Write-Host "Checkpoint save cancelled." -ForegroundColor DarkGray
-            } else {
-                $cpName = ([string]$rawCp).Trim()
-                if (-not (Test-ValidCheckpointName -Name $cpName)) {
-                    Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
-                } else {
-                    Write-Host "Saving named checkpoint '$cpName'..." -ForegroundColor Cyan
-                    Invoke-Sentinel -Arguments @("--checkpoint", $cpName)
-                }
-            }
+            Invoke-SaveCheckpointMenu
         }
         "13" {
-            Write-Host "Listing saved checkpoints..." -ForegroundColor Cyan
-            Invoke-Sentinel -Arguments @("--list-checkpoints")
-            $rawCp = Read-MenuInput -Prompt "Enter checkpoint name to compare against"
-            if ($null -eq $rawCp) {
-                Write-Host "Checkpoint comparison cancelled." -ForegroundColor DarkGray
-            } else {
-                $cpName = ([string]$rawCp).Trim()
-                if (-not (Test-ValidCheckpointName -Name $cpName)) {
-                    Write-Host "Invalid checkpoint name '$cpName'. Start with a letter or digit and use only letters, digits, '_' or '-' (max 48 chars)." -ForegroundColor Red
-                } else {
-                    Write-Host "Comparing current PC state against checkpoint '$cpName'..." -ForegroundColor Cyan
-                    $cfg = Get-SentinelConfig
-                    $runStartedAt = Get-Date
-                    if ($cfg.auto_open) {
-                        if ($cfg.report_format -eq "md") {
-                            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
-                            if ($LASTEXITCODE -eq 0) {
-                                Open-LatestHtmlReport -RepoRootPath $RepoRoot -OnlyNewerThan $runStartedAt -ReportFormat "md"
-                            }
-                        } else {
-                            Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName, "--open")
-                        }
-                    } else {
-                        Invoke-Sentinel -Arguments @("--compare-checkpoint", $cpName)
-                    }
-                }
-            }
+            Invoke-CompareCheckpointMenu
         }
         "0" {
             Write-Host "Goodbye." -ForegroundColor DarkGray
